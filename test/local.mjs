@@ -347,4 +347,24 @@ test("login-only Turnstile default, opt-in TURNSTILE_ROUND_ACTIONS, and claimed 
     "ts_member",
   ).first("human_until");
   assert.ok(refreshedHumanUntil > Date.now() + 3000000);
+
+  // Atomic GET /bank/boot returns config + me + data in 1 round trip (guest, member, claimOnly)
+  const guestBoot = await (await api(req("boot"), e, false)).json();
+  assert.equal(guestBoot.me, null);
+  assert.equal(guestBoot.config.site, e.TURNSTILE_SITE_KEY);
+  assert.ok(Array.isArray(guestBoot.data.rows));
+  assert.ok(guestBoot.data.garden);
+
+  const memberBoot = await (
+    await api(req("boot", memberCookie), e, false)
+  ).json();
+  assert.equal(memberBoot.me.member, true);
+  assert.equal(memberBoot.me.claimOnly, false);
+  assert.ok(memberBoot.data.now > 0);
+  assert.ok(memberBoot.data.garden);
+
+  const claimBoot = await (await api(req("boot", c), e, false)).json();
+  assert.equal(claimBoot.me.claimOnly, true);
+  assert.equal(claimBoot.data.garden, undefined);
+  assert.equal(claimBoot.data.rows[0].claimed, 1);
 });

@@ -122,14 +122,13 @@ export async function interact(e, s, p, b) {
     if (!text || text.length > 120 || text !== safe(text))
       fail(400, "请写 1–120 字，不含链接、联系方式或长号码");
     result = await q(
-      `insert into comments(id,pool,uid,body,share,at) select ?,p.id,?,?,?,? from pools p where p.id=? and ${enabled} and exists(select 1 from tickets where pool=p.id and uid=?) and (select count(*) from comments where pool=p.id and uid=?)<3`,
+      `insert into comments(id,pool,uid,body,share,at) select ?,p.id,?,?,?,? from pools p where p.id=? and ${enabled} and (select count(*) from comments where pool=p.id and uid=?)<3`,
       nonce(),
       uid,
       text,
       +!!b.share,
       Date.now(),
       id,
-      uid,
       uid,
     ).run();
   } else if (action === "like") {
@@ -181,7 +180,7 @@ export async function interact(e, s, p, b) {
     fail(
       409,
       action === "comment"
-        ? "需先报名，且每人每场限 3 条。请检查留言区是否开放。"
+        ? "每人每场最多留 3 条感谢，请检查留言区是否开放。"
         : "操作未生效，请刷新核对权限",
     );
   return { msg: action === "comment" ? "感谢已送达" : "已更新" };

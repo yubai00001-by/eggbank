@@ -5,7 +5,31 @@ const rounds = [],
   messages = [],
   inventory = [],
   profiles = {},
-  settings = { cooldown: 60 };
+  auditLogs = [],
+  settings = {
+    cooldown: 60,
+    daily_limit: 2,
+    short_full_action: "lock",
+    pool_mutex: "1",
+    flash_min: 1,
+    normal_min: 3,
+    short_mult: 5,
+    tea_min: 300,
+    tea_cap: 100,
+  };
+function getRules() {
+  return {
+    cooldown: Number(settings.cooldown ?? 60),
+    dailyLimit: Number(settings.daily_limit ?? 2),
+    shortFullAction: settings.short_full_action === "draw" ? "draw" : "lock",
+    poolMutex: settings.pool_mutex !== "0",
+    flashMin: Number(settings.flash_min ?? 1),
+    normalMin: Number(settings.normal_min ?? 3),
+    shortMult: Number(settings.short_mult ?? 5),
+    teaMin: Number(settings.tea_min ?? 300),
+    teaCap: Number(settings.tea_cap ?? 100),
+  };
+}
 const now = () => Date.now(),
   day = (t) => Math.floor((t + 28800000) / 86400000);
 const fail = (t) => {
@@ -27,13 +51,15 @@ function history(u, t) {
   };
 }
 function allowed(u, t) {
-  const h = history(u, t);
-  return h.today < 2 && t - h.last >= settings.cooldown * 60000;
+  const h = history(u, t),
+    r = getRules();
+  return h.today < r.dailyLimit && t - h.last >= r.cooldown * 60000;
 }
 function owns(x) {
   return x.owners.includes(who);
 }
 function clash(x) {
+  if (!getRules().poolMutex) return false;
   return rounds.some(
     (y) =>
       who in y.tickets &&
@@ -96,8 +122,14 @@ function settle() {
 }
 function add(b, codes, direct) {
   const author = who,
+    r = getRules(),
     k = codes.length,
-    dur = (b.kind === "tea" ? 300 : b.minutes || 4) * 60000,
+    dur =
+      (b.kind === "tea"
+        ? r.teaMin
+        : b.kind === "flash"
+          ? r.flashMin
+          : r.normalMin) * 60000,
     start = Math.max(now(), b.when || 0);
   rounds.unshift({
     id: "r" + ++id,
@@ -110,9 +142,9 @@ function add(b, codes, direct) {
       b.privacy === "named" ? b.alias || "蛋妈妈" : "暖心蛋妈妈",
     ),
     key_count: k,
-    full_action: b.kind === "tea" || b.quick ? "draw" : "lock",
-    max_participants: b.fixed || k * (b.mult || 5),
-    units: b.fixed ? "固定人数" : (b.mult || 5) + " 倍",
+    full_action: b.kind === "tea" || b.quick ? "draw" : r.shortFullAction,
+    max_participants: b.fixed || k * (b.mult || r.shortMult),
+    units: b.fixed ? "固定人数" : (b.mult || r.shortMult) + " 倍",
     status: direct ? "open" : "review",
     opens_at: start,
     draw_at: start + dur,
@@ -180,6 +212,18 @@ function garden() {
 export async function simulate(path, b = {}) {
   settle();
   if (path === "config") return { local: true, offline: true, roundVerify: [] };
+  if (path === "boot" || path.startsWith("boot?")) {
+    const config = { local: true, offline: true, roundVerify: [] };
+    const me = who ? rights() : null;
+    const data = me
+      ? await simulate("round", {
+          action: "list",
+          mine: path.includes("mine=1"),
+          page: 0,
+        })
+      : { rows: [], garden: garden() };
+    return { config, me, data };
+  }
   if (path === "quick") {
     if (!["member", "guest2", "guest3", "both"].some((u) => allowed(u, now())))
       fail("体验成员都在冷却，请点重置后再试");
@@ -238,6 +282,7 @@ export async function simulate(path, b = {}) {
       now: now(),
       history: history(who, now()),
       cooldown: Number(settings.cooldown),
+      rules: getRules(),
       garden: g,
       sponsors: g.sponsors,
       reviews: [],
@@ -302,10 +347,120 @@ export async function simulate(path, b = {}) {
           current_count: Object.keys(y.tickets).length,
         })),
     };
+  if (act === "admin_data") {
+    const qStr = String(b.query || "").trim().toLowerCase();
+    const demoUsers = ["member", "guest2", "guest3", "donor", "both", "admin", "sponsor"].map(
+      (u) => ({
+        uid: u,
+        name: u,
+        avatar: null,
+        trusted: !!profiles[u]?.trusted,
+        online: u === who,
+        winsTotal: rounds.filter((r) => r.winners[u]).length,
+        winsToday: history(u, now()).today,
+        donatedKeys:
+          inventory.filter((v) => v.donor === u).length +
+          rounds.reduce((n, r) => n + r.owners.filter((o) => o === u).length, 0),
+        createdAt: now(),
+      }),
+    );
+    return {
+      overview: {
+        onlineSessions: who ? 1 : 0,
+        totalUsers: demoUsers.length,
+        openPools: rounds.filter(
+          (r) => ["open", "paused"].includes(r.status) && !r.frozen,
+        ).length,
+        unreadNotices: 0,
+      },
+      users: demoUsers.filter(
+        (u) => !qStr || u.uid.includes(qStr) || u.name.includes(qStr),
+      ),
+      logs: auditLogs.slice(0, 50),
+      recentComments: messages
+        .filter((v) => !v.hidden)
+        .slice(-30)
+        .reverse()
+        .map((v) => ({
+          id: v.id,
+          pool: v.pool,
+          poolTitle: rounds.find((r) => r.id === v.pool)?.title || v.pool,
+          uid: v.by,
+          authorName: v.by,
+          body: v.body,
+          share: !!v.share,
+          pinned: !!v.pinned,
+          at: v.at,
+        })),
+      notices: [],
+    };
+  }
+  if (act === "rules") {
+    Object.assign(settings, {
+      cooldown: Number(b.cooldown),
+      daily_limit: Number(b.dailyLimit),
+      short_full_action: b.shortFullAction === "draw" ? "draw" : "lock",
+      pool_mutex: b.poolMutex ? "1" : "0",
+      flash_min: Number(b.flashMin),
+      normal_min: Number(b.normalMin),
+      short_mult: Number(b.shortMult),
+      tea_min: Number(b.teaMin),
+      tea_cap: Number(b.teaCap),
+    });
+    auditLogs.unshift({
+      id: "e" + ++id,
+      actor: who,
+      actorName: who,
+      kind: "rules",
+      target: "settings",
+      detail: JSON.stringify(getRules()),
+      at: now(),
+    });
+    return ok("核心玩法规则已保存并即时生效");
+  }
+  if (act === "settle_now") {
+    settle();
+    return ok("已完成到期场次结算");
+  }
+  if (act === "clear_notices") return ok("已清除系统告警");
+  if (act === "kick") {
+    auditLogs.unshift({
+      id: "e" + ++id,
+      actor: who,
+      actorName: who,
+      kind: "kick",
+      target: b.who || "",
+      detail: "1",
+      at: now(),
+    });
+    return ok("演示模式：已记录强制下线操作");
+  }
+  if (act === "draw_now") {
+    if (!x || x.frozen || !["open", "paused"].includes(x.status))
+      fail("当前场次不可提前开奖");
+    x.draw_at = now();
+    settle();
+    auditLogs.unshift({
+      id: "e" + ++id,
+      actor: who,
+      actorName: who,
+      kind: "draw_now",
+      target: x.id,
+      detail: "",
+      at: now(),
+    });
+    return ok("已提前封盘并触发开奖");
+  }
   if (act === "donate") {
-    b.minutes = b.kind === "tea" ? 300 : b.kind === "flash" ? 1 : 3;
+    const rCfg = getRules();
+    b.minutes =
+      b.kind === "tea"
+        ? rCfg.teaMin
+        : b.kind === "flash"
+          ? rCfg.flashMin
+          : rCfg.normalMin;
     if (b.kind === "tea") {
-      b.fixed = 100;
+      b.fixed = rCfg.teaCap;
       b.parts = 1;
     }
 
@@ -354,9 +509,9 @@ export async function simulate(path, b = {}) {
           Math.floor((i * codes.length) / b.parts),
           Math.floor(((i + 1) * codes.length) / b.parts),
         ),
-        b.direct && profile.trusted && b.kind !== "tea",
+        b.direct && (profile.trusted || who === "admin") && b.kind !== "tea",
       );
-    if (b.direct && profile.trusted && b.kind === "tea") {
+    if (b.direct && (profile.trusted || who === "admin") && b.kind === "tea") {
       const z = rounds[0];
       try {
         publish(z);
@@ -402,7 +557,6 @@ export async function simulate(path, b = {}) {
   } else if (act === "comment") {
     if (
       !x.comments ||
-      !(who in x.tickets) ||
       !b.text.trim() ||
       messages.filter((v) => v.pool === x.id && v.by === who).length >= 3
     )
@@ -440,8 +594,18 @@ export async function simulate(path, b = {}) {
       banner: b.banner,
       notice: b.notice,
     });
-  else if (act === "trust")
+  else if (act === "trust") {
     profiles[b.id] = { ...profiles[b.id], trusted: +b.on };
+    auditLogs.unshift({
+      id: "e" + ++id,
+      actor: who,
+      actorName: who,
+      kind: "trust",
+      target: b.id,
+      detail: String(!!b.on),
+      at: now(),
+    });
+  }
   else if (act === "approve") {
     if (x.kind === "tea") {
       publish(x);

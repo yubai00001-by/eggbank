@@ -44,6 +44,12 @@ const PRIVILEGED_ACTIONS = new Set([
   "note",
   "trust",
   "setting",
+  "rules",
+  "draw_now",
+  "settle_now",
+  "kick",
+  "admin_data",
+  "clear_notices",
   "hold",
   "release",
   "brand",
@@ -379,6 +385,83 @@ export async function api(r, e, local = false, send = fetch) {
         site: local ? "" : e.TURNSTILE_SITE_KEY,
         roundVerify: local ? [] : roundVerifyActions(e),
       });
+    if (path === "boot" && r.method === "GET") {
+      const config = {
+        local,
+        site: local ? "" : e.TURNSTILE_SITE_KEY,
+        roundVerify: local ? [] : roundVerifyActions(e),
+      };
+      let s = null;
+      try {
+        s = await session(e, r, local, false);
+      } catch (err) {
+        if (!(err instanceof Stop) || err.status !== 401) throw err;
+      }
+      if (!s) {
+        if (!local) {
+          const now = Date.now();
+          if (
+            gardenCache.data &&
+            gardenCache.origin === e.APP_ORIGIN &&
+            now - gardenCache.at < 10000
+          )
+            return reply({
+              config,
+              me: null,
+              data: { rows: [], garden: gardenCache.data },
+            });
+          await rate(e, r, "garden");
+          const g = await garden(e);
+          gardenCache = { at: now, origin: e.APP_ORIGIN, data: g };
+          return reply({ config, me: null, data: { rows: [], garden: g } });
+        }
+        return reply({
+          config,
+          me: null,
+          data: { rows: [], garden: await garden(e) },
+        });
+      }
+      let p;
+      try {
+        p = await check(e, s, local, false, send);
+      } catch (err) {
+        if (err instanceof Stop && err.status === 401) {
+          const g = await garden(e);
+          return reply({ config, me: null, data: { rows: [], garden: g } });
+        }
+        throw err;
+      }
+      const bucket = await tag(
+        e.RISK_HMAC_SECRET,
+        [s.uid, "list", Math.floor(Date.now() / 60000)].join(":"),
+      );
+      if (
+        !(await q(
+          e,
+          "insert into rates values(?,1,?) on conflict(bucket) do update set n=n+1 where n<? returning n",
+          bucket,
+          Date.now() + 120000,
+          30,
+        ).first())
+      )
+        fail(429, "操作频繁，请稍后重试", 60);
+      const wantMine = u.searchParams.get("mine") === "1";
+      const result = await business(
+        e,
+        s,
+        p,
+        { action: "list", mine: wantMine, page: 0 },
+        local,
+        r,
+      );
+      if (!p.claimOnly)
+        result.garden = await garden(
+          e,
+          s,
+          result.rows.map((x) => x.id),
+        );
+      return reply({ config, me: p, data: result });
+    }
     if (import.meta.env?.DEV && path === "mock" && local && post) {
       const { role } = await readJson(r);
       const map = {
@@ -496,7 +579,7 @@ export async function api(r, e, local = false, send = fetch) {
         e.RISK_HMAC_SECRET,
         [s.uid, action, Math.floor(Date.now() / 60000)].join(":"),
       );
-      const limit = action === "donate" ? 6 : action === "join" ? 10 : 30;
+      const limit = action === "donate" ? 6 : action === "join" ? 10 : 40;
       if (
         !(await q(
           e,

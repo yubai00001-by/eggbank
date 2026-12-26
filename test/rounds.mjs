@@ -277,8 +277,17 @@ test("public whitelist, registered participant, consent, pinned hearts, withdraw
     ).run();
   const note = (uid, text, share) =>
     interact(e, session(uid), person, { action: "comment", id, text, share });
-  await assert.rejects(note("player", "no", true));
-  await player("join", { id });
+  // Non-members / claimOnly users still cannot comment
+  await assert.rejects(
+    interact(e, session("outsider"), { claimOnly: true }, {
+      action: "comment",
+      id,
+      text: "blocked",
+      share: false,
+    }),
+    { status: 403 },
+  );
+  // Community members can thank donor even WITHOUT joining the pool first
   await note("player", "private\nline2", false);
   await note("player", "public", true);
   const pub = await garden(e);
@@ -374,5 +383,75 @@ test("shared tea, race, withdrawal, elapsed short ticket", async () => {
   assert.equal(
     prize.info.baseUrl,
     "https://example.org/" + prize.plain.slice(5),
+  );
+});
+test("admin console: live rules, draw_now, admin direct donate, unseen-uid trust, kick, admin_data", async () => {
+  const admin = await user("adm_boss", ["base", "active"], {
+    admin: true,
+    donor: true,
+    member: true,
+  });
+  const m = await user("adm_mem", ["active"], { member: true });
+
+  // Non-admin rejected from admin_data / rules / kick
+  await assert.rejects(m("admin_data"), { status: 403 });
+  await assert.rejects(m("kick", { who: "adm_boss" }), { status: 403 });
+
+  // Update live rules: disable cooldown & mutex, enable short full_action=draw, mult=3
+  await admin("rules", {
+    dailyLimit: 5,
+    cooldown: 0,
+    shortFullAction: "draw",
+    poolMutex: false,
+    flashMin: 2,
+    normalMin: 4,
+    shortMult: 3,
+    teaMin: 60,
+    teaCap: 50,
+  });
+  const listAfterRules = await admin("list");
+  assert.equal(listAfterRules.rules.dailyLimit, 5);
+  assert.equal(listAfterRules.rules.cooldown, 0);
+  assert.equal(listAfterRules.rules.shortFullAction, "draw");
+  assert.equal(listAfterRules.rules.poolMutex, false);
+
+  // Admin can directly publish without pre-existing trusted profile
+  await admin("donate", {
+    title: "adm_direct",
+    kind: "flash",
+    codes: "TEST-adm-direct",
+    baseUrl: "https://example.org/adm",
+    direct: true,
+  });
+  const poolRow = (await admin("list")).rows.find(
+    (r) => r.title === "adm_direct",
+  );
+  assert.equal(poolRow.status, "scheduled");
+  assert.equal(poolRow.full_action, "draw");
+  assert.equal(poolRow.max_participants, 3);
+  assert.equal(poolRow.draw_at - poolRow.opens_at, 120000);
+
+  // Member joins, then admin triggers draw_now immediately
+  await m("join", { id: poolRow.id });
+  await admin("draw_now", { id: poolRow.id });
+  const settledRow = (await m("list")).rows.find((r) => r.id === poolRow.id);
+  assert.equal(settledRow.status, "settled");
+  assert.ok(settledRow.prize);
+
+  // Admin data lists users and audit logs cleanly
+  const ad = await admin("admin_data", { query: "adm_mem" });
+  assert.equal(ad.users.length, 1);
+  assert.equal(ad.users[0].uid, "adm_mem");
+  assert.ok(ad.logs.some((l) => l.kind === "draw_now"));
+  assert.ok(ad.logs.some((l) => l.kind === "rules"));
+
+  // Kick deletes target sessions & blocks kicking self
+  await assert.rejects(admin("kick", { who: "adm_boss" }), { status: 403 });
+  await admin("kick", { who: "adm_mem" });
+  assert.equal(
+    await q3("select count(*) n from sessions where uid=?", "adm_mem").first(
+      "n",
+    ),
+    0,
   );
 });

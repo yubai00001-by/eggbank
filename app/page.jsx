@@ -6,6 +6,12 @@ import { Farm, style } from "./farm.jsx";
 import { Wall, Feed, Thread, Brand } from "./community.jsx";
 import { useTurnstile } from "./turnstile.jsx";
 import { Countdown, ToastBanner, ActionModal } from "./modals.jsx";
+import {
+  AdminOverview,
+  AdminComments,
+  AdminMembersAndLogs,
+  AdminRulesForm,
+} from "./admin.jsx";
 
 const ROLE_NAMES = {
   member: "成员 A",
@@ -219,13 +225,18 @@ function DonateForm({
   pick,
   setPick,
   inventory,
-  trusted,
+  rules,
   local,
   submitting,
   onSubmit,
 }) {
   const [invOpen, setInvOpen] = useState(pick.length > 0);
   const update = (patch) => setDraft((prev) => ({ ...prev, ...patch }));
+  const teaCap = rules?.teaCap || 100;
+  const teaMin = rules?.teaMin || 300;
+  const flashMin = rules?.flashMin || 1;
+  const normalMin = rules?.normalMin || 3;
+  const shortFullAction = rules?.shortFullAction === "draw" ? "draw" : "lock";
 
   const parsed = useMemo(() => {
     const lines = draft.codes
@@ -238,7 +249,7 @@ function DonateForm({
     const nonTest = local
       ? lines.filter((c) => !c.startsWith("TEST-")).length
       : 0;
-    const maxAllowed = draft.kind === "tea" ? 100 : 500;
+    const maxAllowed = draft.kind === "tea" ? teaCap : 500;
     const total = lines.length + pick.length;
     return {
       lines,
@@ -250,7 +261,7 @@ function DonateForm({
       total,
       overLimit: total > maxAllowed,
     };
-  }, [draft.codes, draft.kind, pick.length, local]);
+  }, [draft.codes, draft.kind, pick.length, local, teaCap]);
 
   const onlyReuse = parsed.count === 0 && pick.length > 0;
   const canHonor = draft.privacy === "named" || draft.privacy === "discord";
@@ -269,7 +280,12 @@ function DonateForm({
       kind: draft.kind,
       title: draft.kind === "tea" ? "茶叶蛋共享池" : POOL_KINDS[draft.kind],
       parts: 1,
-      minutes: draft.kind === "tea" ? 300 : draft.kind === "flash" ? 1 : 3,
+      minutes:
+        draft.kind === "tea"
+          ? teaMin
+          : draft.kind === "flash"
+            ? flashMin
+            : normalMin,
       reuse: pick,
       codes: draft.codes,
       baseUrl: onlyReuse ? "" : draft.baseUrl.trim(),
@@ -283,10 +299,16 @@ function DonateForm({
       comments: draft.kind !== "tea" && draft.comments,
       screen: draft.kind !== "tea" && draft.comments && draft.screen,
       honor: draft.kind !== "tea" && canHonor && draft.honor,
-      direct: trusted ? draft.direct : false,
     };
     onSubmit(payload);
   };
+
+  const privacyOptions = [
+    ["anon", "温暖匿名"],
+    ...(!local ? [["discord", "公开 Discord 昵称和头像"]] : []),
+    ["named", "公开自选署名"],
+    ["hidden", "仅管理可见"],
+  ];
 
   return (
     <article>
@@ -306,9 +328,56 @@ function DonateForm({
         </div>
         <p className="muted">
           {draft.kind === "tea"
-            ? "共享同一轮，100 个报名位，满员即开，最长 5 小时。追加不扩容、不延时，审核通过时加入当时开放的一轮。"
-            : `开放后 ${draft.kind === "flash" ? 1 : 3} 分钟开奖，满员锁定等截止。`}
+            ? `共享同一轮，${teaCap} 个报名位，满员即开，最长 ${teaMin >= 60 && teaMin % 60 === 0 ? teaMin / 60 + " 小时" : teaMin + " 分钟"}。追加不扩容、不延时。`
+            : `开放后 ${draft.kind === "flash" ? flashMin : normalMin} 分钟开奖，${shortFullAction === "draw" ? "满员立刻开奖" : "满员锁定等截止"}。`}
         </p>
+
+        <div style={{ margin: "12px 0 8px" }}>
+          <b>署名方式</b>
+          <div className="filters">
+            {privacyOptions.map(([val, label]) => (
+              <button
+                type="button"
+                key={val}
+                className={draft.privacy === val ? "on" : "lite"}
+                onClick={() =>
+                  update({
+                    privacy: val,
+                    honor:
+                      val === "named" || val === "discord"
+                        ? draft.honor
+                        : false,
+                  })
+                }
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {draft.privacy === "named" && (
+            <label>
+              公开代称
+              <input
+                maxLength={24}
+                placeholder="填写展示在奖池和感谢墙上的称呼"
+                value={draft.alias}
+                onChange={(ev) => update({ alias: ev.target.value })}
+              />
+            </label>
+          )}
+          {draft.kind !== "tea" && canHonor && (
+            <p style={{ margin: "4px 0 8px" }}>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={draft.honor}
+                  onChange={(ev) => update({ honor: ev.target.checked })}
+                />
+                公开署名加入「蛋妈妈感谢墙」
+              </label>
+            </p>
+          )}
+        </div>
 
         {inventory.length > 0 && (
           <details
@@ -459,106 +528,51 @@ function DonateForm({
           </>
         )}
 
-        <details>
-          <summary>署名与互动偏好（选填）</summary>
-          <label>
-            署名方式
-            <select
-              value={draft.privacy}
-              onChange={(ev) => {
-                const v = ev.target.value;
-                update({
-                  privacy: v,
-                  honor: v === "named" || v === "discord" ? draft.honor : false,
-                });
-              }}
-            >
-              <option value="anon">温暖匿名</option>
-              {!local && (
-                <option value="discord">公开 Discord 昵称和头像</option>
-              )}
-              <option value="named">公开自选署名</option>
-              <option value="hidden">仅管理可见</option>
-            </select>
-          </label>
-          {draft.privacy === "named" && (
+        {draft.kind !== "tea" && (
+          <details>
+            <summary>寄语、提问与互动设置（选填）</summary>
             <label>
-              公开代称
-              <input
-                maxLength={24}
-                placeholder="填写展示在奖池和感谢墙上的称呼"
-                value={draft.alias}
-                onChange={(ev) => update({ alias: ev.target.value })}
+              寄语或须知
+              <textarea
+                maxLength={200}
+                rows={2}
+                placeholder="可选，展示在奖池卡片上"
+                value={draft.note}
+                onChange={(ev) => update({ note: ev.target.value })}
               />
             </label>
-          )}
-          {draft.kind !== "tea" && (
-            <>
+            <label>
+              报名提问（选填）
+              <input
+                maxLength={80}
+                placeholder="填写后成员报名时需回答此问题"
+                value={draft.question}
+                onChange={(ev) => update({ question: ev.target.value })}
+              />
+            </label>
+            <div className="check-row">
               <label>
-                寄语或须知
-                <textarea
-                  maxLength={200}
-                  rows={2}
-                  placeholder="可选，展示在奖池卡片上"
-                  value={draft.note}
-                  onChange={(ev) => update({ note: ev.target.value })}
-                />
-              </label>
-              <label>
-                报名提问（选填）
                 <input
-                  maxLength={80}
-                  placeholder="填写后成员报名时需回答此问题"
-                  value={draft.question}
-                  onChange={(ev) => update({ question: ev.target.value })}
+                  type="checkbox"
+                  checked={draft.comments}
+                  onChange={(ev) => {
+                    const v = ev.target.checked;
+                    update({ comments: v, screen: v ? draft.screen : false });
+                  }}
                 />
+                允许场内留言
               </label>
-              <div className="check-row">
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={draft.comments}
-                    onChange={(ev) => {
-                      const v = ev.target.checked;
-                      update({ comments: v, screen: v ? draft.screen : false });
-                    }}
-                  />
-                  允许场内留言
-                </label>
-                <label className={!draft.comments ? "muted" : undefined}>
-                  <input
-                    type="checkbox"
-                    checked={draft.comments && draft.screen}
-                    disabled={!draft.comments}
-                    onChange={(ev) => update({ screen: ev.target.checked })}
-                  />
-                  允许全站飘屏
-                </label>
-                <label className={!canHonor ? "muted" : undefined}>
-                  <input
-                    type="checkbox"
-                    checked={canHonor && draft.honor}
-                    disabled={!canHonor}
-                    onChange={(ev) => update({ honor: ev.target.checked })}
-                  />
-                  署名加入感谢墙{!canHonor ? "（需选公开署名）" : ""}
-                </label>
-              </div>
-            </>
-          )}
-        </details>
-
-        {trusted && (
-          <p>
-            <label>
-              <input
-                type="checkbox"
-                checked={draft.direct}
-                onChange={(ev) => update({ direct: ev.target.checked })}
-              />
-              白名单直接发布（免审）
-            </label>
-          </p>
+              <label className={!draft.comments ? "muted" : undefined}>
+                <input
+                  type="checkbox"
+                  checked={draft.comments && draft.screen}
+                  disabled={!draft.comments}
+                  onChange={(ev) => update({ screen: ev.target.checked })}
+                />
+                允许全站飘屏
+              </label>
+            </div>
+          </details>
         )}
 
         <div style={{ marginTop: 14 }}>
@@ -589,15 +603,20 @@ function DonateForm({
 }
 
 export default function Page() {
+  const [booting, setBooting] = useState(true);
+  const [bootError, setBootError] = useState("");
   const [cfg, setCfg] = useState({});
   const [me, setMe] = useState(null);
   const [data, setData] = useState({ rows: [] });
   const [tab, setTab] = useState("大厅");
   const [adminSub, setAdminSub] = useState("pools");
+  const [adminData, setAdminData] = useState(null);
+  const [adminLoading, setAdminLoading] = useState(false);
   const [filter, setFilter] = useState("all");
   const [toast, setToast] = useState(null);
   const [pendingKey, setPendingKey] = useState("");
   const [listLoading, setListLoading] = useState(false);
+  const [loadedMine, setLoadedMine] = useState(false);
   const [offset, setOffset] = useState(0);
   const [role, setRole] = useState("");
   const [page, setPage] = useState(0);
@@ -616,6 +635,7 @@ export default function Page() {
   const viewStateRef = useRef({ me: null, page: 0, mine: false });
   const toastTimerRef = useRef(null);
   const demoRef = useRef(null);
+  const mainRef = useRef(null);
   const navRef = useRef(null);
   const listTopRef = useRef(null);
 
@@ -644,6 +664,28 @@ export default function Page() {
       document.body.style.overflow = prev;
     };
   }, [overlayOpen]);
+
+  // Auto-scroll newly opened <details> panels into view so bottom options aren't cut off
+  useEffect(() => {
+    const root = mainRef.current;
+    if (!root) return;
+    const onToggle = (ev) => {
+      const el = ev.target;
+      if (!el || el.tagName !== "DETAILS" || !el.open) return;
+      requestAnimationFrame(() => {
+        const rect = el.getBoundingClientRect();
+        const safeBottom = window.innerHeight - 82; // leave clearance above fixed Player
+        if (rect.bottom > safeBottom) {
+          const need = rect.bottom - safeBottom;
+          const maxUp = Math.max(0, rect.top - 68); // keep <summary> below floating toast
+          const delta = Math.min(need, maxUp);
+          if (delta > 6) window.scrollBy({ top: delta, behavior: "smooth" });
+        }
+      });
+    };
+    root.addEventListener("toggle", onToggle, true);
+    return () => root.removeEventListener("toggle", onToggle, true);
+  }, []);
 
   // Prune stale inventory selections when inventory shrinks
   useEffect(() => {
@@ -689,6 +731,7 @@ export default function Page() {
         });
         if (v === verRef.current) {
           loadedMineRef.current = isMine;
+          setLoadedMine(isMine);
           offsetRef.current = a.now - Date.now();
           setOffset(offsetRef.current);
           setData(a);
@@ -722,31 +765,95 @@ export default function Page() {
     [me, page, mine, showToast, clearScheduledRefreshes],
   );
 
-  // Initial bootstrap
-  useEffect(() => {
-    (async () => {
-      try {
-        const c = await call("config");
-        setCfg(c);
-        const u = await call("me").catch(() => null);
-        setMe(u);
-        await load(u, 0, false, false);
-        if (c.local && !c.offline) {
-          try {
-            setRole(sessionStorage.role || "");
-          } catch {}
+  const bootstrap = useCallback(async () => {
+    setBooting(true);
+    setBootError("");
+    let savedTab = "大厅";
+    try {
+      const t = sessionStorage.getItem("bank-tab");
+      if (["大厅", "我的", "感谢墙", "投蛋", "后台"].includes(t)) savedTab = t;
+    } catch {}
+    const wantMine = savedTab === "我的";
+    try {
+      const boot = await call("boot" + (wantMine ? "?mine=1" : ""));
+      const c = boot.config || {};
+      const u = boot.me || null;
+      const d = boot.data || { rows: [] };
+      let nextTab = "大厅";
+      if (u && !u.claimOnly) {
+        if (
+          savedTab === "我的" ||
+          savedTab === "感谢墙" ||
+          (savedTab === "投蛋" && u.donor) ||
+          (savedTab === "后台" && (u.admin || u.sponsor))
+        ) {
+          nextTab = savedTab;
         }
-        const notice = new URLSearchParams(location.search).get("notice");
-        if (notice) {
-          showToast(notice, "info");
-          try {
-            history.replaceState(null, "", location.pathname);
-          } catch {}
-        }
-      } catch (e) {
-        showToast(e.message, "err");
       }
-    })();
+      if (u && d.now) {
+        offsetRef.current = d.now - Date.now();
+        setOffset(offsetRef.current);
+      }
+      const resolvedMine = !!u && !u.claimOnly && wantMine;
+      loadedMineRef.current = resolvedMine;
+      setLoadedMine(resolvedMine);
+      setCfg(c);
+      setMe(u);
+      setData(d);
+      setTab(nextTab);
+      if (c.local && !c.offline) {
+        try {
+          setRole(sessionStorage.role || "");
+        } catch {}
+      }
+      const notice = new URLSearchParams(location.search).get("notice");
+      if (notice) {
+        showToast(notice, "info");
+        try {
+          history.replaceState(null, "", location.pathname);
+        } catch {}
+      }
+      // Edge case: user had savedTab === "我的" (so we fetched mine=1), but ended up redirected to 大厅
+      if (u && !u.claimOnly && wantMine && nextTab !== "我的") {
+        load(u, 0, false, true);
+      }
+    } catch (e) {
+      setBootError(e?.message || "加载失败，请重试");
+      showToast(e?.message || "加载失败，请重试", "err");
+    } finally {
+      setBooting(false);
+    }
+  }, [showToast, load]);
+
+  const loadAdminData = useCallback(
+    async (query = "") => {
+      setAdminLoading(true);
+      try {
+        const res = await call("round", { action: "admin_data", query });
+        setAdminData(res);
+      } catch (e) {
+        showToast(e?.message || "加载后台数据失败", "err");
+      } finally {
+        setAdminLoading(false);
+      }
+    },
+    [showToast],
+  );
+
+  // Lazily fetch admin overview/users/logs/comments when entering stats or members sub-tabs
+  useEffect(() => {
+    if (
+      tab === "后台" &&
+      (adminSub === "stats" || adminSub === "members") &&
+      (me?.admin || me?.sponsor)
+    ) {
+      loadAdminData();
+    }
+  }, [tab, adminSub, me?.admin, me?.sponsor, loadAdminData]);
+
+  // Initial atomic bootstrap (1 round trip, 1 paint — no login-page flash)
+  useEffect(() => {
+    bootstrap();
   }, []);
 
   // Smart quiet polling (30s) — only when logged in, visible, idle, and not typing/in modal
@@ -843,6 +950,9 @@ export default function Page() {
     clearScheduledRefreshes();
     const nextMine = nextTab === "我的";
     setTab(nextTab);
+    try {
+      sessionStorage.setItem("bank-tab", nextTab);
+    } catch {}
     setPrizeModal(null);
     if (nextTab === "大厅" || nextTab === "我的" || nextTab === "后台") {
       setFilter("all");
@@ -882,6 +992,9 @@ export default function Page() {
         setRole(starter.who);
         setPage(0);
         setTab("大厅");
+        try {
+          sessionStorage.removeItem("bank-tab");
+        } catch {}
         setFilter("all");
         setPrizeModal(null);
         await load(u, 0, false, false);
@@ -909,6 +1022,7 @@ export default function Page() {
         setRole("");
         try {
           sessionStorage.removeItem("role");
+          sessionStorage.removeItem("bank-tab");
         } catch {}
         await call("logout", {});
         if (!args.role) {
@@ -974,11 +1088,21 @@ export default function Page() {
 
       if (res.msg) showToast(res.msg, "ok");
 
+      if (
+        ["settle_now", "clear_notices", "kick", "rules"].includes(action) &&
+        tab === "后台" &&
+        (adminSub === "stats" || adminSub === "members")
+      ) {
+        loadAdminData();
+      }
       if (action === "donate") {
         clearScheduledRefreshes();
         setPick([]);
         setDonateDraft(INITIAL_DRAFT);
         setTab("我的");
+        try {
+          sessionStorage.setItem("bank-tab", "我的");
+        } catch {}
         setPage(0);
         setFilter("all");
         await load(me, 0, true, false);
@@ -1011,9 +1135,21 @@ export default function Page() {
   const admin = me?.admin;
   const staff = data.staff;
   const history = data.history || {};
-  const cooldownEnd = history.last
-    ? history.last + (data.cooldown || 60) * 60000
-    : 0;
+  const rules = data.rules || {
+    cooldown: data.cooldown ?? 60,
+    dailyLimit: 2,
+    shortFullAction: "lock",
+    poolMutex: true,
+    flashMin: 1,
+    normalMin: 3,
+    shortMult: 5,
+    teaMin: 300,
+    teaCap: 100,
+  };
+  const cooldownEnd =
+    history.last && rules.cooldown > 0
+      ? history.last + rules.cooldown * 60000
+      : 0;
   const inCooldown = cooldownEnd > nowTs;
 
   const specialNames = useMemo(
@@ -1077,6 +1213,7 @@ export default function Page() {
   }, [categorizedRows, filter]);
 
   const claimOnly = !!me?.claimOnly;
+  const scopeSwitching = !claimOnly && listLoading && loadedMine !== mine;
   const showPoolList =
     claimOnly ||
     tab === "大厅" ||
@@ -1084,7 +1221,7 @@ export default function Page() {
     (tab === "后台" && adminSub === "pools");
 
   return (
-    <main>
+    <main ref={mainRef}>
       <style>{`
  *{box-sizing:border-box}body{margin:0;background:#fcf6df;color:#1b3a33;font:16px/1.55 system-ui}main{max-width:830px;margin:auto;padding:15px 15px 70px}
  header,article,section,dialog{background:#fffef7;border:2px solid #193b34;box-shadow:3px 4px #193b34;border-radius:14px;padding:18px;margin:15px 0;overflow-wrap:anywhere}
@@ -1102,9 +1239,9 @@ export default function Page() {
       {turnstileModal}
       <ActionModal modal={modal} onClose={closeModal} />
 
-      <Farm config={g.config} />
+      <Farm config={g.config} booting={booting} />
 
-      {!g.restricted && specialNames.length > 0 && (
+      {!booting && !g.restricted && specialNames.length > 0 && (
         <section
           style={{
             background: "#fff1bf",
@@ -1120,13 +1257,15 @@ export default function Page() {
           <div style={{ fontSize: 17, fontWeight: 800, color: "#864220" }}>
             {specialNames.join("　✿　")}
           </div>
-          <small>感谢每一位参与建设激荡银行的妈妈，也谢谢选择匿名的你。</small>
+          <small>
+            感谢每一位参与建设{g.config?.title || "激荡银行"}的妈妈，也谢谢选择匿名的你。
+          </small>
         </section>
       )}
 
-      <Feed items={g.feed} />
+      {!booting && <Feed items={g.feed} />}
 
-      {local && (
+      {!booting && local && (
         <section
           ref={demoRef}
           className={cfg.offline && me ? "demo short" : "demo"}
@@ -1193,7 +1332,22 @@ export default function Page() {
         </section>
       )}
 
-      {!me ? (
+      {booting ? (
+        <article className="boot-card" aria-busy="true">
+          <div className="skel-line" style={{ width: "36%", height: 22 }} />
+          <div className="skel-line" style={{ width: "82%" }} />
+          <div className="skel-line" style={{ width: "64%" }} />
+          <small className="muted">正在进入激荡银行…</small>
+        </article>
+      ) : bootError && !me && !local && !cfg.site ? (
+        <article>
+          <h2>暂时无法连接服务器</h2>
+          <p className="muted">{bootError}</p>
+          <button type="button" className="on" onClick={bootstrap}>
+            重新加载
+          </button>
+        </article>
+      ) : !me ? (
         <>
           <article>
             <h2>{g.restricted ? "仅成员可见" : "社区橱窗"}</h2>
@@ -1269,7 +1423,7 @@ export default function Page() {
                 <b>仅限领奖模式</b>
               ) : (
                 <>
-                  今日已中 <b>{history.today || 0}/2</b>
+                  今日已中 <b>{history.today || 0}/{rules.dailyLimit}</b>
                   {inCooldown && (
                     <>
                       {" · 冷却剩余 "}
@@ -1360,7 +1514,7 @@ export default function Page() {
               pick={pick}
               setPick={setPick}
               inventory={data.inventory || []}
-              trusted={data.profile?.trusted === 1}
+              rules={rules}
               local={local}
               submitting={pendingKey === "donate"}
               onSubmit={(payload) => run("donate", payload, "donate")}
@@ -1370,9 +1524,13 @@ export default function Page() {
           {!claimOnly && tab === "后台" && (
             <div className="subnav">
               {[
-                ["pools", `场次管理${filterCounts.review ? ` (${filterCounts.review}待审)` : ""}`],
-                ["stats", `数据与风控${data.reviews?.length ? ` (${data.reviews.length})` : ""}`],
-                ["settings", "站点与规则设置"],
+                ["pools", "场次管理"],
+                [
+                  "stats",
+                  `总览与风控${data.reviews?.length ? ` (${data.reviews.length})` : ""}`,
+                ],
+                ["members", "成员与日志"],
+                ["settings", "规则与站点"],
               ].map(([k, label]) => (
                 <button
                   type="button"
@@ -1388,12 +1546,23 @@ export default function Page() {
 
           {!claimOnly && tab === "后台" && adminSub === "stats" && (
             <>
+              <AdminOverview
+                adminData={adminData}
+                loading={adminLoading}
+                admin={admin}
+                pendingKey={pendingKey}
+                onRefresh={() => loadAdminData()}
+                run={run}
+                askConfirm={askConfirm}
+              />
               <Report data={data} offline={cfg.offline} />
               {data.reviews?.length > 0 ? (
                 data.reviews.map((v) => (
                   <article key={v.uid + v.pool}>
                     <div className="row">
-                      <b>{v.title}</b>
+                      <b>
+                        {v.title} · {v.userName || v.uid}
+                      </b>
                       <span className="chip badge-wait">
                         {
                           {
@@ -1406,7 +1575,7 @@ export default function Page() {
                       </span>
                     </div>
                     <p className="muted">
-                      原因：{v.reason}
+                      UID：{v.uid} · 原因：{v.reason}
                       {v.feedback
                         ? " · " +
                           { ok: "反馈正常", invalid: "反馈失效" }[v.feedback]
@@ -1468,11 +1637,38 @@ export default function Page() {
                   <p className="muted">当前没有待处理的风控复核记录。</p>
                 </article>
               )}
+              <AdminComments
+                comments={adminData?.recentComments || []}
+                pendingKey={pendingKey}
+                run={run}
+                askConfirm={askConfirm}
+                onChanged={() => loadAdminData()}
+              />
             </>
+          )}
+
+          {!claimOnly && tab === "后台" && adminSub === "members" && (
+            <AdminMembersAndLogs
+              adminData={adminData}
+              loading={adminLoading}
+              admin={admin}
+              pendingKey={pendingKey}
+              onSearch={(q) => loadAdminData(q)}
+              run={run}
+              askConfirm={askConfirm}
+              onMutated={() => loadAdminData()}
+            />
           )}
 
           {!claimOnly && tab === "后台" && adminSub === "settings" && (
             <>
+              {admin && (
+                <AdminRulesForm
+                  rules={rules}
+                  saving={pendingKey === "rules"}
+                  onSave={(payload) => run("rules", payload, "rules")}
+                />
+              )}
               {admin && (
                 <article>
                   <AdminTextForm
@@ -1506,38 +1702,7 @@ export default function Page() {
               )}
 
               <article>
-                <h2>报名与浏览设置</h2>
-                <p>
-                  中奖后需等 <b>{data.cooldown} 分钟</b> 才能再次报名，每天最多中
-                  2 次。
-                </p>
-                {admin && (
-                  <button
-                    type="button"
-                    disabled={pendingKey === "setting:cooldown"}
-                    onClick={() =>
-                      askInput({
-                        title: "修改中奖冷却时间",
-                        message: "请输入 1 到 1440 之间的分钟数。",
-                        inputType: "number",
-                        min: 1,
-                        max: 1440,
-                        defaultValue: String(data.cooldown || 60),
-                        required: true,
-                        confirmLabel: "保存",
-                        onConfirm: (value) =>
-                          run(
-                            "setting",
-                            { name: "cooldown", value },
-                            "setting:cooldown",
-                          ),
-                      })
-                    }
-                  >
-                    修改等待时间
-                  </button>
-                )}
-                <hr />
+                <h2>报名与浏览开关</h2>
                 <p>
                   当前
                   {data.settings?.stop === "1"
@@ -1624,7 +1789,7 @@ export default function Page() {
 
           {showPoolList && (
             <>
-              <div className="row" ref={listTopRef}>
+              <div className="row list-head" ref={listTopRef}>
                 <h2>
                   {claimOnly
                     ? "我的中奖记录"
@@ -1634,14 +1799,26 @@ export default function Page() {
                         ? "我的投蛋与报名"
                         : "奖池大厅"}
                 </h2>
-                <button
-                  type="button"
-                  className="lite"
-                  disabled={listLoading}
-                  onClick={() => load(me, page, mine, false)}
-                >
-                  {listLoading ? "刷新中…" : "刷新"}
-                </button>
+                <div>
+                  {tab === "后台" && staff && (
+                    <button
+                      type="button"
+                      className="lite"
+                      disabled={pendingKey === "settle_now"}
+                      onClick={() => run("settle_now", {}, "settle_now")}
+                    >
+                      {pendingKey === "settle_now" ? "结算中…" : "手动结算"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="lite"
+                    disabled={listLoading}
+                    onClick={() => load(me, page, mine, false)}
+                  >
+                    {listLoading ? "刷新中…" : "刷新"}
+                  </button>
+                </div>
               </div>
 
               {!claimOnly && (
@@ -1668,28 +1845,41 @@ export default function Page() {
                   </div>
 
                   <details className="rule-tip">
-                    <summary>本轮规则说明（点击展开）</summary>
+                    <summary>当前站内规则说明（点击展开）</summary>
                     <p>
-                      本轮长短池二选一：报过闪电或常规池，即使未中也不能再报本轮茶叶蛋；参加茶叶蛋后，本轮不能报短池。每人每日按北京时间最多中奖
-                      2 次，中奖冷却跨日有效。
+                      {rules.poolMutex
+                        ? "本轮长短池二选一：报过闪电或常规池，即使未中也不能再报本轮茶叶蛋；参加茶叶蛋后，本轮不能报短池。"
+                        : "当前已关闭长短池互斥，可自由同时报名短池与茶叶蛋。"}{" "}
+                      每人每日按北京时间最多中奖 {rules.dailyLimit} 次
+                      {rules.cooldown > 0
+                        ? `，中奖冷却 ${rules.cooldown} 分钟（跨日有效）。`
+                        : "，当前无冷却时间。"}
                     </p>
                   </details>
                 </>
               )}
 
-              {!visibleRows.length && (
-                <article>
-                  {listLoading
-                    ? "正在加载场次…"
-                    : filter !== "all"
-                      ? "当前筛选下暂无场次，可切换上方「全部」查看。"
-                      : me.donor
-                        ? "暂无场次，点击上方「投蛋」发起第一场。"
-                        : "暂无场次，等蛋妈妈发布后再来看看。"}
+              {scopeSwitching ? (
+                <article className="boot-card" aria-busy="true">
+                  <div className="skel-line" style={{ width: "32%", height: 20 }} />
+                  <div className="skel-line" style={{ width: "78%" }} />
+                  <div className="skel-line" style={{ width: "54%" }} />
                 </article>
-              )}
+              ) : (
+                <>
+                  {!visibleRows.length && (
+                    <article>
+                      {listLoading
+                        ? "正在加载场次…"
+                        : filter !== "all"
+                          ? "当前筛选下暂无场次，可切换上方「全部」查看。"
+                          : me.donor
+                            ? "暂无场次，点击上方「投蛋」发起第一场。"
+                            : "暂无场次，等蛋妈妈发布后再来看看。"}
+                    </article>
+                  )}
 
-              {visibleRows.map(({ row: x, meta }) => {
+                  {visibleRows.map(({ row: x, meta }) => {
                 const id = x.id;
                 const state = meta.label;
                 const pending = x.status === "review";
@@ -1844,7 +2034,7 @@ export default function Page() {
                             data.settings?.stop === "1" ||
                             !me.member ||
                             inCooldown ||
-                            (history.today || 0) >= 2
+                            (history.today || 0) >= rules.dailyLimit
                           }
                           onClick={() => {
                             if (x.question) {
@@ -1869,7 +2059,7 @@ export default function Page() {
                               ? "需能工智人身份组"
                               : inCooldown
                                 ? "冷却中"
-                                : (history.today || 0) >= 2
+                                : (history.today || 0) >= rules.dailyLimit
                                   ? "今日已满额"
                                   : "报名排队"}
                         </button>
@@ -1942,75 +2132,15 @@ export default function Page() {
                       ))}
 
                     {staff && pending && !x.own && (
-                      <>
-                        <button
-                          type="button"
-                          className="on"
-                          disabled={pendingKey === "approve:" + id}
-                          onClick={() => change("approve", {}, "approve:" + id)}
-                        >
-                          {pendingKey === "approve:" + id
-                            ? "发布中…"
-                            : "通过并发布"}
-                        </button>
-                        {x.kind !== "tea" && (
-                          <button
-                            type="button"
-                            className="lite"
-                            disabled={pendingKey === "approve:" + id}
-                            onClick={() =>
-                              askInput({
-                                title: "选择排期开放时间",
-                                message: "到达设定时间后将自动开放报名。",
-                                inputType: "datetime-local",
-                                defaultValue: defaultDateTimeLocal(10),
-                                required: true,
-                                confirmLabel: "按排期发布",
-                                onConfirm: (t) => {
-                                  const ts = Date.parse(t);
-                                  if (!Number.isFinite(ts)) {
-                                    showToast("时间格式无效", "err");
-                                    return;
-                                  }
-                                  change(
-                                    "approve",
-                                    { when: ts },
-                                    "approve:" + id,
-                                  );
-                                },
-                              })
-                            }
-                          >
-                            排期审核
-                          </button>
-                        )}
-                      </>
-                    )}
-
-                    {admin && tab === "后台" && (
                       <button
                         type="button"
-                        className="lite"
-                        disabled={pendingKey === "trust:" + x.author}
-                        onClick={() =>
-                          askConfirm({
-                            title: x.trusted
-                              ? "移除直发白名单？"
-                              : "授予直发白名单？",
-                            message: x.trusted
-                              ? "移除后，该投蛋妈妈的新场次将恢复管理员审核。"
-                              : "授予后，该投蛋妈妈可选择免审直接发布场次。",
-                            confirmLabel: "确认",
-                            onConfirm: () =>
-                              run(
-                                "trust",
-                                { id: x.author, on: !x.trusted },
-                                "trust:" + x.author,
-                              ),
-                          })
-                        }
+                        className="on"
+                        disabled={pendingKey === "approve:" + id}
+                        onClick={() => change("approve", {}, "approve:" + id)}
                       >
-                        {x.trusted ? "移除直发授权" : "授予直发权限"}
+                        {pendingKey === "approve:" + id
+                          ? "发布中…"
+                          : "通过并发布"}
                       </button>
                     )}
 
@@ -2122,6 +2252,24 @@ export default function Page() {
                               异常冻结
                             </button>
                           )}
+                          {admin && !pending && (
+                            <button
+                              type="button"
+                              className="on"
+                              disabled={pendingKey === "draw_now:" + id}
+                              onClick={() =>
+                                askConfirm({
+                                  title: "立即提前开奖？",
+                                  message: `将立刻封盘并按当前 ${x.current_count} 名报名者抽签发放 Key（未发出的退回库存）。`,
+                                  confirmLabel: "立即开奖",
+                                  onConfirm: () =>
+                                    change("draw_now", {}, "draw_now:" + id),
+                                })
+                              }
+                            >
+                              ⚡ 立即开奖
+                            </button>
+                          )}
                         </details>
                       )}
 
@@ -2169,6 +2317,8 @@ export default function Page() {
                   </article>
                 );
               })}
+                </>
+              )}
 
               <div className="row" style={{ marginTop: 12 }}>
                 {page > 0 ? (
@@ -2219,7 +2369,9 @@ export default function Page() {
             <details>
               <summary>小游戏 · 筹备中</summary>尚未开放。
             </details>
-            按北京时间每日最多中奖两次，冷却跨日有效。开奖时重新核验，达到限额者顺延。
+            按北京时间每日最多中奖 {rules.dailyLimit} 次
+            {rules.cooldown > 0 ? `，冷却 ${rules.cooldown} 分钟且跨日有效` : ""}
+            。开奖时重新核验，达到限额者顺延。
             {data.sponsors?.length ? " 感谢 " + data.sponsors.join("、") : ""}
           </footer>
         </>

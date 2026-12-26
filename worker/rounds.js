@@ -5,8 +5,51 @@ const clock = "cast(unixepoch('subsec')*1000 as integer)";
 const due = `select id from pools where status in ('open','scheduled','closed','paused') and json_extract(rules_json,'$.frozen') is null and coalesce(closed_at,draw_at)<${clock} order by coalesce(closed_at,draw_at),id limit 1`;
 const cd =
   "coalesce((select cast(value as integer) from settings where name='cooldown'),60)";
+const dailyCap =
+  "coalesce((select cast(value as integer) from settings where name='daily_limit'),2)";
+const mutexOn =
+  "coalesce((select value from settings where name='pool_mutex'),'1')='1'";
 const eligible = (uid, t) =>
-  `not exists(select 1 from wins w where w.uid=${uid} and w.at>${t}-60000*${cd}) and (select count(*) from wins w where w.uid=${uid} and w.at>=((${t}+28800000)/86400000)*86400000-28800000)<2`;
+  `not exists(select 1 from wins w where w.uid=${uid} and w.at>${t}-60000*${cd}) and (select count(*) from wins w where w.uid=${uid} and w.at>=((${t}+28800000)/86400000)*86400000-28800000)<${dailyCap}`;
+const RULE_KEYS = [
+  "visibility",
+  "stop",
+  "playlist",
+  "daily_limit",
+  "short_full_action",
+  "pool_mutex",
+  "flash_min",
+  "normal_min",
+  "short_mult",
+  "tea_min",
+  "tea_cap",
+];
+async function loadSettings(e) {
+  const rows = (
+    await e.DB.prepare(
+      `select name,value from settings where name in (${RULE_KEYS.map(() => "?").join(",")},'cooldown')`,
+    )
+      .bind(...RULE_KEYS)
+      .all()
+  ).results;
+  const map = Object.fromEntries(rows.map((x) => [x.name, x.value]));
+  const num = (k, def, min, max) => {
+    const v = Number(map[k]);
+    return Number.isInteger(v) && v >= min && v <= max ? v : def;
+  };
+  return {
+    raw: map,
+    cooldown: num("cooldown", 60, 0, 1440),
+    dailyLimit: num("daily_limit", 2, 1, 20),
+    shortFullAction: map.short_full_action === "draw" ? "draw" : "lock",
+    poolMutex: map.pool_mutex !== "0",
+    flashMin: num("flash_min", 1, 1, 60),
+    normalMin: num("normal_min", 3, 1, 180),
+    shortMult: num("short_mult", 5, 1, 20),
+    teaMin: num("tea_min", 300, 10, 1440),
+    teaCap: num("tea_cap", 100, 10, 500),
+  };
+}
 const sql =
   (e) =>
   (s, ...a) =>
@@ -112,10 +155,10 @@ export async function tick(e) {
   }
 }
 // Membership and the opposing ticket must be checked in the same INSERT.
-const clash = `exists(select 1 from tickets t join pools other on other.id=t.pool
+const clash = `(${mutexOn} and exists(select 1 from tickets t join pools other on other.id=t.pool
  where t.uid=?2 and other.status not in ('withdrawn','review') and (
  (p.duration_preset='slow' and other.duration_preset<>'slow' and (t.joined_at>=p.opens_at or other.status<>'settled' or coalesce(other.closed_at,other.draw_at)>p.opens_at))
- or (p.duration_preset<>'slow' and other.duration_preset='slow' and other.status<>'settled')))`;
+ or (p.duration_preset<>'slow' and other.duration_preset='slow' and other.status<>'settled'))))`;
 const conflictMsg = "本轮茶叶蛋与闪电、常规池互斥，短池未中也要等下一轮";
 export async function join(e, s, id, net, agent, local = false, answer = "") {
   const q = sql(e),
@@ -188,7 +231,7 @@ export async function join(e, s, id, net, agent, local = false, answer = "") {
     if (await e.DB.prepare(due).first())
       fail(409, "前序奖池正在结算，请稍后重试");
     if (!(await q(`select 1 where ${eligible("?1", clock)}`, uid).first()))
-      fail(409, "尚在冷却期或今日已中两次");
+      fail(409, "尚在冷却期或已达今日中奖上限");
     fail(
       409,
       "未入队，请检查开放时间、名额、问答及报名权限。不能报名自己的池。",
@@ -216,7 +259,7 @@ const present = (roster) => ({
   question: "",
   note: "随机分配不同接口的 Key，每人最多一枚",
 });
-async function publishTea(e, ops, id, donor, n, meta) {
+async function publishTea(e, ops, id, donor, n, meta, teaMin = 300) {
   const q = sql(e),
     target = await e.DB.prepare(
       "select * from pools where " + activeTea + " limit 1",
@@ -226,7 +269,8 @@ async function publishTea(e, ops, id, donor, n, meta) {
     const rules = { ...meta, ...present([entry]) };
     ops.push(
       q(
-        `update pools set status='scheduled',opens_at=${clock},draw_at=${clock}+18000000,full_action='draw',rules_json=? where id=? and status='review' and not exists(select 1 from pools where ${activeTea})`,
+        `update pools set status='scheduled',opens_at=${clock},draw_at=${clock}+?,full_action='draw',rules_json=? where id=? and status='review' and not exists(select 1 from pools where ${activeTea})`,
+        teaMin * 60000,
         JSON.stringify(rules),
         id,
       ),
@@ -278,7 +322,7 @@ async function publishTea(e, ops, id, donor, n, meta) {
     q(guard("changes()=" + n)),
   );
 }
-async function donate(e, s, b, profile) {
+async function donate(e, s, b, profile, cfg, isAdmin = false) {
   const q = sql(e),
     uid = s.uid;
   const title =
@@ -305,31 +349,29 @@ async function donate(e, s, b, profile) {
   if (!["flash", "normal", "tea"].includes(kind)) fail(400, "未知池型");
   if (h !== null && (!Number.isFinite(h) || h <= 0))
     fail(400, "请检查剩余时长");
-  const minutes = kind === "tea" ? 300 : kind === "flash" ? 1 : 3;
+  const minutes =
+    kind === "tea"
+      ? cfg.teaMin
+      : kind === "flash"
+        ? cfg.flashMin
+        : cfg.normalMin;
   if (kind === "tea" && h) fail(400, "共享池请使用有效期说明");
   if (kind === "tea") {
-    b.fixed = 100;
+    b.fixed = cfg.teaCap;
     b.parts = 1;
     b.when = 0;
-    if (k > 100) fail(400, "茶叶蛋每轮最多 100 枚");
+    if (k > cfg.teaCap) fail(400, `茶叶蛋每轮最多 ${cfg.teaCap} 枚`);
   }
+  const mult = bounded(b.mult || cfg.shortMult, 1, 20);
   const count = b.fixed
     ? bounded(b.fixed, k, 5000)
-    : k * bounded(b.mult || 5, 3, 10);
-  const direct = !!profile?.trusted && b.direct;
+    : Math.min(5000, k * mult);
+  const direct = (!!profile?.trusted || isAdmin) && !!b.direct;
   const nowMs = Date.now();
   const rawWhen = b.when ? Number(b.when) : 0;
   if (rawWhen && (!Number.isFinite(rawWhen) || rawWhen > nowMs + 30 * 86400000))
     fail(400, "排期时间无效，仅支持 30 天内");
   const when = Math.max(nowMs, rawWhen || 0);
-  if (!direct) {
-    const pendingCount = await q(
-      "select count(*) n from pools where donor=? and status='review'",
-      uid,
-    ).first("n");
-    if ((pendingCount || 0) >= 5)
-      fail(429, "当前待审核场次较多（上限 5 场），请待管理员审核后再投");
-  }
   const expiry = h ? nowMs + h * 3600000 : null;
   if (expiry && expiry <= when + minutes * 60000)
     fail(400, "预计开奖晚于刷新，请调整池型或排期");
@@ -362,7 +404,7 @@ async function donate(e, s, b, profile) {
     comments: b.comments !== false,
     screen: !!b.screen && b.comments !== false,
     expiry,
-    units: b.fixed ? "固定人数" : (b.mult || 5) + " 倍",
+    units: b.fixed ? "固定人数" : mult + " 倍",
     kind,
   };
   const info = bundle(b, (msg) => fail(400, msg));
@@ -392,7 +434,7 @@ async function donate(e, s, b, profile) {
     if (expiry && end >= expiry) fail(400, "最后一批预计超过刷新时间");
     const max = b.fixed
       ? Math.floor(count / parts) + (j >= parts - (count % parts) ? 1 : 0)
-      : size * (b.mult || 5);
+      : Math.min(5000, size * mult);
     ops.push(
       q(
         `insert into pools(id,donor,title,status,opens_at,draw_at,key_count,max_participants,full_action,duration_preset,rules_json) values(?,?,?,?,?,?,?,?,?,?,?)`,
@@ -404,7 +446,7 @@ async function donate(e, s, b, profile) {
         end,
         size,
         max,
-        kind === "tea" ? "draw" : "lock",
+        kind === "tea" ? "draw" : cfg.shortFullAction,
         kind === "tea" ? "slow" : kind,
         JSON.stringify(meta),
       ),
@@ -433,7 +475,8 @@ async function donate(e, s, b, profile) {
         );
     }
     ops.push(q(guard("(select count(*) from vault where pool=?)=?"), id, size));
-    if (direct && kind === "tea") await publishTea(e, ops, id, uid, size, meta);
+    if (direct && kind === "tea")
+      await publishTea(e, ops, id, uid, size, meta, cfg.teaMin);
   }
   try {
     await e.DB.batch(ops);
@@ -453,11 +496,170 @@ export async function business(e, s, p, b, local, r) {
   const profile = await q("select * from profiles where uid=?", uid).first();
   const staff = p.admin || (p.sponsor && profile?.mode === "co"),
     observe = staff || (p.sponsor && profile?.mode === "read");
-  const cooldown = await e.DB.prepare("select " + cd + " as n").first("n");
+  const cfg = await loadSettings(e);
+  const cooldown = cfg.cooldown;
   if (["list", "join", "claim"].includes(action))
     await settleAll(e).catch((err) => {
       if (action === "join") throw err;
     });
+  if (action === "admin_data") {
+    requireOk(observe, "需要管理或观察权限");
+    const search = txt(b.query, 40).toLowerCase();
+    const nowMs = Date.now();
+    const [overview, usersRes, logsRes, commentsRes, noticesRes] =
+      await e.DB.batch([
+        e.DB.prepare(
+          `select
+            (select count(distinct uid) from sessions where until>?1 and idle>?1) onlineSessions,
+            (select count(*) from users) totalUsers,
+            (select count(*) from pools where status in ('open','scheduled','paused') and json_extract(rules_json,'$.frozen') is null) openPools,
+            (select count(*) from notices where sent=0) unreadNotices`,
+        ).bind(nowMs),
+        e.DB.prepare(
+          `select u.uid, u.active, u.created_at,
+            coalesce(pr.alias,'') alias,
+            coalesce(pr.mode,'') mode,
+            ev.detail identity,
+            (select count(*) from wins w where w.uid=u.uid) winsTotal,
+            (select count(*) from wins w where w.uid=u.uid and w.at>=((?1+28800000)/86400000)*86400000-28800000) winsToday,
+            (select count(*) from vault v where v.donor=u.uid) donatedKeys,
+            exists(select 1 from sessions ss where ss.uid=u.uid and ss.until>?1 and ss.idle>?1) online
+           from users u
+           left join profiles pr on pr.uid=u.uid
+           left join events ev on ev.id='identity:'||u.uid
+           order by online desc, donatedKeys desc, u.created_at desc
+           limit 120`,
+        ).bind(nowMs),
+        e.DB.prepare(
+          `select e.id, e.actor, e.kind, e.target, e.detail, e.at, ev.detail actorIdentity
+           from events e
+           left join events ev on ev.id='identity:'||e.actor
+           where e.kind not in ('identity','answer')
+           order by e.at desc limit 50`,
+        ),
+        e.DB.prepare(
+          `select c.id, c.pool, c.uid, c.body, c.share, c.pinned, c.at,
+            p.title poolTitle, ev.detail authorIdentity
+           from comments c
+           join pools p on p.id=c.pool
+           left join events ev on ev.id='identity:'||c.uid
+           where c.hidden=0
+           order by c.at desc limit 30`,
+        ),
+        e.DB.prepare(
+          `select id, kind, retry, sent from notices order by sent asc, retry desc limit 20`,
+        ),
+      ]);
+    const parseId = (raw) => {
+      try {
+        return raw ? JSON.parse(raw) : {};
+      } catch {
+        return {};
+      }
+    };
+    const users = usersRes.results
+      .map((u) => {
+        const idObj = parseId(u.identity);
+        return {
+          uid: u.uid,
+          name: idObj.name || u.alias || u.uid,
+          avatar: idObj.avatar || null,
+          online: !!u.online,
+          winsTotal: u.winsTotal || 0,
+          winsToday: u.winsToday || 0,
+          donatedKeys: u.donatedKeys || 0,
+          createdAt: u.created_at,
+        };
+      })
+      .filter(
+        (u) =>
+          !search ||
+          u.uid.toLowerCase().includes(search) ||
+          u.name.toLowerCase().includes(search),
+      );
+    const logs = logsRes.results.map((l) => {
+      const idObj = parseId(l.actorIdentity);
+      return {
+        id: l.id,
+        actor: l.actor,
+        actorName: idObj.name || l.actor,
+        kind: l.kind,
+        target: l.target,
+        detail: l.detail,
+        at: l.at,
+      };
+    });
+    const recentComments = commentsRes.results.map((c) => {
+      const idObj = parseId(c.authorIdentity);
+      return {
+        id: c.id,
+        pool: c.pool,
+        poolTitle: c.poolTitle,
+        uid: c.uid,
+        authorName: idObj.name || c.uid,
+        body: c.body,
+        share: !!c.share,
+        pinned: !!c.pinned,
+        at: c.at,
+      };
+    });
+    return {
+      overview: overview.results[0] || {},
+      users,
+      logs,
+      recentComments,
+      notices: noticesRes.results,
+    };
+  }
+  if (action === "settle_now") {
+    requireOk(staff, "需要管理权限");
+    await tick(e);
+    return { msg: "已完成到期场次结算与过期记录清理" };
+  }
+  if (action === "clear_notices") {
+    requireOk(p.admin, "仅管理员可清除系统告警");
+    await e.DB.batch([
+      q("update notices set sent=1 where sent=0"),
+      audit(q, uid, "clear_notices", "notices"),
+    ]);
+    return { msg: "已标记全部系统告警为已处理" };
+  }
+  if (action === "kick") {
+    requireOk(p.admin, "仅管理员可强制注销会话");
+    const who = txt(b.who || b.id, 64);
+    requireOk(who && who !== uid, "不能强制注销自己的当前会话");
+    const del = await q("delete from sessions where uid=?", who).run();
+    await audit(q, uid, "kick", who, String(del.meta.changes || 0)).run();
+    return {
+      msg: del.meta.changes
+        ? `已强制注销该成员（清理 ${del.meta.changes} 个会话）`
+        : "该成员当前无活跃会话",
+    };
+  }
+  if (action === "rules") {
+    requireOk(p.admin, "仅管理员可修改站内核心规则");
+    const updates = [
+      ["cooldown", String(bounded(Number(b.cooldown), 0, 1440))],
+      ["daily_limit", String(bounded(Number(b.dailyLimit), 1, 20))],
+      [
+        "short_full_action",
+        b.shortFullAction === "draw" ? "draw" : "lock",
+      ],
+      ["pool_mutex", b.poolMutex ? "1" : "0"],
+      ["flash_min", String(bounded(Number(b.flashMin), 1, 60))],
+      ["normal_min", String(bounded(Number(b.normalMin), 1, 180))],
+      ["short_mult", String(bounded(Number(b.shortMult), 1, 20))],
+      ["tea_min", String(bounded(Number(b.teaMin), 10, 1440))],
+      ["tea_cap", String(bounded(Number(b.teaCap), 10, 500))],
+    ];
+    await e.DB.batch([
+      ...updates.map(([k, v]) =>
+        q("insert or replace into settings values(?,?)", k, v),
+      ),
+      audit(q, uid, "rules", "settings", JSON.stringify(Object.fromEntries(updates))),
+    ]);
+    return { msg: "核心玩法规则已保存并即时生效" };
+  }
   if (action === "list") {
     const { results } = await q(
       `select id,title,status,opens_at,draw_at,closed_at,key_count,max_participants,current_count,full_action,rules_json,(donor=?1 or exists(select 1 from json_each(p.rules_json,'$.roster') where value->>'$.uid'=?1)) own,
@@ -485,9 +687,15 @@ export async function business(e, s, p, b, local, r) {
     const reviews = staff
       ? (
           await e.DB.prepare(
-            `select r.*,p.title,v.feedback from reviews r join pools p on p.id=r.pool left join vault v on v.pool=r.pool and v.winner=r.uid order by r.at desc limit 50`,
+            `select r.*,p.title,v.feedback,ev.detail userIdentity from reviews r join pools p on p.id=r.pool left join vault v on v.pool=r.pool and v.winner=r.uid left join events ev on ev.id='identity:'||r.uid order by r.at desc limit 50`,
           ).all()
-        ).results
+        ).results.map(({ userIdentity, ...rv }) => {
+          let userName = rv.uid;
+          try {
+            if (userIdentity) userName = JSON.parse(userIdentity).name || rv.uid;
+          } catch {}
+          return { ...rv, userName };
+        })
       : [];
     const stats = observe
       ? await e.DB.prepare(
@@ -510,13 +718,6 @@ export async function business(e, s, p, b, local, r) {
           .includes(x.uid),
       )
       .map((x) => x.alias);
-    const settings = Object.fromEntries(
-      (
-        await e.DB.prepare(
-          "select * from settings where name in ('visibility','stop','playlist')",
-        ).all()
-      ).results.map((x) => [x.name, x.value]),
-    );
     return {
       rows: results.map(({ rules_json, ...x }) => ({
         ...x,
@@ -531,7 +732,18 @@ export async function business(e, s, p, b, local, r) {
       now: Date.now(),
       history,
       cooldown,
-      settings,
+      rules: {
+        cooldown: cfg.cooldown,
+        dailyLimit: cfg.dailyLimit,
+        shortFullAction: cfg.shortFullAction,
+        poolMutex: cfg.poolMutex,
+        flashMin: cfg.flashMin,
+        normalMin: cfg.normalMin,
+        shortMult: cfg.shortMult,
+        teaMin: cfg.teaMin,
+        teaCap: cfg.teaCap,
+      },
+      settings: cfg.raw,
       sponsors,
     };
   }
@@ -571,7 +783,7 @@ export async function business(e, s, p, b, local, r) {
         p.admin &&
         val.length <= 600 &&
         !/https?:|@|\d{12}/i.test(val)) ||
-        (key === "cooldown" && p.admin && bounded(+val, 1, 1440)) ||
+        (key === "cooldown" && p.admin && bounded(+val, 0, 1440)) ||
         (["visibility", "stop"].includes(key) && ["0", "1"].includes(val)) ||
         (key === "playlist" &&
           val.length < 1500 &&
@@ -584,6 +796,10 @@ export async function business(e, s, p, b, local, r) {
   } else if (action === "trust") {
     requireOk(p.admin && id);
     await e.DB.batch([
+      q(
+        `insert or ignore into users(uid,verified_until,active,created_at) values(?,0,1,${clock})`,
+        id,
+      ),
       q(
         "insert into profiles values(?,'quiet','',?) on conflict(uid) do update set trusted=excluded.trusted",
         id,
@@ -606,7 +822,7 @@ export async function business(e, s, p, b, local, r) {
       (!Array.isArray(b.reuse) || b.reuse.some((x) => typeof x !== "string"))
     )
       fail(400, "库存格式错误");
-    return donate(e, s, b, profile);
+    return donate(e, s, b, profile, cfg, !!p.admin);
   } else if (action === "join") {
     requireOk(p.member, "需持有能工智人身份组");
     const ip = r.headers.get("cf-connecting-ip") || uid;
@@ -730,9 +946,34 @@ export async function business(e, s, p, b, local, r) {
         a.donor,
         a.key_count,
         JSON.parse(a.rules_json),
+        cfg.teaMin,
       );
       await commit(e, ops, "共享池状态已变化，请刷新后重试");
       return { msg: "已加入茶叶蛋共享池" };
+    }
+    if (action === "draw_now") {
+      requireOk(p.admin, "仅管理员可手动提前开奖");
+      const mNow = JSON.parse(a.rules_json);
+      requireOk(
+        !mNow.frozen && ["scheduled", "open", "paused"].includes(a.status),
+        "当前场次状态不可提前开奖",
+      );
+      await commit(
+        e,
+        [
+          q(
+            `update pools set status='closed',closed_at=${clock} where id=? and status=? and rules_json=?`,
+            id,
+            a.status,
+            a.rules_json,
+          ),
+          q(guard("changes()=1")),
+          audit(q, uid, "draw_now", id),
+        ],
+        "场次状态已变化，请刷新核对",
+      );
+      await settleAll(e).catch(() => {});
+      return { msg: "已提前封盘并触发开奖" };
     }
     const m = JSON.parse(a.rules_json),
       now = Date.now();

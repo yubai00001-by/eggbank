@@ -202,7 +202,7 @@ export function Thread({
             {rows.some((v) => v.pinned) ? "♥ 妈妈已翻牌" : ""}
           </summary>
           {rows.length === 0 && (
-            <small>还没有留言。报名后可以向投蛋妈妈说声谢谢。</small>
+            <small>还没有留言，来向投蛋妈妈说声谢谢吧。</small>
           )}
           {rows.map((v) => (
             <div key={v.id} className={"letter " + (v.pinned ? "pinned" : "")}>
@@ -262,52 +262,50 @@ export function Thread({
               )}
             </div>
           ))}
-          {!!x.joined && (
-            <form
-              onSubmit={async (ev) => {
-                ev.preventDefault();
-                if (!text.trim()) return;
-                const ok = await change(
-                  "comment",
-                  { text: text.trim(), share: !!x.screen && share },
-                  "comment:" + x.id,
-                );
-                if (ok) {
-                  setText("");
-                  setShare(false);
-                }
-              }}
-            >
-              <textarea
-                rows="2"
-                maxLength={120}
-                required
-                value={text}
-                onChange={(ev) => setText(ev.target.value)}
-                placeholder="留一句感谢吧，每人每场最多 3 条（不含链接或联系方式）"
-              />
-              <div className="row">
-                {!!x.screen ? (
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={share}
-                      onChange={(ev) => setShare(ev.target.checked)}
-                    />
-                    同意公开飘屏和感谢墙引用
-                  </label>
-                ) : (
-                  <span />
-                )}
-                <small>{text.length}/120</small>
-              </div>
-              <p>
-                <button type="submit" disabled={commenting || !text.trim()}>
-                  {commenting ? "发送中…" : "送出感谢"}
-                </button>
-              </p>
-            </form>
-          )}
+          <form
+            onSubmit={async (ev) => {
+              ev.preventDefault();
+              if (!text.trim()) return;
+              const ok = await change(
+                "comment",
+                { text: text.trim(), share: !!x.screen && share },
+                "comment:" + x.id,
+              );
+              if (ok) {
+                setText("");
+                setShare(false);
+              }
+            }}
+          >
+            <textarea
+              rows="2"
+              maxLength={120}
+              required
+              value={text}
+              onChange={(ev) => setText(ev.target.value)}
+              placeholder="留一句感谢吧，每人每场最多 3 条（不用抽奖也能感谢）"
+            />
+            <div className="row">
+              {!!x.screen ? (
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={share}
+                    onChange={(ev) => setShare(ev.target.checked)}
+                  />
+                  同意公开飘屏和感谢墙引用
+                </label>
+              ) : (
+                <span />
+              )}
+              <small>{text.length}/120</small>
+            </div>
+            <p>
+              <button type="submit" disabled={commenting || !text.trim()}>
+                {commenting ? "发送中…" : "送出感谢"}
+              </button>
+            </p>
+          </form>
           <small>显示最近及置顶的 20 条，请勿发布个人信息或 Key。</small>
         </details>
       )}
@@ -379,10 +377,28 @@ export function Player() {
     [repeat, setRepeat] = useState(false),
     [err, setErr] = useState("");
   const offline = import.meta.env.MODE === "offline";
-  const audioRef = useRef(null),
+  const wrapRef = useRef(null),
+    audioRef = useRef(null),
     badRef = useRef(0),
     tokenRef = useRef(0),
     prefsReadyRef = useRef(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (ev) => {
+      if (wrapRef.current && !wrapRef.current.contains(ev.target))
+        setOpen(false);
+    };
+    const onKey = (ev) => {
+      if (ev.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
 
   useEffect(() => {
     let prefs = {};
@@ -454,8 +470,8 @@ export function Player() {
   }
 
   return (
-    <div className="player">
-      <style>{`.player{position:fixed;z-index:5;bottom:14px;right:12px;max-width:calc(100vw - 28px);font:14px system-ui;color:#213b34}.player button{margin:3px}.player .deck input[type=file]{display:block;max-width:100%;font-size:13px;padding:5px}.player .deck input[type=range]{display:block;width:100%;border:none;background:transparent;padding:0;margin:4px 0;accent-color:#245749}.player .deck p{margin:8px 0}.disc{display:inline-block;border-radius:50%;width:28px;height:28px;vertical-align:middle;background:radial-gradient(circle,#fff8da 7%,#ef865c 9% 24%,#243735 26% 44%,#6b7469 45% 48%,#1b2d31 49%);border-top:2px solid #8bb18c;margin-right:5px}.deck{background:#fff9d8;box-shadow:3px 4px #243735;border:2px solid #243735;padding:10px;border-radius:10px;max-width:265px;margin-bottom:8px}.player>button{display:block;margin-left:auto}.go{animation:spin 1.8s infinite steps(12)}.player i{position:absolute;right:5px;animation:notes 1.2s infinite steps(6)}@keyframes spin{to{transform:rotate(360deg)}}@keyframes notes{to{transform:translate(-14px,-34px);opacity:0}}`}</style>
+    <div className="player" ref={wrapRef}>
+      <style>{`.player{position:fixed;z-index:5;bottom:14px;right:12px;max-width:calc(100vw - 28px);font:14px system-ui;color:#213b34}.player button{margin:3px}.player .deck label{display:block;margin-top:8px}.player .deck input[type=file]{display:block;max-width:100%;font-size:13px;padding:5px}.player .deck input[type=range]{display:block;width:100%;border:none;background:transparent;padding:0;margin:4px 0;accent-color:#245749}.player .deck p{margin:8px 0}.disc{display:inline-block;border-radius:50%;width:28px;height:28px;vertical-align:middle;background:radial-gradient(circle,#fff8da 7%,#ef865c 9% 24%,#243735 26% 44%,#6b7469 45% 48%,#1b2d31 49%);border-top:2px solid #8bb18c;margin-right:5px}.deck{background:#fff9d8;box-shadow:3px 4px #243735;border:2px solid #243735;padding:10px;border-radius:10px;max-width:265px;margin-bottom:8px}.player>button{display:block;margin-left:auto}.go{animation:spin 1.8s infinite steps(12)}.player i{position:absolute;right:5px;animation:notes 1.2s infinite steps(6)}@keyframes spin{to{transform:rotate(360deg)}}@keyframes notes{to{transform:translate(-14px,-34px);opacity:0}}`}</style>
       <audio
         ref={audioRef}
         preload="none"
