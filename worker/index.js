@@ -1,6 +1,7 @@
-import { tick } from "./rounds.js";
+import { tick, settleAll } from "./rounds.js";
 import handler from "vinext/server/fetch-handler";
 import { api } from "./api.js";
+
 export default {
   async fetch(request, env, ctx) {
     if (new URL(request.url).pathname.startsWith("/bank/")) {
@@ -13,17 +14,24 @@ export default {
     return handler.fetch(request, env, ctx);
   },
   async scheduled(event, e) {
-    await e.DB.batch(
-      ["sessions", "oauth_states", "rates"].map((table) =>
-        e.DB.prepare(
-          "DELETE FROM " +
-            table +
-            " WHERE rowid IN (SELECT rowid FROM " +
-            table +
-            " WHERE until<=? LIMIT 100)",
-        ).bind(Date.now()),
-      ),
-    );
-    await tick(e);
+    const runCleanup =
+      !event?.scheduledTime ||
+      new Date(event.scheduledTime).getUTCMinutes() % 10 === 0;
+    if (runCleanup) {
+      await e.DB.batch(
+        ["sessions", "oauth_states", "rates"].map((table) =>
+          e.DB.prepare(
+            "DELETE FROM " +
+              table +
+              " WHERE rowid IN (SELECT rowid FROM " +
+              table +
+              " WHERE until<=? LIMIT 1000)",
+          ).bind(Date.now()),
+        ),
+      );
+      await tick(e);
+    } else {
+      await settleAll(e).catch(() => {});
+    }
   },
 };

@@ -1,7 +1,8 @@
 "use client";
 import React, { useState, useEffect, useRef } from "react";
+
 export function Feed({ items = [] }) {
-  const [pause, P] = useState(false);
+  const [pause, setPause] = useState(false);
   if (!items.length) return null;
   const line =
     items.map((x) => "✦ " + x.title + "　" + x.text).join("　　　 ") +
@@ -19,10 +20,13 @@ export function Feed({ items = [] }) {
           {line + line}
         </span>
       </div>
-      <button onClick={() => P(!pause)}>{pause ? "继续" : "暂停"}</button>
+      <button type="button" onClick={() => setPause(!pause)}>
+        {pause ? "继续" : "暂停"}
+      </button>
     </div>
   );
 }
+
 export function Wall({ g }) {
   const rows = g?.wall || [],
     s = g?.sponsors || [],
@@ -80,60 +84,116 @@ export function Wall({ g }) {
     </article>
   );
 }
-export function Thread({ x, g, admin, change, busy }) {
+
+function PrivacyForm({ x, change, saving }) {
+  const [comments, setComments] = useState(!!x.comments);
+  const [screen, setScreen] = useState(!!x.screen);
+  const [honor, setHonor] = useState(!!x.honor);
+  const [dirty, setDirty] = useState(false);
+
+  useEffect(() => {
+    if (!dirty) {
+      setComments(!!x.comments);
+      setScreen(!!x.screen);
+      setHonor(!!x.honor);
+    }
+  }, [x.comments, x.screen, x.honor, dirty]);
+
+  return (
+    <details>
+      <summary>互动与署名设置</summary>
+      <form
+        onSubmit={async (ev) => {
+          ev.preventDefault();
+          const ok = await change(
+            "privacy",
+            { comments, screen: comments && screen, honor },
+            "privacy:" + x.id,
+          );
+          if (ok) setDirty(false);
+        }}
+      >
+        <div className="check-row">
+          <label>
+            <input
+              type="checkbox"
+              checked={comments}
+              onChange={(ev) => {
+                const v = ev.target.checked;
+                setComments(v);
+                if (!v) setScreen(false);
+                setDirty(true);
+              }}
+            />
+            允许留言
+          </label>
+          <label className={!comments ? "muted" : undefined}>
+            <input
+              type="checkbox"
+              checked={comments && screen}
+              disabled={!comments}
+              onChange={(ev) => {
+                setScreen(ev.target.checked);
+                setDirty(true);
+              }}
+            />
+            允许飘屏
+          </label>
+          {(x.named || x.honor) && (
+            <label>
+              <input
+                type="checkbox"
+                checked={honor}
+                onChange={(ev) => {
+                  setHonor(ev.target.checked);
+                  setDirty(true);
+                }}
+              />
+              感谢墙署名
+            </label>
+          )}
+        </div>
+        <p>
+          <button type="submit" disabled={saving}>
+            {saving ? "保存中…" : "保存本场设置"}
+          </button>
+        </p>
+      </form>
+    </details>
+  );
+}
+
+export function Thread({
+  x,
+  g,
+  admin,
+  change,
+  pendingKey,
+  serverNow,
+  askConfirm,
+  claimOnly,
+}) {
+  const [text, setText] = useState("");
+  const [share, setShare] = useState(false);
   const rows = (g?.threads || []).filter((v) => v.pool === x.id);
-  if (["review", "withdrawn"].includes(x.status) || x.opens_at > Date.now())
+  const nowTs = serverNow || Date.now();
+  if (
+    claimOnly ||
+    ["review", "withdrawn"].includes(x.status) ||
+    x.opens_at > nowTs
+  )
     return null;
+
+  const commenting = pendingKey === "comment:" + x.id;
+
   return (
     <>
       {x.own && x.kind !== "tea" && (
-        <details>
-          <summary>互动与署名设置</summary>
-          <form
-            key={[x.comments, x.screen, x.honor].join()}
-            onSubmit={(ev) => {
-              ev.preventDefault();
-              const f = new FormData(ev.currentTarget);
-              change("privacy", {
-                comments: f.has("comments"),
-                screen: f.has("screen"),
-                honor: f.has("honor"),
-              });
-            }}
-          >
-            <label>
-              <input
-                name="comments"
-                type="checkbox"
-                defaultChecked={!!x.comments}
-              />
-              允许留言
-            </label>
-            　
-            <label>
-              <input
-                name="screen"
-                type="checkbox"
-                defaultChecked={!!x.screen}
-              />
-              允许飘屏
-            </label>
-            　
-            {(x.named || x.honor) && (
-              <label>
-                <input
-                  name="honor"
-                  type="checkbox"
-                  defaultChecked={!!x.honor}
-                />
-                感谢墙署名
-              </label>
-            )}
-            <p>
-              <button>保存本场设置</button>
-            </p>
-          </form>
-        </details>
+        <PrivacyForm
+          x={x}
+          change={change}
+          saving={pendingKey === "privacy:" + x.id}
+        />
       )}
       {!!x.comments && (
         <details>
@@ -153,23 +213,36 @@ export function Thread({ x, g, admin, change, busy }) {
               </small>
               <p>{v.body}</p>
               <button
+                type="button"
                 className="lite"
-                disabled={v.mine || !!v.liked}
-                onClick={() => change("like", { mid: v.id })}
+                disabled={v.mine || !!v.liked || pendingKey === "like:" + v.id}
+                onClick={() => change("like", { mid: v.id }, "like:" + v.id)}
               >
                 ♥ {v.hearts}
               </button>
               {x.own && x.kind !== "tea" && (
-                <button onClick={() => change("pin", { mid: v.id })}>
+                <button
+                  type="button"
+                  disabled={pendingKey === "pin:" + v.id}
+                  onClick={() => change("pin", { mid: v.id }, "pin:" + v.id)}
+                >
                   {v.pinned ? "取消翻牌" : "妈妈翻牌"}
                 </button>
               )}
               {(x.own || admin) && (
                 <button
+                  type="button"
                   className="lite"
+                  disabled={pendingKey === "hide:" + v.id}
                   onClick={() =>
-                    confirm("隐藏后将同时移出飘屏。确认隐藏？") &&
-                    change("hide", { mid: v.id })
+                    askConfirm({
+                      title: "隐藏这条留言？",
+                      message: "隐藏后将同时移出飘屏，操作不可撤销。",
+                      confirmLabel: "确认隐藏",
+                      danger: true,
+                      onConfirm: () =>
+                        change("hide", { mid: v.id }, "hide:" + v.id),
+                    })
                   }
                 >
                   隐藏
@@ -177,8 +250,12 @@ export function Thread({ x, g, admin, change, busy }) {
               )}
               {!!v.mine && !!v.share && (
                 <button
+                  type="button"
                   className="lite"
-                  onClick={() => change("unshare", { mid: v.id })}
+                  disabled={pendingKey === "unshare:" + v.id}
+                  onClick={() =>
+                    change("unshare", { mid: v.id }, "unshare:" + v.id)
+                  }
                 >
                   撤销公开
                 </button>
@@ -189,32 +266,45 @@ export function Thread({ x, g, admin, change, busy }) {
             <form
               onSubmit={async (ev) => {
                 ev.preventDefault();
-                const form = ev.currentTarget;
-                const f = new FormData(form);
-                if (
-                  await change("comment", {
-                    text: f.get("text"),
-                    share: f.has("share"),
-                  })
-                )
-                  form.reset();
+                if (!text.trim()) return;
+                const ok = await change(
+                  "comment",
+                  { text: text.trim(), share: !!x.screen && share },
+                  "comment:" + x.id,
+                );
+                if (ok) {
+                  setText("");
+                  setShare(false);
+                }
               }}
             >
               <textarea
-                name="text"
                 rows="2"
                 maxLength={120}
                 required
-                placeholder="留一句感谢吧，每人每场最多 3 条"
+                value={text}
+                onChange={(ev) => setText(ev.target.value)}
+                placeholder="留一句感谢吧，每人每场最多 3 条（不含链接或联系方式）"
               />
-              {!!x.screen && (
-                <label>
-                  <input name="share" type="checkbox" />
-                  同意公开飘屏和感谢墙引用
-                </label>
-              )}
+              <div className="row">
+                {!!x.screen ? (
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={share}
+                      onChange={(ev) => setShare(ev.target.checked)}
+                    />
+                    同意公开飘屏和感谢墙引用
+                  </label>
+                ) : (
+                  <span />
+                )}
+                <small>{text.length}/120</small>
+              </div>
               <p>
-                <button disabled={busy}>送出感谢</button>
+                <button type="submit" disabled={commenting || !text.trim()}>
+                  {commenting ? "发送中…" : "送出感谢"}
+                </button>
               </p>
             </form>
           )}
@@ -224,15 +314,35 @@ export function Thread({ x, g, admin, change, busy }) {
     </>
   );
 }
-export function Brand({ config = {}, run }) {
+
+export function Brand({ config = {}, run, pendingKey }) {
+  const [form, setForm] = useState({
+    title: config.title || "",
+    banner: config.banner || "",
+    notice: config.notice || "",
+  });
+  const [dirty, setDirty] = useState(false);
+
+  useEffect(() => {
+    if (!dirty) {
+      setForm({
+        title: config.title || "",
+        banner: config.banner || "",
+        notice: config.notice || "",
+      });
+    }
+  }, [config.title, config.banner, config.notice, dirty]);
+
+  const saving = pendingKey === "brand";
+
   return (
     <details>
       <summary>站名、横幅和公告</summary>
       <form
-        key={JSON.stringify(config)}
-        onSubmit={(ev) => {
+        onSubmit={async (ev) => {
           ev.preventDefault();
-          run("brand", Object.fromEntries(new FormData(ev.currentTarget)));
+          const ok = await run("brand", form, "brand");
+          if (ok) setDirty(false);
         }}
       >
         {[
@@ -242,46 +352,61 @@ export function Brand({ config = {}, run }) {
         ].map(([k, n, l]) => (
           <label key={k}>
             {n}
-            <input name={k} maxLength={l} defaultValue={config[k] || ""} />
+            <input
+              maxLength={l}
+              value={form[k]}
+              onChange={(ev) => {
+                setForm((prev) => ({ ...prev, [k]: ev.target.value }));
+                setDirty(true);
+              }}
+            />
           </label>
         ))}
-        <button>更新站点</button>
+        <button type="submit" disabled={saving}>
+          {saving ? "保存中…" : "更新站点"}
+        </button>
       </form>
     </details>
   );
 }
+
 export function Player() {
-  const [list, L] = useState([]),
-    [open, O] = useState(false),
-    [on, S] = useState(false),
-    [vol, V] = useState(0.35),
-    [index, I] = useState(0),
-    [repeat, R] = useState(false),
-    [err, E] = useState("");
+  const [list, setList] = useState([]),
+    [open, setOpen] = useState(false),
+    [on, setOn] = useState(false),
+    [vol, setVol] = useState(0.35),
+    [index, setIndex] = useState(0),
+    [repeat, setRepeat] = useState(false),
+    [err, setErr] = useState("");
   const offline = import.meta.env.MODE === "offline";
-  const a = useRef(null),
-    bad = useRef(0),
-    token = useRef(0);
+  const audioRef = useRef(null),
+    badRef = useRef(0),
+    tokenRef = useRef(0),
+    prefsReadyRef = useRef(false);
+
   useEffect(() => {
     let prefs = {};
     try {
       prefs = JSON.parse(localStorage.getItem("bank-player") || "{}");
     } catch {}
-    V(prefs.vol ?? 0.35);
-    R(!!prefs.repeat);
-    I(prefs.index || 0);
+    setVol(prefs.vol ?? 0.35);
+    setRepeat(!!prefs.repeat);
+    setIndex(prefs.index || 0);
+    prefsReadyRef.current = true;
     let previous = "";
     function change(ev) {
       const value = ev.detail || "";
       if (previous === value) return;
       previous = value;
-      token.current++;
-      a.current.pause();
-      a.current.removeAttribute("src");
-      S(false);
-      E("");
-      bad.current = 0;
-      L(
+      tokenRef.current++;
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.removeAttribute("src");
+      }
+      setOn(false);
+      setErr("");
+      badRef.current = 0;
+      setList(
         value
           .split("\n")
           .map((v) => v.trim())
@@ -292,49 +417,54 @@ export function Player() {
     change({ detail: window.bankMusic });
     return () => window.removeEventListener("bank-music", change);
   }, []);
+
   useEffect(() => {
+    if (audioRef.current) audioRef.current.volume = vol;
+    if (!prefsReadyRef.current) return;
     try {
       localStorage.setItem(
         "bank-player",
         JSON.stringify({ vol, index, repeat }),
       );
     } catch {}
-    a.current.volume = vol;
   }, [vol, index, repeat]);
+
   async function play(i, again = false) {
-    if (!list.length) return;
+    if (!list.length || !audioRef.current) return;
     const j = i % list.length,
-      n = ++token.current;
-    I(j);
-    E("");
-    a.current.muted = false;
-    if (!again || !a.current.getAttribute("src")) a.current.src = list[j];
+      n = ++tokenRef.current;
+    setIndex(j);
+    setErr("");
+    audioRef.current.muted = false;
+    if (!again || !audioRef.current.getAttribute("src"))
+      audioRef.current.src = list[j];
     try {
-      await a.current.play();
-      if (n === token.current) {
-        S(true);
-        bad.current = 0;
+      await audioRef.current.play();
+      if (n === tokenRef.current) {
+        setOn(true);
+        badRef.current = 0;
       }
     } catch {
-      if (n !== token.current) return;
-      if (++bad.current < list.length) return play(j + 1);
-      S(false);
-      E("歌单暂时无法播放，请检查音源");
-      bad.current = 0;
+      if (n !== tokenRef.current) return;
+      if (++badRef.current < list.length) return play(j + 1);
+      setOn(false);
+      setErr("歌单暂时无法播放，请检查音源");
+      badRef.current = 0;
     }
   }
+
   return (
     <div className="player">
-      <style>{`.player{position:fixed;z-index:5;bottom:14px;right:12px;max-width:calc(100vw - 28px);font:14px system-ui;color:#213b34}.player button{margin:3px} .player .deck input{display:block;max-width:100%;font-size:13px;padding:5px}.player .deck p{margin:8px 0}.disc{display:inline-block;border-radius:50%;width:28px;height:28px;vertical-align:middle;background:radial-gradient(circle,#fff8da 7%,#ef865c 9% 24%,#243735 26% 44%,#6b7469 45% 48%,#1b2d31 49%);border-top:2px solid #8bb18c;margin-right:5px}.deck{background:#fff9d8;box-shadow:3px 4px #243735;border:2px solid #243735;padding:10px;border-radius:10px;max-width:265px}.player>button{display:block;margin-left:auto}.go{animation:spin 1.8s infinite steps(12)}.player i{position:absolute;right:5px;animation:notes 1.2s infinite steps(6)}@keyframes spin{to{transform:rotate(360deg)}}@keyframes notes{to{transform:translate(-14px,-34px);opacity:0}}`}</style>
+      <style>{`.player{position:fixed;z-index:5;bottom:14px;right:12px;max-width:calc(100vw - 28px);font:14px system-ui;color:#213b34}.player button{margin:3px}.player .deck input[type=file]{display:block;max-width:100%;font-size:13px;padding:5px}.player .deck input[type=range]{display:block;width:100%;border:none;background:transparent;padding:0;margin:4px 0;accent-color:#245749}.player .deck p{margin:8px 0}.disc{display:inline-block;border-radius:50%;width:28px;height:28px;vertical-align:middle;background:radial-gradient(circle,#fff8da 7%,#ef865c 9% 24%,#243735 26% 44%,#6b7469 45% 48%,#1b2d31 49%);border-top:2px solid #8bb18c;margin-right:5px}.deck{background:#fff9d8;box-shadow:3px 4px #243735;border:2px solid #243735;padding:10px;border-radius:10px;max-width:265px;margin-bottom:8px}.player>button{display:block;margin-left:auto}.go{animation:spin 1.8s infinite steps(12)}.player i{position:absolute;right:5px;animation:notes 1.2s infinite steps(6)}@keyframes spin{to{transform:rotate(360deg)}}@keyframes notes{to{transform:translate(-14px,-34px);opacity:0}}`}</style>
       <audio
-        ref={a}
+        ref={audioRef}
         preload="none"
         onEnded={() => play(index + 1)}
         loop={repeat}
         onError={() => {
-          if (on && a.current.src) {
-            S(false);
-            E("音源中断，请切换曲目");
+          if (on && audioRef.current?.src) {
+            setOn(false);
+            setErr("音源中断，请切换曲目");
           }
         }}
       />
@@ -343,20 +473,20 @@ export function Player() {
           <b>田野唱片机</b>
           {offline && (
             <label>
-              <p>仅在本机播放自己的音频</p>
+              <div style={{ margin: "6px 0" }}>仅在本机播放自己的音频</div>
               <input
                 type="file"
                 accept="audio/*"
                 multiple
                 onChange={(ev) => {
-                  token.current++;
-                  a.current.pause();
-                  S(false);
-                  E("");
-                  a.current.removeAttribute("src");
+                  tokenRef.current++;
+                  audioRef.current?.pause();
+                  setOn(false);
+                  setErr("");
+                  audioRef.current?.removeAttribute("src");
                   list.forEach((u) => URL.revokeObjectURL(u));
-                  I(0);
-                  L(
+                  setIndex(0);
+                  setList(
                     Array.from(ev.target.files).map((f) =>
                       URL.createObjectURL(f),
                     ),
@@ -374,21 +504,26 @@ export function Player() {
                   : "暂无歌单，等待站长添加授权音源。")}
           </p>
           <button
+            type="button"
             disabled={!list.length}
             onClick={() => {
               if (on) {
-                token.current++;
-                a.current.pause();
-                S(false);
+                tokenRef.current++;
+                audioRef.current?.pause();
+                setOn(false);
               } else play(index, true);
             }}
           >
             {on ? "暂停" : "播放"}
           </button>
-          <button disabled={!list.length} onClick={() => play(index + 1)}>
+          <button
+            type="button"
+            disabled={!list.length}
+            onClick={() => play(index + 1)}
+          >
             下一首
           </button>
-          <button onClick={() => R(!repeat)}>
+          <button type="button" onClick={() => setRepeat(!repeat)}>
             {repeat ? "单曲循环" : "列表循环"}
           </button>
           <label>
@@ -399,12 +534,16 @@ export function Player() {
               max="1"
               step=".05"
               value={vol}
-              onChange={(ev) => V(Number(ev.target.value))}
+              onChange={(ev) => setVol(Number(ev.target.value))}
             />
           </label>
         </div>
       )}
-      <button aria-expanded={open} onClick={() => O(!open)}>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
         <span className={"disc " + (on ? "go" : "")} />
         {on && <i>♫</i>}
         {open ? "收起" : "唱片机"}

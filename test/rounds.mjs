@@ -279,7 +279,7 @@ test("public whitelist, registered participant, consent, pinned hearts, withdraw
     interact(e, session(uid), person, { action: "comment", id, text, share });
   await assert.rejects(note("player", "no", true));
   await player("join", { id });
-  await note("player", "private", false);
+  await note("player", "private\nline2", false);
   await note("player", "public", true);
   const pub = await garden(e);
   assert.equal(pub.feed[0].text, "public");

@@ -3,6 +3,7 @@ import { business } from "./rounds.js";
 import { nonce, tag, seal, open, sign, verify } from "./crypto.js";
 import { permissions } from "./policy.js";
 import { discord, member, headers, token, fail, Stop } from "./discord.js";
+
 const q = (e, s, ...b) => e.DB.prepare(s).bind(...b);
 const reply = (data, status = 200, h = {}) =>
   Response.json(data, {
@@ -27,6 +28,114 @@ const set = (key, v, max, local) =>
   "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" +
   max +
   (local ? "" : "; Secure");
+
+const SESSION_TTL_MS = 28800 * 1000;
+const IDLE_TTL_MS = 7200 * 1000;
+const HUMAN_WINDOW_MS = 3600 * 1000;
+
+const PRIVILEGED_ACTIONS = new Set([
+  "approve",
+  "freeze",
+  "restore",
+  "void",
+  "pause",
+  "resume",
+  "withdraw",
+  "note",
+  "trust",
+  "setting",
+  "hold",
+  "release",
+  "brand",
+  "profile",
+]);
+
+const ALLOWED_ROUND_VERIFY = new Set([
+  "join",
+  "donate",
+  "claim",
+  "appeal",
+  "comment",
+]);
+
+function roundVerifyActions(e) {
+  return String(e.TURNSTILE_ROUND_ACTIONS || "")
+    .split(",")
+    .map((x) => x.trim())
+    .filter((x) => ALLOWED_ROUND_VERIFY.has(x));
+}
+
+let gardenCache = { at: 0, origin: "", data: null };
+
+async function readJson(r) {
+  let b;
+  try {
+    b = await r.json();
+  } catch {
+    fail(400, "请求格式错误");
+  }
+  if (!b || typeof b !== "object" || Array.isArray(b)) fail(400, "请求格式错误");
+  return b;
+}
+
+async function verifyTurnstile(e, challenge, hostname, expectedAction, send) {
+  const tokenStr = typeof challenge === "string" ? challenge.trim() : "";
+  if (!tokenStr) return false;
+  try {
+    const res = await send(
+      "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+      {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(5000),
+        body: new URLSearchParams({
+          secret: e.TURNSTILE_SECRET,
+          response: tokenStr,
+        }),
+      },
+    );
+    if (!res.ok) return false;
+    const v = await res.json();
+    return !!(v.success && v.hostname === hostname && v.action === expectedAction);
+  } catch {
+    return false;
+  }
+}
+
+async function needsSmartJoinVerify(e, s, r) {
+  const now = Date.now();
+  // Require fresh human proof every 1 hour to defeat unattended AFK join scripts
+  const validUntil = Math.max(
+    Number(s.human_until) || 0,
+    s.until - (SESSION_TTL_MS - HUMAN_WINDOW_MS),
+  );
+  if (now > validUntil) return true;
+  // Require Turnstile if user has an unresolved watch/held review
+  const flagged = await q(
+    e,
+    "SELECT 1 FROM reviews WHERE uid=? AND status IN ('watch','held') LIMIT 1",
+    s.uid,
+  ).first();
+  if (flagged) return true;
+  // Require Turnstile if the current IP already saw >=2 other UIDs joining in the last 15m
+  const ip = r.headers.get("cf-connecting-ip");
+  if (ip) {
+    const net = await tag(
+      e.RISK_HMAC_SECRET,
+      Math.floor(now / 86400000) + "/" + ip,
+    );
+    const peers = await q(
+      e,
+      "SELECT count(distinct uid) n FROM signals WHERE net=? AND uid<>? AND at>?",
+      net,
+      s.uid,
+      now - 900000,
+    ).first("n");
+    if ((peers || 0) >= 2) return true;
+  }
+  return false;
+}
+
 const canClaim = (e, id) =>
   q(
     e,
@@ -34,6 +143,7 @@ const canClaim = (e, id) =>
     id,
     "settled",
   ).first();
+
 export async function issue(e, id, roles, t, local = false) {
   const p = permissions(e, id, roles),
     allowed = p.donor || p.member;
@@ -57,21 +167,23 @@ export async function issue(e, id, roles, t, local = false) {
   ops.push(
     q(
       e,
-      "INSERT INTO sessions(sid,uid,access,token,expires,checked,idle,until) VALUES(?,?,?,?,?,?,?,?)",
+      "INSERT INTO sessions(sid,uid,access,token,expires,checked,idle,until,human_until) VALUES(?,?,?,?,?,?,?,?,?)",
       sid,
       id,
       JSON.stringify(allowed ? roles : null),
       allowed ? await seal(e.OAUTH_TOKEN_SECRET, JSON.stringify(t), sid) : "",
       now + t.expires_in * 1000,
       now,
-      now + 1800000,
+      now + IDLE_TTL_MS,
       now + ttl * 1000,
+      now + HUMAN_WINDOW_MS,
     ),
   );
   await e.DB.batch(ops);
   return set(name(local), signed, ttl, local);
 }
-async function session(e, r, local) {
+
+async function session(e, r, local, touchIdle = true) {
   let sid;
   try {
     sid = await verify(e, read(r, name(local)));
@@ -87,17 +199,18 @@ async function session(e, r, local) {
     now,
   ).first();
   if (!s) fail(401, "会话已过期");
-  if (s.idle - now < 1500000)
+  if (touchIdle && s.idle - now < IDLE_TTL_MS - 300000)
     await q(
       e,
       "UPDATE sessions SET idle=? WHERE sid=?",
-      now + 1800000,
+      now + IDLE_TTL_MS,
       sid,
     ).run();
   return s;
 }
+
 export async function claimCheck(e, r, id, local = false) {
-  const s = await session(e, r, local);
+  const s = await session(e, r, local, false);
   const a = await q(
     e,
     "SELECT v.id FROM vault v JOIN pools p ON p.id=v.pool WHERE v.id=? AND winner=? AND p.status='settled'",
@@ -107,13 +220,15 @@ export async function claimCheck(e, r, id, local = false) {
   if (!a) fail(403, "无领取权限");
   return true;
 }
+
 async function check(e, s, local, manage, send) {
   let roles = JSON.parse(s.access);
   const now = Date.now();
+  // Refresh slightly before the 300s join boundary (270s) to avoid race/skew false rejections
   if (
     roles !== null &&
     !local &&
-    now - s.checked >= (manage ? 60000 : 300000)
+    now - s.checked >= (manage ? 60000 : 270000)
   ) {
     const lock = await q(
       e,
@@ -150,6 +265,7 @@ async function check(e, s, local, manage, send) {
         await refresh();
         roles = await member(e, s.uid, t, send);
       }
+      const checkedAt = Date.now();
       const p = permissions(e, s.uid, roles);
       const keep = p.donor || p.member;
       await e.DB.batch([
@@ -157,13 +273,13 @@ async function check(e, s, local, manage, send) {
           e,
           "UPDATE sessions SET access=?,checked=?,lease=0 WHERE sid=?",
           JSON.stringify(keep ? roles : null),
-          now,
+          checkedAt,
           s.sid,
         ),
         q(
           e,
           "UPDATE users SET verified_until=?,active=? WHERE uid=?",
-          keep ? now + 300000 : 0,
+          keep ? checkedAt + 300000 : 0,
           +keep,
           s.uid,
         ),
@@ -173,7 +289,7 @@ async function check(e, s, local, manage, send) {
         await q(
           e,
           "UPDATE sessions SET access='null',token='',until=min(until,?) WHERE uid=?",
-          now + 600000,
+          checkedAt + 600000,
           s.uid,
         ).run();
       }
@@ -186,6 +302,7 @@ async function check(e, s, local, manage, send) {
   }
   return { ...permissions(e, s.uid, roles || []), claimOnly: roles === null };
 }
+
 async function rate(e, r, action) {
   const now = Date.now(),
     bucket = await tag(
@@ -204,6 +321,7 @@ async function rate(e, r, action) {
   ).first();
   if (!a) fail(429, "请稍候再试", 60);
 }
+
 export async function api(r, e, local = false, send = fetch) {
   const u = new URL(r.url),
     path = u.pathname.slice(6),
@@ -225,6 +343,9 @@ export async function api(r, e, local = false, send = fetch) {
           "SESSION_SIGNING_SECRET",
           "SESSION_ENCRYPTION_SECRET",
           "OAUTH_TOKEN_SECRET",
+          "KEY_ENCRYPTION_SECRET",
+          "KEY_FINGERPRINT_SECRET",
+          "KEY_VERSION",
         ].every((k) => e[k]))
     )
       fail(503, "请完成独立环境配置");
@@ -237,13 +358,29 @@ export async function api(r, e, local = false, send = fetch) {
     )
       fail(403, "请求来源不符");
     if (path === "garden" && r.method === "GET") {
-      if (!local) await rate(e, r, "garden");
+      if (!local) {
+        const now = Date.now();
+        if (
+          gardenCache.data &&
+          gardenCache.origin === e.APP_ORIGIN &&
+          now - gardenCache.at < 10000
+        )
+          return reply(gardenCache.data);
+        await rate(e, r, "garden");
+        const data = await garden(e);
+        gardenCache = { at: now, origin: e.APP_ORIGIN, data };
+        return reply(data);
+      }
       return reply(await garden(e));
     }
     if (path === "config")
-      return reply({ local, site: local ? "" : e.TURNSTILE_SITE_KEY });
+      return reply({
+        local,
+        site: local ? "" : e.TURNSTILE_SITE_KEY,
+        roundVerify: local ? [] : roundVerifyActions(e),
+      });
     if (import.meta.env?.DEV && path === "mock" && local && post) {
-      const { role } = await r.json();
+      const { role } = await readJson(r);
       const map = {
         member: ["active"],
         guest2: ["active"],
@@ -268,20 +405,8 @@ export async function api(r, e, local = false, send = fetch) {
     const redirect_uri = e.APP_ORIGIN + "/bank/callback";
     if (path === "start" && post && !local) {
       await rate(e, r, "start");
-      const { challenge } = await r.json();
-      const v = await (
-        await send(
-          "https://challenges.cloudflare.com/turnstile/v0/siteverify",
-          {
-            method: "POST",
-            body: new URLSearchParams({
-              secret: e.TURNSTILE_SECRET,
-              response: challenge,
-            }),
-          },
-        )
-      ).json();
-      if (!v.success || v.hostname !== u.hostname || v.action !== "login")
+      const { challenge } = await readJson(r);
+      if (!(await verifyTurnstile(e, challenge, u.hostname, "login", send)))
         fail(403, "请重新完成人机验证");
       const state = nonce(),
         binding = nonce();
@@ -357,57 +482,60 @@ export async function api(r, e, local = false, send = fetch) {
       });
     }
     if (path === "round" && post) {
-      const s = await session(e, r, local);
-      const b = await r.json();
+      const b = await readJson(r);
       const action = b.action;
       if (typeof action !== "string" || action.length > 16)
         fail(400, "请求错误");
+      // Passive list polls do NOT extend idle TTL, stopping infinite AFK loops
+      const s = await session(e, r, local, action !== "list");
       const exempt = ["claim", "feedback", "appeal"].includes(action);
       const p = exempt
         ? {}
-        : await check(
-            e,
-            s,
-            local,
-            !["list", "join", "donate"].includes(action),
-            send,
-          );
-      if (action !== "list") {
-        const bucket = await tag(
-          e.RISK_HMAC_SECRET,
-          [s.uid, action, Math.floor(Date.now() / 60000)].join(":"),
-        );
-        const limit = action === "donate" ? 6 : action === "join" ? 10 : 30;
-        if (
-          !(await q(
-            e,
-            "insert into rates values(?,1,?) on conflict(bucket) do update set n=n+1 where n<? returning n",
-            bucket,
-            Date.now() + 120000,
-            limit,
-          ).first())
-        )
-          fail(429, "操作频繁，请稍后重试", 60);
-        if (
-          !local &&
-          ["join", "donate", "claim", "appeal", "comment"].includes(action)
-        ) {
-          const v = await (
-            await send(
-              "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+        : await check(e, s, local, PRIVILEGED_ACTIONS.has(action), send);
+      const bucket = await tag(
+        e.RISK_HMAC_SECRET,
+        [s.uid, action, Math.floor(Date.now() / 60000)].join(":"),
+      );
+      const limit = action === "donate" ? 6 : action === "join" ? 10 : 30;
+      if (
+        !(await q(
+          e,
+          "insert into rates values(?,1,?) on conflict(bucket) do update set n=n+1 where n<? returning n",
+          bucket,
+          Date.now() + 120000,
+          limit,
+        ).first())
+      )
+        fail(429, "操作频繁，请稍后重试", 60);
+
+      if (!local) {
+        const forced = roundVerifyActions(e).includes(action);
+        const smartJoin =
+          action === "join" && !forced && (await needsSmartJoinVerify(e, s, r));
+        if (forced || smartJoin) {
+          if (!b.challenge) {
+            return reply(
               {
-                method: "POST",
-                body: new URLSearchParams({
-                  secret: e.TURNSTILE_SECRET,
-                  response: b.challenge || "",
-                }),
+                error: "请完成安全验证后继续",
+                verifyRequired: true,
+                verifyAction: "bank",
               },
-            )
-          ).json();
-          if (!v.success || v.hostname !== u.hostname || v.action !== "bank")
+              403,
+            );
+          }
+          if (!(await verifyTurnstile(e, b.challenge, u.hostname, "bank", send)))
             fail(403, "请重新完成人机验证");
+          if (action === "join") {
+            await q(
+              e,
+              "UPDATE sessions SET human_until=? WHERE sid=?",
+              Date.now() + HUMAN_WINDOW_MS,
+              s.sid,
+            ).run();
+          }
         }
       }
+
       if (
         [
           "comment",
@@ -418,9 +546,12 @@ export async function api(r, e, local = false, send = fetch) {
           "privacy",
           "brand",
         ].includes(action)
-      )
+      ) {
+        gardenCache.at = 0;
         return reply(await interact(e, s, p, b));
+      }
       const result = await business(e, s, p, b, local, r);
+      if (action !== "list") gardenCache.at = 0;
       if (action === "list" && !p.claimOnly)
         result.garden = await garden(
           e,
@@ -430,12 +561,12 @@ export async function api(r, e, local = false, send = fetch) {
       return reply(result);
     }
     if (path === "logout" && post) {
-      const s = await session(e, r, local).catch(() => null);
+      const s = await session(e, r, local, false).catch(() => null);
       if (s) await q(e, "DELETE FROM sessions WHERE sid=?", s.sid).run();
       return reply({}, 200, { "Set-Cookie": set(name(local), "", 0, local) });
     }
     if (path === "me" || (path.startsWith("probe/") && post)) {
-      const s = await session(e, r, local);
+      const s = await session(e, r, local, false);
       const p = await check(
         e,
         s,
@@ -454,6 +585,7 @@ export async function api(r, e, local = false, send = fetch) {
     const known = err instanceof Stop,
       status = known ? err.status : 503,
       error = known ? err.message : "服务暂不可用，请稍后重试";
+    if (!known) console.error("[bank api error]", path, err);
     if (path === "callback")
       return reply({}, 303, {
         Location: "/?notice=" + encodeURIComponent(error),

@@ -1,10 +1,13 @@
 "use client";
+import React, { useEffect, useState, useRef, useCallback, useMemo } from "react";
 import Prize from "./Prize.jsx";
 import Report from "./report.jsx";
-import React, { useEffect, useState, useRef } from "react";
 import { Farm, style } from "./farm.jsx";
 import { Wall, Feed, Thread, Brand } from "./community.jsx";
-const names = {
+import { useTurnstile } from "./turnstile.jsx";
+import { Countdown, ToastBanner, ActionModal } from "./modals.jsx";
+
+const ROLE_NAMES = {
   member: "成员 A",
   guest2: "成员 B",
   guest3: "成员 C",
@@ -14,266 +17,819 @@ const names = {
   sponsor: "赞助妈妈",
   denied: "无组访客",
 };
-const fmt = (t) =>
-  new Date(t).toLocaleString("zh-CN", {
+
+const POOL_KINDS = {
+  flash: "闪电池",
+  normal: "常规池",
+  tea: "茶叶蛋池",
+};
+
+const INITIAL_DRAFT = {
+  kind: "normal",
+  baseUrl: "",
+  models: "",
+  validity: "",
+  instructions: "",
+  codes: "",
+  privacy: "anon",
+  alias: "",
+  note: "",
+  question: "",
+  comments: true,
+  screen: false,
+  honor: false,
+  direct: false,
+};
+
+function fmtTime(t) {
+  return new Date(t).toLocaleString("zh-CN", {
     month: "numeric",
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
   });
-const time = (t) =>
-  [Math.floor(t / 3600), Math.floor(t / 60) % 60, t % 60]
-    .map((n) => String(n).padStart(2, "0"))
-    .join(":");
-const kinds = { flash: "闪电池", normal: "常规池", tea: "茶叶蛋池" };
+}
+
+function defaultDateTimeLocal(minutesAhead = 10) {
+  const d = new Date(Date.now() + minutesAhead * 60000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return (
+    d.getFullYear() +
+    "-" +
+    pad(d.getMonth() + 1) +
+    "-" +
+    pad(d.getDate()) +
+    "T" +
+    pad(d.getHours()) +
+    ":" +
+    pad(d.getMinutes())
+  );
+}
+
 async function call(path, data) {
   if (import.meta.env.MODE === "offline" && window.bankDemo)
     return window.bankDemo(path, data);
-  const res = await fetch(
-    "/bank/" + path,
-    data
-      ? {
-          method: "POST",
-          headers: { "content-type": "application/json", "x-bank": "1" },
-          body: JSON.stringify(data),
-        }
-      : {},
-  );
-  const x = await res.json();
-  if (!res.ok) throw Error(x.error || "操作失败");
-  return x;
-}
-export default function Page() {
-  const [cfg, C] = useState({}),
-    [me, U] = useState(null),
-    [data, D] = useState({ rows: [] }),
-    [tab, T] = useState("大厅"),
-    [msg, M] = useState(""),
-    [busy, B] = useState(false),
-    [now, N] = useState(0),
-    [role, R] = useState(""),
-    [page, P] = useState(0),
-    [key, K] = useState(""),
-    [kind, H] = useState("normal"),
-    [challenge, V] = useState(""),
-    [pick, A] = useState([]),
-    [ready, Y] = useState(false);
-  const lock = useRef(false),
-    ver = useRef(0),
-    offset = useRef(0),
-    widget = useRef(null);
-  const mine = tab === "我的",
-    local = cfg.local;
-  async function load(user = me, current = page, my = mine) {
-    if (!user) {
-      const v = ++ver.current;
-      try {
-        const g = await call("garden");
-        if (v === ver.current) D({ rows: [], garden: g });
-      } catch (e) {
-        M(e.message);
-      }
-      return;
-    }
-    const v = ++ver.current;
+  let res;
+  try {
+    res = await fetch(
+      "/bank/" + path,
+      data
+        ? {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bank": "1" },
+            body: JSON.stringify(data),
+          }
+        : {},
+    );
+  } catch {
+    throw new Error("网络连接失败，请检查网络或代理后重试");
+  }
+  const text = await res.text();
+  let json = {};
+  if (text) {
     try {
-      const a = await call("round", {
-        action: "list",
-        mine: my,
-        page: current,
-      });
-      if (v === ver.current) {
-        offset.current = a.now - Date.now();
-        N(a.now);
-        D(a);
-      }
-    } catch (e) {
-      if (v === ver.current) {
-        M(e.message);
-        if (e.message.includes("登录") || e.message.includes("会话")) {
-          U(null);
-          K("");
-          D({ rows: [] });
-        }
-      }
+      json = JSON.parse(text);
+    } catch {
+      if (!res.ok)
+        throw new Error(`服务响应异常（HTTP ${res.status}），请稍后重试`);
     }
   }
+  if (!res.ok) {
+    const err = new Error(json.error || `操作失败（HTTP ${res.status}）`);
+    err.status = res.status;
+    err.verifyRequired = !!json.verifyRequired;
+    err.verifyAction = json.verifyAction || "bank";
+    throw err;
+  }
+  return json;
+}
+
+function getPoolState(x, nowTs) {
+  if (x.frozen) return { label: "异常冻结", badge: "badge-err", group: "other" };
+  if (x.status === "review")
+    return { label: "待审核", badge: "badge-wait", group: "review" };
+  if (x.status === "settled")
+    return { label: "已开奖", badge: "badge-done", group: "settled" };
+  if (x.status === "withdrawn")
+    return { label: "已撤回", badge: "badge-done", group: "other" };
+  if (x.status === "closed" || x.draw_at <= nowTs)
+    return { label: "结算中", badge: "badge-wait", group: "active" };
+  if (x.status === "paused")
+    return { label: "暂停报名", badge: "badge-wait", group: "active" };
+  if (x.opens_at > nowTs)
+    return { label: "未开放", badge: "badge-wait", group: "active" };
+  if (x.current_count >= x.max_participants)
+    return { label: "已满员", badge: "badge-wait", group: "active" };
+  return { label: "可报名", badge: "badge-open", group: "joinable" };
+}
+
+function AdminTextForm({
+  title,
+  desc,
+  value,
+  maxLength,
+  rows = 4,
+  buttonLabel,
+  saving,
+  onSave,
+}) {
+  const [text, setText] = useState(value || "");
+  const [dirty, setDirty] = useState(false);
+
+  useEffect(() => {
+    if (!dirty) setText(value || "");
+  }, [value, dirty]);
+
+  return (
+    <form
+      onSubmit={async (ev) => {
+        ev.preventDefault();
+        const ok = await onSave(text.trim());
+        if (ok) setDirty(false);
+      }}
+    >
+      {title && <h2>{title}</h2>}
+      {desc && <p className="muted">{desc}</p>}
+      <textarea
+        rows={rows}
+        maxLength={maxLength}
+        value={text}
+        onChange={(ev) => {
+          setText(ev.target.value);
+          setDirty(true);
+        }}
+      />
+      <button type="submit" disabled={saving}>
+        {saving ? "保存中…" : buttonLabel}
+      </button>
+    </form>
+  );
+}
+
+function SponsorProfileForm({ profile, saving, onSave }) {
+  const [mode, setMode] = useState(profile?.mode || "quiet");
+  const [alias, setAlias] = useState(profile?.alias || "");
+  const [dirty, setDirty] = useState(false);
+
+  useEffect(() => {
+    if (!dirty) {
+      setMode(profile?.mode || "quiet");
+      setAlias(profile?.alias || "");
+    }
+  }, [profile?.mode, profile?.alias, dirty]);
+
+  return (
+    <form
+      onSubmit={async (ev) => {
+        ev.preventDefault();
+        const ok = await onSave({ mode, alias: alias.trim() });
+        if (ok) setDirty(false);
+      }}
+    >
+      <select
+        value={mode}
+        onChange={(ev) => {
+          setMode(ev.target.value);
+          setDirty(true);
+        }}
+      >
+        <option value="quiet">轻量免打扰</option>
+        <option value="read">只读观察</option>
+        <option value="co">协同管理</option>
+      </select>
+      <input
+        maxLength={24}
+        placeholder="首页特别鸣谢署名，留空隐身"
+        value={alias}
+        onChange={(ev) => {
+          setAlias(ev.target.value);
+          setDirty(true);
+        }}
+      />
+      <button type="submit" disabled={saving}>
+        {saving ? "保存中…" : "保存选择"}
+      </button>
+    </form>
+  );
+}
+
+function DonateForm({
+  draft,
+  setDraft,
+  pick,
+  setPick,
+  inventory,
+  trusted,
+  local,
+  submitting,
+  onSubmit,
+}) {
+  const [invOpen, setInvOpen] = useState(pick.length > 0);
+  const update = (patch) => setDraft((prev) => ({ ...prev, ...patch }));
+
+  const parsed = useMemo(() => {
+    const lines = draft.codes
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const unique = new Set(lines);
+    const dupCount = lines.length - unique.size;
+    const tooLong = lines.filter((c) => c.length > 200).length;
+    const nonTest = local
+      ? lines.filter((c) => !c.startsWith("TEST-")).length
+      : 0;
+    const maxAllowed = draft.kind === "tea" ? 100 : 500;
+    const total = lines.length + pick.length;
+    return {
+      lines,
+      count: lines.length,
+      dupCount,
+      tooLong,
+      nonTest,
+      maxAllowed,
+      total,
+      overLimit: total > maxAllowed,
+    };
+  }, [draft.codes, draft.kind, pick.length, local]);
+
+  const onlyReuse = parsed.count === 0 && pick.length > 0;
+  const canHonor = draft.privacy === "named" || draft.privacy === "discord";
+
+  const hasValidationError =
+    parsed.total === 0 ||
+    parsed.dupCount > 0 ||
+    parsed.tooLong > 0 ||
+    parsed.nonTest > 0 ||
+    parsed.overLimit ||
+    (!onlyReuse && !draft.baseUrl.trim());
+
+  const handleSubmit = (ev) => {
+    ev.preventDefault();
+    const payload = {
+      kind: draft.kind,
+      title: draft.kind === "tea" ? "茶叶蛋共享池" : POOL_KINDS[draft.kind],
+      parts: 1,
+      minutes: draft.kind === "tea" ? 300 : draft.kind === "flash" ? 1 : 3,
+      reuse: pick,
+      codes: draft.codes,
+      baseUrl: onlyReuse ? "" : draft.baseUrl.trim(),
+      models: onlyReuse ? "" : draft.models.trim(),
+      validity: onlyReuse ? "" : draft.validity.trim(),
+      instructions: onlyReuse ? "" : draft.instructions.trim(),
+      privacy: draft.privacy,
+      alias: draft.privacy === "named" ? draft.alias.trim() : "",
+      note: draft.kind === "tea" ? "" : draft.note.trim(),
+      question: draft.kind === "tea" ? "" : draft.question.trim(),
+      comments: draft.kind !== "tea" && draft.comments,
+      screen: draft.kind !== "tea" && draft.comments && draft.screen,
+      honor: draft.kind !== "tea" && canHonor && draft.honor,
+      direct: trusted ? draft.direct : false,
+    };
+    onSubmit(payload);
+  };
+
+  return (
+    <article>
+      <form onSubmit={handleSubmit}>
+        <h2>我要投蛋</h2>
+        <div className="filters">
+          {Object.entries(POOL_KINDS).map(([k, v]) => (
+            <button
+              type="button"
+              className={draft.kind === k ? "on" : "lite"}
+              key={k}
+              onClick={() => update({ kind: k })}
+            >
+              {v}
+            </button>
+          ))}
+        </div>
+        <p className="muted">
+          {draft.kind === "tea"
+            ? "共享同一轮，100 个报名位，满员即开，最长 5 小时。追加不扩容、不延时，审核通过时加入当时开放的一轮。"
+            : `开放后 ${draft.kind === "flash" ? 1 : 3} 分钟开奖，满员锁定等截止。`}
+        </p>
+
+        {inventory.length > 0 && (
+          <details
+            open={invOpen}
+            onToggle={(ev) => setInvOpen(ev.currentTarget.open)}
+          >
+            <summary>
+              可续开库存 · {inventory.length} 枚
+              {pick.length > 0 ? `（已选 ${pick.length} 枚）` : ""}
+            </summary>
+            <div style={{ marginBottom: 8 }}>
+              <button
+                type="button"
+                className="lite"
+                onClick={() =>
+                  setPick(pick.length === inventory.length ? [] : inventory)
+                }
+              >
+                {pick.length === inventory.length ? "取消全选" : "全选库存"}
+              </button>
+            </div>
+            <div className="check-row">
+              {inventory.map((id, i) => (
+                <label key={id}>
+                  <input
+                    type="checkbox"
+                    checked={pick.includes(id)}
+                    onChange={(ev) =>
+                      setPick(
+                        ev.target.checked
+                          ? [...pick, id]
+                          : pick.filter((x) => x !== id),
+                      )
+                    }
+                  />
+                  库存 {i + 1}
+                </label>
+              ))}
+            </div>
+          </details>
+        )}
+
+        <label style={{ display: "block", marginTop: 12 }}>
+          API Key 列表 · 每行一个
+          <textarea
+            rows="4"
+            value={draft.codes}
+            required={!pick.length}
+            placeholder={
+              local
+                ? "TEST-001（每行一个）"
+                : `每行粘贴一个 Key，最多 ${parsed.maxAllowed} 枚`
+            }
+            onChange={(ev) => update({ codes: ev.target.value })}
+          />
+        </label>
+
+        <div className="key-meta">
+          <span className={parsed.overLimit ? "bad" : "good"}>
+            共 {parsed.total} / {parsed.maxAllowed} 枚
+            {pick.length > 0
+              ? `（新填 ${parsed.count} + 库存 ${pick.length}）`
+              : ""}
+          </span>
+          {parsed.dupCount > 0 && (
+            <span className="bad">发现 {parsed.dupCount} 个重复 Key</span>
+          )}
+          {parsed.tooLong > 0 && (
+            <span className="bad">{parsed.tooLong} 行超过 200 字</span>
+          )}
+          {parsed.nonTest > 0 && (
+            <span className="bad">演示模式只接受 TEST- 开头</span>
+          )}
+          {local && (
+            <button
+              type="button"
+              className="lite"
+              style={{ minHeight: 30, padding: "2px 8px", fontSize: 13 }}
+              onClick={() => {
+                const code =
+                  "TEST-" +
+                  (crypto.randomUUID?.().slice(0, 8) || Date.now());
+                update({
+                  codes: draft.codes.trim()
+                    ? draft.codes.trim() + "\n" + code
+                    : code,
+                  baseUrl: draft.baseUrl || "https://api.example.com/v1",
+                });
+              }}
+            >
+              + 生成测试码
+            </button>
+          )}
+        </div>
+
+        {onlyReuse ? (
+          <p className="muted">
+            仅续开库存时会自动沿用原接口配置，无需重新填写接口地址和说明。
+          </p>
+        ) : (
+          <>
+            <label>
+              API 接口地址（Base URL）
+              <input
+                required={parsed.count > 0 || !pick.length}
+                type="url"
+                maxLength={512}
+                placeholder="https://api.example.com/v1"
+                autoComplete="off"
+                value={draft.baseUrl}
+                onChange={(ev) => update({ baseUrl: ev.target.value })}
+              />
+            </label>
+            <small>
+              本批新 Key 共用此地址，仅中奖者领取时可见。请勿在网址中带密钥。
+            </small>
+            <details>
+              <summary>可用模型、有效期和使用说明（选填）</summary>
+              <label>
+                可用模型
+                <input
+                  maxLength={200}
+                  placeholder="多个模型用逗号分隔"
+                  value={draft.models}
+                  onChange={(ev) => update({ models: ev.target.value })}
+                />
+              </label>
+              <label>
+                有效期
+                <input
+                  maxLength={100}
+                  placeholder="如激活后 7 天，仅作说明"
+                  value={draft.validity}
+                  onChange={(ev) => update({ validity: ev.target.value })}
+                />
+              </label>
+              <label>
+                使用说明
+                <textarea
+                  maxLength={600}
+                  rows={3}
+                  placeholder="填写接入步骤或额度限制，请勿重复填写 Key"
+                  value={draft.instructions}
+                  onChange={(ev) => update({ instructions: ev.target.value })}
+                />
+              </label>
+            </details>
+          </>
+        )}
+
+        <details>
+          <summary>署名与互动偏好（选填）</summary>
+          <label>
+            署名方式
+            <select
+              value={draft.privacy}
+              onChange={(ev) => {
+                const v = ev.target.value;
+                update({
+                  privacy: v,
+                  honor: v === "named" || v === "discord" ? draft.honor : false,
+                });
+              }}
+            >
+              <option value="anon">温暖匿名</option>
+              {!local && (
+                <option value="discord">公开 Discord 昵称和头像</option>
+              )}
+              <option value="named">公开自选署名</option>
+              <option value="hidden">仅管理可见</option>
+            </select>
+          </label>
+          {draft.privacy === "named" && (
+            <label>
+              公开代称
+              <input
+                maxLength={24}
+                placeholder="填写展示在奖池和感谢墙上的称呼"
+                value={draft.alias}
+                onChange={(ev) => update({ alias: ev.target.value })}
+              />
+            </label>
+          )}
+          {draft.kind !== "tea" && (
+            <>
+              <label>
+                寄语或须知
+                <textarea
+                  maxLength={200}
+                  rows={2}
+                  placeholder="可选，展示在奖池卡片上"
+                  value={draft.note}
+                  onChange={(ev) => update({ note: ev.target.value })}
+                />
+              </label>
+              <label>
+                报名提问（选填）
+                <input
+                  maxLength={80}
+                  placeholder="填写后成员报名时需回答此问题"
+                  value={draft.question}
+                  onChange={(ev) => update({ question: ev.target.value })}
+                />
+              </label>
+              <div className="check-row">
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={draft.comments}
+                    onChange={(ev) => {
+                      const v = ev.target.checked;
+                      update({ comments: v, screen: v ? draft.screen : false });
+                    }}
+                  />
+                  允许场内留言
+                </label>
+                <label className={!draft.comments ? "muted" : undefined}>
+                  <input
+                    type="checkbox"
+                    checked={draft.comments && draft.screen}
+                    disabled={!draft.comments}
+                    onChange={(ev) => update({ screen: ev.target.checked })}
+                  />
+                  允许全站飘屏
+                </label>
+                <label className={!canHonor ? "muted" : undefined}>
+                  <input
+                    type="checkbox"
+                    checked={canHonor && draft.honor}
+                    disabled={!canHonor}
+                    onChange={(ev) => update({ honor: ev.target.checked })}
+                  />
+                  署名加入感谢墙{!canHonor ? "（需选公开署名）" : ""}
+                </label>
+              </div>
+            </>
+          )}
+        </details>
+
+        {trusted && (
+          <p>
+            <label>
+              <input
+                type="checkbox"
+                checked={draft.direct}
+                onChange={(ev) => update({ direct: ev.target.checked })}
+              />
+              白名单直接发布（免审）
+            </label>
+          </p>
+        )}
+
+        <div style={{ marginTop: 14 }}>
+          <button
+            type="submit"
+            className="on"
+            disabled={submitting || hasValidationError}
+          >
+            {submitting ? "提交中…" : "确认投蛋"}
+          </button>
+          {(draft.codes || draft.baseUrl || pick.length > 0) && (
+            <button
+              type="button"
+              className="lite"
+              disabled={submitting}
+              onClick={() => {
+                setDraft(INITIAL_DRAFT);
+                setPick([]);
+              }}
+            >
+              清空草稿
+            </button>
+          )}
+        </div>
+      </form>
+    </article>
+  );
+}
+
+export default function Page() {
+  const [cfg, setCfg] = useState({});
+  const [me, setMe] = useState(null);
+  const [data, setData] = useState({ rows: [] });
+  const [tab, setTab] = useState("大厅");
+  const [adminSub, setAdminSub] = useState("pools");
+  const [filter, setFilter] = useState("all");
+  const [toast, setToast] = useState(null);
+  const [pendingKey, setPendingKey] = useState("");
+  const [listLoading, setListLoading] = useState(false);
+  const [offset, setOffset] = useState(0);
+  const [role, setRole] = useState("");
+  const [page, setPage] = useState(0);
+  const [prizeModal, setPrizeModal] = useState(null);
+  const [modal, setModal] = useState(null);
+  const [pick, setPick] = useState([]);
+  const [donateDraft, setDonateDraft] = useState(INITIAL_DRAFT);
+  const [clockTick, setClockTick] = useState(0);
+
+  const pendingRef = useRef(false);
+  const verRef = useRef(0);
+  const offsetRef = useRef(0);
+  const loadedMineRef = useRef(false);
+  const triggeredRef = useRef(new Set());
+  const refreshTimersRef = useRef(new Set());
+  const viewStateRef = useRef({ me: null, page: 0, mine: false });
+  const toastTimerRef = useRef(null);
+  const demoRef = useRef(null);
+  const navRef = useRef(null);
+  const listTopRef = useRef(null);
+
+  const mine = tab === "我的";
+  const local = !!cfg.local;
+  viewStateRef.current = { me, page, mine };
+
+  const { requestToken, turnstileModal, verifying, turnstileVisible } =
+    useTurnstile(local ? "" : cfg.site);
+
+  const closeModal = useCallback(() => setModal(null), []);
+  const closePrize = useCallback(() => setPrizeModal(null), []);
+
+  const clearScheduledRefreshes = useCallback(() => {
+    for (const id of refreshTimersRef.current) clearTimeout(id);
+    refreshTimersRef.current.clear();
+  }, []);
+
+  // Lock body scroll whenever any modal / prize dialog / visible Turnstile overlay is open
+  const overlayOpen = Boolean(modal || prizeModal || turnstileVisible);
+  useEffect(() => {
+    if (!overlayOpen) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prev;
+    };
+  }, [overlayOpen]);
+
+  // Prune stale inventory selections when inventory shrinks
+  useEffect(() => {
+    const valid = new Set(data.inventory || []);
+    setPick((prev) => {
+      const next = prev.filter((id) => valid.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [data.inventory]);
+
+  const showToast = useCallback((text, type = "info") => {
+    clearTimeout(toastTimerRef.current);
+    if (!text) {
+      setToast(null);
+      return;
+    }
+    setToast({ text, type });
+    toastTimerRef.current = setTimeout(() => setToast(null), 4500);
+  }, []);
+
+  const askConfirm = useCallback((opts) => {
+    setModal({ kind: "confirm", ...opts });
+  }, []);
+
+  const askInput = useCallback((opts) => {
+    setModal({ kind: "input", ...opts });
+  }, []);
+
+  const load = useCallback(
+    async (user = me, currentPage = page, isMine = mine, quiet = false) => {
+      const v = ++verRef.current;
+      if (!quiet) setListLoading(true);
+      try {
+        if (!user) {
+          const g = await call("garden");
+          if (v === verRef.current) setData({ rows: [], garden: g });
+          return;
+        }
+        const a = await call("round", {
+          action: "list",
+          mine: isMine,
+          page: currentPage,
+        });
+        if (v === verRef.current) {
+          loadedMineRef.current = isMine;
+          offsetRef.current = a.now - Date.now();
+          setOffset(offsetRef.current);
+          setData(a);
+        }
+      } catch (e) {
+        if (v === verRef.current) {
+          const authLost =
+            e.status === 401 ||
+            e.message?.includes("登录") ||
+            e.message?.includes("会话");
+          if (authLost) {
+            clearScheduledRefreshes();
+            triggeredRef.current.clear();
+            setMe(null);
+            setPrizeModal(null);
+            showToast(e.message || "会话已过期，请重新登录", "err");
+            try {
+              const g = await call("garden");
+              if (v === verRef.current) setData({ rows: [], garden: g });
+            } catch {
+              if (v === verRef.current) setData({ rows: [] });
+            }
+          } else if (!quiet) {
+            showToast(e.message, "err");
+          }
+        }
+      } finally {
+        if (v === verRef.current && !quiet) setListLoading(false);
+      }
+    },
+    [me, page, mine, showToast, clearScheduledRefreshes],
+  );
+
+  // Initial bootstrap
   useEffect(() => {
     (async () => {
       try {
         const c = await call("config");
-        C(c);
+        setCfg(c);
         const u = await call("me").catch(() => null);
-        U(u);
-        await load(u);
-        if (c.local && !c.offline)
+        setMe(u);
+        await load(u, 0, false, false);
+        if (c.local && !c.offline) {
           try {
-            R(sessionStorage.role || "");
+            setRole(sessionStorage.role || "");
           } catch {}
-        M(new URLSearchParams(location.search).get("notice") || "");
-        if (c.site) {
-          const sc = document.createElement("script");
-          sc.src =
-            "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-          sc.onload = () => Y(true);
-          document.head.appendChild(sc);
+        }
+        const notice = new URLSearchParams(location.search).get("notice");
+        if (notice) {
+          showToast(notice, "info");
+          try {
+            history.replaceState(null, "", location.pathname);
+          } catch {}
         }
       } catch (e) {
-        M(e.message);
+        showToast(e.message, "err");
       }
     })();
   }, []);
+
+  // Smart quiet polling (30s) — only when logged in, visible, idle, and not typing/in modal
   useEffect(() => {
-    if (!ready) return;
-    V("");
-    widget.current = window.turnstile.render("#verify", {
-      sitekey: cfg.site,
-      action: me ? "bank" : "login",
-      callback: V,
-      "expired-callback": () => V(""),
-    });
-    return () => window.turnstile.remove(widget.current);
-  }, [ready, me]);
-  useEffect(() => {
-    let i = setInterval(() => N(Date.now() + offset.current), 1000);
-    const j = setInterval(() => {
-      if (!document.hidden && !lock.current && tab !== "投蛋") load();
-    }, 20000);
-    return () => {
-      clearInterval(i);
-      clearInterval(j);
-    };
-  }, [me, page, tab]);
-  useEffect(() => {
-    if (
-      !busy &&
-      data.rows.some(
-        (x) =>
-          !x.frozen &&
-          ["open", "scheduled", "paused", "closed"].includes(x.status) &&
-          data.now < (x.closed_at || x.draw_at) &&
-          (x.closed_at || x.draw_at) <= now,
+    if (!me) return;
+    const id = setInterval(() => {
+      if (
+        document.hidden ||
+        pendingRef.current ||
+        verifying ||
+        modal ||
+        prizeModal ||
+        tab === "投蛋" ||
+        tab === "感谢墙"
       )
-    )
-      load();
-  }, [now]);
-  function view(t) {
-    T(t);
-    K("");
-    P(0);
-    load(me, 0, t === "我的");
-  }
-  async function run(action, args = {}) {
-    if (lock.current) return;
-    lock.current = true;
-    B(true);
-    M("正在处理…");
-    const verify =
-      !local &&
-      ["join", "claim", "donate", "appeal", "comment", "login"].includes(
-        action,
-      );
-    try {
-      if (verify && !challenge) {
-        document.getElementById("verify").scrollIntoView();
-        throw Error("请先完成人机验证");
-      }
-      if (action === "quick") {
-        const starter = await call("quick", {});
-        const u = await call("me");
-        U(u);
-        R(starter.who);
-        P(0);
-        T("大厅");
-        K("");
-        await load(u, 0, false);
-        M("测试池已开放，点「报名排队」即可开奖");
         return;
-      }
-      if (action === "reset") {
-        if (confirm("清空本页演示数据？")) location.reload();
-        else M("");
-        return;
-      }
-      if (action === "login") {
-        location.assign((await call("start", { challenge })).url);
-        return;
-      }
-      if (action === "role") {
-        ver.current++;
-        K("");
-        D({ rows: [] });
-        U(null);
-        A([]);
-        T("大厅");
-        P(0);
-        R("");
-        try {
-          sessionStorage.removeItem("role");
-        } catch {}
-        await call("logout", {});
-        if (!args.role) {
-          M("已退出");
-          await load(null);
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      load(me, page, mine, true);
+    }, 30000);
+    return () => clearInterval(id);
+  }, [me, page, mine, tab, modal, prizeModal, verifying, load]);
+
+  // Single-shot guarded refresh using live viewStateRef; retries if mutation is busy
+  const schedulePoolRefresh = useCallback(
+    (key) => {
+      setClockTick((c) => c + 1);
+      if (triggeredRef.current.has(key)) return;
+      triggeredRef.current.add(key);
+      const timerId = setTimeout(() => {
+        refreshTimersRef.current.delete(timerId);
+        const cur = viewStateRef.current;
+        if (!cur.me) return;
+        if (pendingRef.current) {
+          triggeredRef.current.delete(key);
+          const retryId = setTimeout(() => {
+            refreshTimersRef.current.delete(retryId);
+            schedulePoolRefresh(key);
+          }, 2000);
+          refreshTimersRef.current.add(retryId);
           return;
         }
-        await call("mock", args);
-        const u = await call("me");
-        R(args.role);
-        try {
-          sessionStorage.role = args.role;
-        } catch {}
-        U(u);
-        M("已切换为" + names[args.role]);
-        await load(u, 0, false);
-        return;
-      }
-      const x = await call("round", { ...args, action, challenge });
-      M(x.msg);
-      K(x.plain ? x : "");
-      if (action === "donate") {
-        A([]);
-        view("我的");
-      } else await load();
-      return true;
-    } catch (e) {
-      M(e.message || "请求未完成，请刷新检查");
-    } finally {
-      B(false);
-      lock.current = false;
-      if (verify && ready) {
-        V("");
-        window.turnstile.reset(widget.current);
+        load(cur.me, cur.page, cur.mine, true);
+      }, 1500);
+      refreshTimersRef.current.add(timerId);
+    },
+    [load],
+  );
+
+  useEffect(() => {
+    return () => clearScheduledRefreshes();
+  }, [clearScheduledRefreshes]);
+
+  useEffect(() => {
+    if (!me || !data.rows?.length) return;
+    const nowTs = Date.now() + offsetRef.current;
+    let soonest = Infinity;
+    let soonestKey = "";
+    for (const x of data.rows) {
+      if (x.frozen || x.status === "settled" || x.status === "withdrawn" || x.status === "review")
+        continue;
+      const target = x.opens_at > nowTs ? x.opens_at : x.closed_at || x.draw_at;
+      const k = x.id + ":" + target + ":" + x.status;
+      if (target <= nowTs) {
+        schedulePoolRefresh(k);
+      } else if (target < soonest) {
+        soonest = target;
+        soonestKey = k;
       }
     }
-  }
-  function donate(ev) {
-    ev.preventDefault();
-    const b = Object.fromEntries(new FormData(ev.currentTarget));
-    for (const k of ["minutes", "fixed", "mult", "parts"]) b[k] = Number(b[k]);
-    b.when = b.when ? new Date(b.when).getTime() : 0;
-    if (b.codes.trim() && !b.baseUrl.trim())
-      return M("请为新 Key 填写接口地址");
-    run("donate", {
-      ...b,
-      kind,
-      parts: 1,
-      minutes: kind === "tea" ? 300 : kind === "flash" ? 1 : 3,
-      reuse: pick,
-      comments: kind !== "tea" && !!b.comments,
-    });
-  }
+    if (!Number.isFinite(soonest)) return;
+    const delay = Math.min(soonest - nowTs + 1500, 3600000);
+    const t = setTimeout(() => schedulePoolRefresh(soonestKey), delay);
+    return () => clearTimeout(t);
+  }, [data.rows, me, schedulePoolRefresh]);
+
   const g = data.garden || {};
+
   useEffect(() => {
     document.title =
       (g.config?.title || "激荡银行") +
       (cfg.offline ? " · 离线体验" : " · " + tab);
   }, [g.config?.title, cfg.offline, tab]);
-  useEffect(() => {
-    if (!msg || busy) return;
-    const t = setTimeout(() => M(""), 5500);
-    return () => clearTimeout(t);
-  }, [msg, busy]);
 
   useEffect(() => {
     window.bankMusic = g.config?.playlist || "";
@@ -281,96 +837,353 @@ export default function Page() {
       new CustomEvent("bank-music", { detail: window.bankMusic }),
     );
   }, [g.config?.playlist]);
-  const admin = me?.admin,
-    staff = data.staff,
-    history = data.history || {},
-    sec = Math.ceil(((history.last || 0) + data.cooldown * 60000 - now) / 1000);
+
+  function view(nextTab) {
+    if (nextTab === tab) return;
+    clearScheduledRefreshes();
+    const nextMine = nextTab === "我的";
+    setTab(nextTab);
+    setPrizeModal(null);
+    if (nextTab === "大厅" || nextTab === "我的" || nextTab === "后台") {
+      setFilter("all");
+      if (loadedMineRef.current !== nextMine || page !== 0) {
+        setPage(0);
+        load(me, 0, nextMine, false);
+      }
+    }
+  }
+
+  async function run(action, args = {}, keyHint = "") {
+    if (pendingRef.current) return false;
+    pendingRef.current = true;
+    setPendingKey(keyHint || action);
+    try {
+      let challenge = "";
+      const needsLoginVerify = action === "login" && !local && !!cfg.site;
+      const needsRoundVerify =
+        action !== "login" &&
+        !["quick", "reset", "role"].includes(action) &&
+        !local &&
+        !!cfg.site &&
+        (cfg.roundVerify || []).includes(action);
+
+      if (needsLoginVerify) {
+        challenge = await requestToken("login");
+      } else if (needsRoundVerify) {
+        challenge = await requestToken("bank");
+      }
+
+      if (action === "quick") {
+        clearScheduledRefreshes();
+        triggeredRef.current.clear();
+        const starter = await call("quick", {});
+        const u = await call("me");
+        setMe(u);
+        setRole(starter.who);
+        setPage(0);
+        setTab("大厅");
+        setFilter("all");
+        setPrizeModal(null);
+        await load(u, 0, false, false);
+        showToast("测试池已开放，点「报名排队」即可体验开奖", "ok");
+        return true;
+      }
+
+      if (action === "login") {
+        const res = await call("start", { challenge });
+        location.assign(res.url);
+        return true;
+      }
+
+      if (action === "role") {
+        verRef.current++;
+        clearScheduledRefreshes();
+        triggeredRef.current.clear();
+        setPrizeModal(null);
+        setMe(null);
+        setPick([]);
+        setDonateDraft(INITIAL_DRAFT);
+        setTab("大厅");
+        setFilter("all");
+        setPage(0);
+        setRole("");
+        try {
+          sessionStorage.removeItem("role");
+        } catch {}
+        await call("logout", {});
+        if (!args.role) {
+          showToast("已退出登录", "info");
+          await load(null, 0, false, false);
+          return true;
+        }
+        try {
+          await call("mock", args);
+        } catch (mockErr) {
+          await load(null, 0, false, true);
+          throw mockErr;
+        }
+        const u = await call("me");
+        setRole(args.role);
+        try {
+          sessionStorage.role = args.role;
+        } catch {}
+        setMe(u);
+        showToast("已切换为 " + ROLE_NAMES[args.role], "ok");
+        await load(u, 0, false, false);
+        return true;
+      }
+
+      const { _title, ...wireArgs } = args;
+      const postRound = (tok) =>
+        call("round", tok ? { ...wireArgs, action, challenge: tok } : { ...wireArgs, action });
+
+      let res;
+      try {
+        res = await postRound(challenge);
+      } catch (firstErr) {
+        // Transparent challenge-retry when backend enforces smart join Turnstile (>1h or risk)
+        if (firstErr?.verifyRequired && !local && cfg.site && !challenge) {
+          const freshToken = await requestToken(firstErr.verifyAction || "bank");
+          res = await postRound(freshToken);
+        } else {
+          throw firstErr;
+        }
+      }
+
+      if (action === "answers") {
+        const list =
+          res.answers ||
+          (res.msg && res.msg !== "暂无回答" ? res.msg.split(" · ") : []);
+        setModal({
+          kind: "answers",
+          title: (_title || "报名") + " · 最近回答",
+          items: list,
+        });
+        return true;
+      }
+
+      if (res.plain) {
+        setPrizeModal(res);
+        setData((prev) => ({
+          ...prev,
+          rows: (prev.rows || []).map((row) =>
+            row.prize === args.id ? { ...row, claimed: 1 } : row,
+          ),
+        }));
+      }
+
+      if (res.msg) showToast(res.msg, "ok");
+
+      if (action === "donate") {
+        clearScheduledRefreshes();
+        setPick([]);
+        setDonateDraft(INITIAL_DRAFT);
+        setTab("我的");
+        setPage(0);
+        setFilter("all");
+        await load(me, 0, true, false);
+        navRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      } else {
+        await load(me, page, mine, true);
+      }
+      return true;
+    } catch (e) {
+      if (!e?.cancelled) {
+        if (e?.status === 401) {
+          clearScheduledRefreshes();
+          triggeredRef.current.clear();
+          setMe(null);
+          setPrizeModal(null);
+          showToast(e.message || "会话已过期，请重新登录", "err");
+          await load(null, 0, false, true);
+        } else {
+          showToast(e?.message || "请求未完成，请刷新检查", "err");
+        }
+      }
+      return false;
+    } finally {
+      pendingRef.current = false;
+      setPendingKey("");
+    }
+  }
+
+  const nowTs = Date.now() + offset;
+  const admin = me?.admin;
+  const staff = data.staff;
+  const history = data.history || {};
+  const cooldownEnd = history.last
+    ? history.last + (data.cooldown || 60) * 60000
+    : 0;
+  const inCooldown = cooldownEnd > nowTs;
+
+  const specialNames = useMemo(
+    () => [
+      ...new Set(
+        [
+          ...(g.sponsors || []),
+          ...(g.config?.builders || "").split("\n"),
+        ]
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ],
+    [g.sponsors, g.config?.builders],
+  );
+
+  const unclaimedPrizes = useMemo(
+    () =>
+      (data.rows || []).filter(
+        (x) =>
+          x.prize &&
+          !x.claimed &&
+          !["held", "appeal"].includes(x.review),
+      ),
+    [data.rows],
+  );
+
+  const categorizedRows = useMemo(() => {
+    const t = Date.now() + offset;
+    return (data.rows || []).map((x) => ({
+      row: x,
+      meta: getPoolState(x, t),
+    }));
+  }, [data.rows, offset, clockTick]);
+
+  const filterCounts = useMemo(() => {
+    const c = { all: 0, joinable: 0, active: 0, review: 0, settled: 0 };
+    for (const item of categorizedRows) {
+      c.all++;
+      if (item.meta.group === "joinable") {
+        c.joinable++;
+        c.active++;
+      } else if (item.meta.group === "active") {
+        c.active++;
+      } else if (item.meta.group === "review") {
+        c.review++;
+      } else if (item.meta.group === "settled") {
+        c.settled++;
+      }
+    }
+    return c;
+  }, [categorizedRows]);
+
+  const visibleRows = useMemo(() => {
+    if (filter === "all") return categorizedRows;
+    if (filter === "active")
+      return categorizedRows.filter(
+        (i) => i.meta.group === "joinable" || i.meta.group === "active",
+      );
+    return categorizedRows.filter((i) => i.meta.group === filter);
+  }, [categorizedRows, filter]);
+
+  const claimOnly = !!me?.claimOnly;
+  const showPoolList =
+    claimOnly ||
+    tab === "大厅" ||
+    tab === "我的" ||
+    (tab === "后台" && adminSub === "pools");
+
   return (
     <main>
       <style>{`
  *{box-sizing:border-box}body{margin:0;background:#fcf6df;color:#1b3a33;font:16px/1.55 system-ui}main{max-width:830px;margin:auto;padding:15px 15px 70px}
  header,article,section,dialog{background:#fffef7;border:2px solid #193b34;box-shadow:3px 4px #193b34;border-radius:14px;padding:18px;margin:15px 0;overflow-wrap:anywhere}
- header{background:#ade1d5;position:relative;overflow:hidden;padding-bottom:27px}header:after{content:'';position:absolute;bottom:0;left:0;width:100%;height:12px;background:repeating-linear-gradient(90deg,#569764 0 12px,#83ba67 12px 24px)}
+ header{background:#ade1d5;position:relative;overflow:hidden;padding-bottom:27px}
  h1,h2,h3,p{margin:6px 0}h1{letter-spacing:3px}h2{font-size:21px}
- svg{float:right;width:29%;max-width:145px}small,footer{color:#476658;font-size:14px}button,input,textarea,select{font:inherit;color:inherit;border:1.6px solid;border-radius:8px;padding:8px 11px;max-width:100%}
- button{background:#ffd968;font-weight:700;cursor:pointer;margin:5px 6px 5px 0;box-shadow:1px 2px #193b34}button:disabled{opacity:.55;cursor:auto}button.lite{background:#fffdf6}button.on{color:white;background:#24654e}input:not([type=checkbox]),textarea,select{display:block;width:100%;background:#fff;margin:6px 0 13px}
+ small,footer{color:#476658;font-size:14px}button,input,textarea,select{font:inherit;color:inherit;border:1.6px solid #193b34;border-radius:8px;padding:8px 11px;max-width:100%}
+ button{background:#ffd968;font-weight:700;cursor:pointer;margin:5px 6px 5px 0;box-shadow:1px 2px #193b34}button:disabled{opacity:.55;cursor:auto}button.lite{background:#fffdf6}button.on{color:white;background:#24654e}input:not([type=checkbox]):not([type=range]),textarea,select{display:block;width:100%;background:#fff;margin:6px 0 13px}
  summary{cursor:pointer;font-weight:bold;margin:10px 0}nav{display:flex;flex-wrap:wrap}nav button{flex:1;white-space:nowrap}
- .toast{position:sticky;top:6px;z-index:4;background:#193b34;color:white;border-radius:9px;padding:12px;overflow-wrap:anywhere}
  .chip{background:#d8efd6;padding:4px 9px;border-radius:7px;font-size:14px;font-weight:bold}.row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}progress{width:100%;accent-color:#297b54}
- .timer{font:700 22px monospace}code{display:block;user-select:all;overflow-wrap:anywhere;padding:14px;background:#fff5c6}dialog{margin:auto;position:fixed;inset:0;z-index:10;width:min(90%,420px);height:fit-content;box-shadow:0 0 0 100vmax #17332bb0}
+ .timer{font:700 20px monospace}code{display:block;user-select:all;overflow-wrap:anywhere;padding:12px;background:#fff5c6;border-radius:8px;margin-top:4px}
  `}</style>
       <style>{style}</style>
+
+      <ToastBanner toast={toast} onClose={() => setToast(null)} />
+      {turnstileModal}
+      <ActionModal modal={modal} onClose={closeModal} />
+
       <Farm config={g.config} />
-      {!g.restricted && (
+
+      {!g.restricted && specialNames.length > 0 && (
         <section
           style={{
             background: "#fff1bf",
             textAlign: "center",
             border: "3px solid #264f40",
-            padding: "15px",
+            padding: "14px",
             boxShadow: "3px 4px #264f40",
-            margin: "14px 0",
+            margin: "12px 0",
             overflowWrap: "anywhere",
           }}
         >
-          <strong style={{ fontSize: 21 }}>✦ 建站妈妈特别鸣谢 ✦</strong>
-          <div style={{ fontSize: 18, fontWeight: 800, color: "#864220" }}>
-            {[
-              ...new Set(
-                [
-                  ...(g.sponsors || []),
-                  ...(g.config?.builders || "").split("\n"),
-                ].filter(Boolean),
-              ),
-            ].join("　✿　")}
+          <strong style={{ fontSize: 19 }}>✦ 建站妈妈特别鸣谢 ✦</strong>
+          <div style={{ fontSize: 17, fontWeight: 800, color: "#864220" }}>
+            {specialNames.join("　✿　")}
           </div>
           <small>感谢每一位参与建设激荡银行的妈妈，也谢谢选择匿名的你。</small>
         </section>
       )}
+
       <Feed items={g.feed} />
-      {msg && (
-        <div className="toast" role="status" onClick={() => M("")}>
-          {msg}　×
-        </div>
-      )}
-      <div id="verify" />
+
       {local && (
-        <section className={cfg.offline && me ? "demo short" : "demo"}>
+        <section
+          ref={demoRef}
+          className={cfg.offline && me ? "demo short" : "demo"}
+        >
           {cfg.offline && (
             <>
               <div className="row">
                 <b>离线演示 · 未联网</b>
-                <button className="lite" onClick={() => run("reset")}>
+                <button
+                  type="button"
+                  className="lite"
+                  onClick={() =>
+                    askConfirm({
+                      title: "重置离线演示？",
+                      message: "将清空当前页面的所有演示数据并刷新。",
+                      confirmLabel: "确认重置",
+                      danger: true,
+                      onConfirm: () => location.reload(),
+                    })
+                  }
+                >
                   重置
                 </button>
               </div>
               {!me && (
                 <>
                   <button
+                    type="button"
                     className="quick"
-                    disabled={busy}
+                    disabled={!!pendingKey}
                     onClick={() => run("quick")}
                   >
-                    一键体验 · 创建单人测试池
+                    {pendingKey === "quick"
+                      ? "正在创建…"
+                      : "一键体验 · 创建单人测试池"}
                   </button>
                   <small>
-                    这是单人演示，不能多人共享。关闭即清空，正式站尚未上线。
+                    这是单人演示，不能多人共享。关闭即清空，正式站请以线上部署为准。
                   </small>
                 </>
               )}
             </>
           )}
           <details open={!cfg.offline}>
-            <summary>切换身份 · {me ? names[role] : "访客"}</summary>
-            <b>隔离验收 · {me ? names[role] || "已登录" : "请选择身份"}</b>
+            <summary>切换身份 · {me ? ROLE_NAMES[role] : "访客"}</summary>
+            <b>
+              隔离验收 · {me ? ROLE_NAMES[role] || "已登录" : "请选择身份"}
+            </b>
             <p>先选投蛋妈妈投蛋，再切管理员审核，最后用成员 A 报名。</p>
             <div className="mini">
-              {Object.entries(names).map(([k, n]) => (
+              {Object.entries(ROLE_NAMES).map(([k, n]) => (
                 <button
+                  type="button"
                   key={k}
-                  disabled={busy}
+                  disabled={!!pendingKey}
                   className={role === k ? "on" : "lite"}
-                  onClick={() => run("role", { role: k })}
+                  onClick={() => run("role", { role: k }, "role:" + k)}
                 >
                   {n}
                 </button>
@@ -379,47 +1192,68 @@ export default function Page() {
           </details>
         </section>
       )}
+
       {!me ? (
         <>
           <article>
             <h2>{g.restricted ? "仅成员可见" : "社区橱窗"}</h2>
-            <p>社区基础认证成员可以投蛋。有「能工智人」身份组即可报名。</p>
+            <p>社区基础认证成员可以投蛋，持有「能工智人」身份组即可报名。</p>
             {cfg.offline && (
               <small>
-                手动体验可展开「切换身份」，选择投蛋妈妈、管理员或普通成员。
+                手动体验可展开上方「切换身份」，选择投蛋妈妈、管理员或普通成员。
               </small>
             )}
             {!local && cfg.site && (
-              <p>
-                <small>
-                  报名、投蛋、留言和查看个人抽奖记录请先完成 Discord
-                  登录。未获身份组可先回社区获取。
-                </small>
-              </p>
-            )}
-            {!local && cfg.site && (
-              <button onClick={() => run("login")}>Discord 登录</button>
+              <>
+                <p className="muted">
+                  登录后可报名、投蛋、留言和领奖；首次登录需经一次安全验证，登录后 1 小时内正常报名免验证。
+                </p>
+                <button
+                  type="button"
+                  className="on"
+                  disabled={pendingKey === "login"}
+                  onClick={() => run("login", {}, "login")}
+                >
+                  {pendingKey === "login"
+                    ? "正在安全验证并跳转…"
+                    : "Discord 登录"}
+                </button>
+              </>
             )}
           </article>
           {!g.restricted && (
             <>
               {g.showcase?.map((x, i) => (
                 <article key={i}>
-                  <b>{x.title}</b>
+                  <div className="row">
+                    <b>{x.title}</b>
+                    <span className={"chip " + (x.done ? "badge-done" : "badge-open")}>
+                      {x.done ? "已开奖" : "进行中"}
+                    </span>
+                  </div>
                   <p>
                     {x.eggs} 枚 · {x.total}/{x.cap} 人 ·{" "}
-                    {x.done ? "已开奖" : fmt(x.ends) + " 开奖"}
+                    {x.done ? "已开奖" : fmtTime(x.ends) + " 开奖"}
                   </p>
                   <button
-                    onClick={() =>
-                      M(
-                        local
-                          ? "请在上方选择体验身份"
-                          : "请先登录 Discord，取得能工智人身份组后报名",
-                      )
-                    }
+                    type="button"
+                    disabled={pendingKey === "login"}
+                    onClick={() => {
+                      if (local) {
+                        demoRef.current?.scrollIntoView({ behavior: "smooth" });
+                        showToast("请在上方「切换身份」中选择体验账号", "info");
+                      } else {
+                        run("login", {}, "login");
+                      }
+                    }}
                   >
-                    {x.done ? "查看我的抽奖" : "报名排队"}
+                    {local
+                      ? x.done
+                        ? "选择身份查看"
+                        : "选择身份报名"
+                      : x.done
+                        ? "登录查看我的抽奖"
+                        : "登录并报名排队"}
                   </button>
                 </article>
               ))}
@@ -429,440 +1263,460 @@ export default function Page() {
         </>
       ) : (
         <>
-          <div className="row">
+          <div className="status-bar">
             <small>
-              今日已中 {history.today || 0}/2　
-              {sec > 0 ? "冷却 " + time(sec) : ""}
+              {claimOnly ? (
+                <b>仅限领奖模式</b>
+              ) : (
+                <>
+                  今日已中 <b>{history.today || 0}/2</b>
+                  {inCooldown && (
+                    <>
+                      {" · 冷却剩余 "}
+                      <Countdown
+                        target={cooldownEnd}
+                        offset={offset}
+                        className=""
+                        onExpire={() => setClockTick((c) => c + 1)}
+                      />
+                    </>
+                  )}
+                </>
+              )}
             </small>
-            <button className="lite" onClick={() => run("role")}>
+            <button
+              type="button"
+              className="lite"
+              style={{ margin: 0, minHeight: 32, padding: "4px 10px" }}
+              disabled={pendingKey === "logout"}
+              onClick={() => run("role", {}, "logout")}
+            >
               退出
             </button>
           </div>
-          <nav>
-            {[
-              "大厅",
-              "我的",
-              "感谢墙",
-              ...(me.donor ? ["投蛋"] : []),
-              ...(admin || me.sponsor ? ["后台"] : []),
-            ].map((t) => (
+
+          {claimOnly ? (
+            <p className="notice">
+              当前账号未持有社区身份组，仅可查看并领取已中奖的 Key 与反馈可用性。
+            </p>
+          ) : (
+            <nav ref={navRef}>
+              {[
+                "大厅",
+                "我的",
+                "感谢墙",
+                ...(me.donor ? ["投蛋"] : []),
+                ...(admin || me.sponsor ? ["后台"] : []),
+              ].map((t) => (
+                <button
+                  type="button"
+                  className={t === tab ? "on" : "lite"}
+                  key={t}
+                  onClick={() => view(t)}
+                >
+                  {t}
+                </button>
+              ))}
+            </nav>
+          )}
+
+          {unclaimedPrizes.length > 0 && (
+            <div className="prize-banner">
+              <div>
+                <b>🎉 你有 {unclaimedPrizes.length} 枚已中奖的 Key 待领取！</b>
+                <div className="muted">
+                  点击右侧按钮立即查看并保存，避免遗忘。
+                </div>
+              </div>
               <button
-                className={t === tab ? "on" : "lite"}
-                key={t}
-                onClick={() => view(t)}
+                type="button"
+                className="on"
+                disabled={pendingKey === "claim:" + unclaimedPrizes[0].prize}
+                onClick={() =>
+                  run(
+                    "claim",
+                    { id: unclaimedPrizes[0].prize },
+                    "claim:" + unclaimedPrizes[0].prize,
+                  )
+                }
               >
-                {t}
+                {pendingKey === "claim:" + unclaimedPrizes[0].prize
+                  ? "读取中…"
+                  : "🎁 立即领取"}
               </button>
-            ))}
-          </nav>
+            </div>
+          )}
+
           {data.settings?.stop === "1" && (
             <p className="notice">全站暂停新报名，已入队的签仍然有效。</p>
           )}
-          {tab === "感谢墙" ? (
-            <Wall g={g} />
-          ) : tab === "投蛋" ? (
-            <article>
-              <form onSubmit={donate}>
-                <h2>我要投蛋</h2>
-                <div>
-                  {Object.entries(kinds).map(([k, v]) => (
-                    <button
-                      type="button"
-                      className={kind === k ? "on" : "lite"}
-                      key={k}
-                      onClick={() => H(k)}
-                    >
-                      {v}
-                    </button>
-                  ))}
-                </div>
-                <p>
-                  {kind === "tea"
-                    ? "共享同一轮，100 个报名位，满员即开，最长 5 小时。追加不扩容、不延时。审核通过时加入当时开放的一轮。"
-                    : "开放后 " +
-                      (kind === "flash" ? 1 : 3) +
-                      " 分钟开奖，满员锁定。"}{" "}
-                </p>
-                <input
-                  type="hidden"
-                  name="title"
-                  value={kind === "tea" ? "茶叶蛋共享池" : kinds[kind]}
-                />
-                {data.inventory?.length > 0 && (
-                  <details>
-                    <summary>可续开库存 · {data.inventory.length} 枚</summary>
-                    <button type="button" onClick={() => A(data.inventory)}>
-                      全选
-                    </button>
-                    {data.inventory.map((id, i) => (
-                      <label key={id}>
-                        <input
-                          type="checkbox"
-                          checked={pick.includes(id)}
-                          onChange={(ev) =>
-                            A(
-                              ev.target.checked
-                                ? [...pick, id]
-                                : pick.filter((x) => x !== id),
-                            )
-                          }
-                        />
-                        库存 {i + 1}　
-                      </label>
-                    ))}
-                  </details>
-                )}
-                <label>
-                  API 接口地址（Base URL）
-                  <input
-                    name="baseUrl"
-                    required={!pick.length}
-                    type="url"
-                    maxLength={512}
-                    placeholder="https://api.example.com/v1"
-                    autoComplete="off"
-                  />
-                </label>
-                <small>
-                  本批新 Key
-                  共用，只在中奖领取时显示。库存续开沿用原配置。请勿在网址中填写密钥。
-                </small>
-                <details>
-                  <summary>可用模型、有效期和使用说明（选填）</summary>
-                  <label>
-                    可用模型
-                    <input
-                      name="models"
-                      maxLength={200}
-                      placeholder="多个模型用逗号分隔"
-                    />
-                  </label>
-                  <label>
-                    有效期
-                    <input
-                      name="validity"
-                      maxLength={100}
-                      placeholder="如激活后 7 天，仅作说明"
-                    />
-                  </label>
-                  <label>
-                    使用说明
-                    <textarea
-                      name="instructions"
-                      maxLength={600}
-                      rows={3}
-                      placeholder="填写接入步骤或额度限制，请勿重复填写 Key"
-                    />
-                  </label>
-                </details>
-                API Key 列表 · 每行一个
-                <textarea
-                  rows="4"
-                  name="codes"
-                  required={!pick.length}
-                  placeholder={local ? "TEST-001" : "最多 500 枚"}
-                />
-                {local && (
-                  <button
-                    type="button"
-                    onClick={(ev) =>
-                      (ev.target.form.elements.codes.value =
-                        "TEST-" + (crypto.randomUUID?.() || Date.now()))
-                    }
-                  >
-                    生成一枚测试码
-                  </button>
-                )}
-                <details>
-                  <summary>署名与偏好（选填）</summary>
-                  <select name="privacy">
-                    <option>温暖匿名</option>
-                    {!local && (
-                      <option value="discord">公开 Discord 昵称和头像</option>
-                    )}
-                    <option value="named">公开自选署名</option>
-                    <option value="hidden">仅管理可见</option>
-                  </select>
-                  <input name="alias" placeholder="公开代称" />
-                  {kind !== "tea" && (
-                    <>
-                      <textarea name="note" placeholder="寄语或须知" />
-                      <input
-                        name="question"
-                        placeholder="可选，填写后报名需回答"
-                      />
-                      <label>
-                        <input type="checkbox" name="comments" defaultChecked />
-                        允许场内留言
-                      </label>
-                      <label>
-                        <input type="checkbox" name="screen" />
-                        允许全站飘屏
-                      </label>
-                      <label>
-                        <input type="checkbox" name="honor" />
-                        公开署名加入感谢墙
-                      </label>
-                    </>
-                  )}
-                </details>
-                {data.profile?.trusted === 1 && (
-                  <p>
-                    <label>
-                      <input type="checkbox" name="direct" />
-                      白名单直接发布
-                    </label>
-                  </p>
-                )}
-                <button disabled={busy}>确认投蛋</button>
-              </form>
-            </article>
-          ) : (
+
+          {!claimOnly && tab === "感谢墙" && <Wall g={g} />}
+
+          {!claimOnly && tab === "投蛋" && (
+            <DonateForm
+              draft={donateDraft}
+              setDraft={setDonateDraft}
+              pick={pick}
+              setPick={setPick}
+              inventory={data.inventory || []}
+              trusted={data.profile?.trusted === 1}
+              local={local}
+              submitting={pendingKey === "donate"}
+              onSubmit={(payload) => run("donate", payload, "donate")}
+            />
+          )}
+
+          {!claimOnly && tab === "后台" && (
+            <div className="subnav">
+              {[
+                ["pools", `场次管理${filterCounts.review ? ` (${filterCounts.review}待审)` : ""}`],
+                ["stats", `数据与风控${data.reviews?.length ? ` (${data.reviews.length})` : ""}`],
+                ["settings", "站点与规则设置"],
+              ].map(([k, label]) => (
+                <button
+                  type="button"
+                  key={k}
+                  className={adminSub === k ? "on" : "lite"}
+                  onClick={() => setAdminSub(k)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {!claimOnly && tab === "后台" && adminSub === "stats" && (
             <>
-              {tab === "后台" && (
-                <>
-                  {admin && (
-                    <article>
-                      <form
-                        key={g.config?.builders}
-                        onSubmit={(ev) => {
-                          ev.preventDefault();
-                          run("setting", {
-                            name: "builders",
-                            value: ev.target.elements.builders.value.trim(),
-                          });
-                        }}
-                      >
-                        <h2>建站妈妈特别鸣谢</h2>
-                        <p>
-                          只填已同意公开的代称，每行一位。赞助妈妈的公开署名会自动显示。
-                        </p>
-                        <textarea
-                          name="builders"
-                          defaultValue={g.config?.builders}
-                          maxLength={600}
-                        />
-                        <button>保存鸣谢名单</button>
-                      </form>
-                      <Brand config={g.config} run={run} />
-                    </article>
-                  )}
-                  {me.sponsor && (
-                    <article>
-                      <h2>赞助妈妈的选择</h2>
-                      <form
-                        key={JSON.stringify(data.profile)}
-                        onSubmit={(ev) => {
-                          ev.preventDefault();
-                          run(
-                            "profile",
-                            Object.fromEntries(new FormData(ev.currentTarget)),
-                          );
-                        }}
-                      >
-                        <select name="mode" defaultValue={data.profile?.mode}>
-                          <option value="quiet">轻量免打扰</option>
-                          <option value="read">只读观察</option>
-                          <option value="co">协同管理</option>
-                        </select>
-                        <input
-                          name="alias"
-                          placeholder="首页特别鸣谢署名，留空隐身"
-                          defaultValue={data.profile?.alias}
-                        />
-                        <button>保存选择</button>
-                      </form>
-                    </article>
-                  )}
-                  <Report data={data} offline={cfg.offline} />
-                  <article>
-                    <h2>报名与浏览设置</h2>
-                    <p>
-                      中奖后需等 <b>{data.cooldown} 分钟</b>{" "}
-                      才能再次报名。每天最多中 2 次。
+              <Report data={data} offline={cfg.offline} />
+              {data.reviews?.length > 0 ? (
+                data.reviews.map((v) => (
+                  <article key={v.uid + v.pool}>
+                    <div className="row">
+                      <b>{v.title}</b>
+                      <span className="chip badge-wait">
+                        {
+                          {
+                            watch: "待核实",
+                            held: "暂缓领取",
+                            appeal: "申请复核中",
+                            released: "已放行",
+                          }[v.status]
+                        }
+                      </span>
+                    </div>
+                    <p className="muted">
+                      原因：{v.reason}
+                      {v.feedback
+                        ? " · " +
+                          { ok: "反馈正常", invalid: "反馈失效" }[v.feedback]
+                        : ""}
                     </p>
                     {admin && (
-                      <button
-                        onClick={() => {
-                          const n = prompt(
-                            "中奖后等待多少分钟才能再次报名？请输入 1 到 1440 的整数",
-                            data.cooldown,
-                          );
-                          if (n) run("setting", { name: "cooldown", value: n });
-                        }}
-                      >
-                        修改等待时间
-                      </button>
-                    )}
-                    <hr />
-                    <p>
-                      当前
-                      {data.settings?.stop === "1"
-                        ? "已暂停新报名，之前的报名仍有效。"
-                        : "允许符合条件的成员报名。"}
-                    </p>
-                    <button
-                      className="lite"
-                      onClick={() => {
-                        const stopped = data.settings?.stop === "1";
-                        if (
-                          confirm(
-                            stopped
-                              ? "允许成员重新报名？"
-                              : "暂停所有奖池的新报名？已报名的成员仍会参与开奖。",
-                          )
-                        )
-                          run("setting", {
-                            name: "stop",
-                            value: stopped ? "0" : "1",
-                          });
-                      }}
-                    >
-                      {data.settings?.stop === "1"
-                        ? "重新开放报名"
-                        : "暂停新报名"}
-                    </button>
-                    <hr />
-                    <p>
-                      {data.settings?.visibility === "1"
-                        ? "当前只有登录的成员能看奖池。"
-                        : "当前游客可以预览公开奖池，不能报名。"}
-                    </p>
-                    <button
-                      className="lite"
-                      onClick={() => {
-                        const restricted = data.settings?.visibility === "1";
-                        if (
-                          confirm(
-                            restricted
-                              ? "允许游客预览公开奖池和感谢墙？"
-                              : "对游客隐藏奖池和感谢墙？",
-                          )
-                        )
-                          run("setting", {
-                            name: "visibility",
-                            value: restricted ? "0" : "1",
-                          });
-                      }}
-                    >
-                      {data.settings?.visibility === "1"
-                        ? "允许游客预览"
-                        : "仅允许成员查看"}
-                    </button>
-                    {!cfg.offline && (
-                      <details>
-                        <summary>默认歌单</summary>
-                        <form
-                          onSubmit={(ev) => {
-                            ev.preventDefault();
-                            run("setting", {
-                              name: "playlist",
-                              value:
-                                ev.currentTarget.elements.tracks.value.trim(),
-                            });
-                          }}
+                      <div>
+                        <button
+                          type="button"
+                          disabled={pendingKey === "hold:" + v.pool + v.uid}
+                          onClick={() =>
+                            askInput({
+                              title: "暂缓本次领取",
+                              message: "记录暂缓原因后，中奖者可提交复核说明。",
+                              placeholder: "请输入处置理由",
+                              required: true,
+                              confirmLabel: "确认暂缓",
+                              danger: true,
+                              onConfirm: (reason) =>
+                                run(
+                                  "hold",
+                                  { id: v.pool, who: v.uid, reason },
+                                  "hold:" + v.pool + v.uid,
+                                ),
+                            })
+                          }
                         >
-                          <label>
-                            仅填写获授权的 HTTPS 音频直链，每行一个
-                            <textarea
-                              key={data.settings?.playlist || "-"}
-                              name="tracks"
-                              rows={4}
-                              defaultValue={data.settings?.playlist || ""}
-                            />
-                          </label>
-                          <button>保存歌单</button>
-                        </form>
-                      </details>
+                          暂缓本次领取
+                        </button>
+                        <button
+                          type="button"
+                          className="on"
+                          disabled={pendingKey === "release:" + v.pool + v.uid}
+                          onClick={() =>
+                            askInput({
+                              title: "放行本次领取",
+                              message: "填写核验通过说明。",
+                              placeholder: "例如：核实正常",
+                              defaultValue: "核实放行",
+                              required: true,
+                              confirmLabel: "确认放行",
+                              onConfirm: (reason) =>
+                                run(
+                                  "release",
+                                  { id: v.pool, who: v.uid, reason },
+                                  "release:" + v.pool + v.uid,
+                                ),
+                            })
+                          }
+                        >
+                          本次放行
+                        </button>
+                      </div>
                     )}
                   </article>
-                  {data.reviews?.map((v) => (
-                    <article key={v.uid + v.pool}>
-                      {v.title} ·{" "}
-                      {
-                        {
-                          watch: "待核实",
-                          held: "暂缓领取",
-                          appeal: "申请复核中",
-                          released: "已放行",
-                        }[v.status]
-                      }{" "}
-                      · {v.reason}{" "}
-                      {{ ok: "反馈正常", invalid: "反馈失效" }[v.feedback]}
-                      <br />
-                      {admin &&
-                        ["hold", "release"].map((a) => (
-                          <button
-                            key={a}
-                            onClick={() => {
-                              const reason = prompt("记录处置理由");
-                              if (reason)
-                                run(a, { id: v.pool, who: v.uid, reason });
-                            }}
-                          >
-                            {a === "hold" ? "暂缓本次领取" : "本次放行"}
-                          </button>
-                        ))}
-                    </article>
-                  ))}
-                </>
-              )}
-              <div className="row">
-                <h2>
-                  {tab === "后台"
-                    ? "场次管理"
-                    : mine
-                      ? "我的投蛋与报名"
-                      : "奖池大厅"}
-                </h2>
-                <button className="lite" onClick={() => load()}>
-                  刷新
-                </button>
-              </div>
-              {!data.rows.length && (
+                ))
+              ) : (
                 <article>
-                  暂无场次。
-                  {me.donor
-                    ? "点击投蛋发起第一场。"
-                    : "等蛋妈妈发布后再来看看。"}
+                  <p className="muted">当前没有待处理的风控复核记录。</p>
                 </article>
               )}
-              <p className="chip">
-                本轮二选一 ·
-                报过闪电或常规池，即使未中也不能再报本轮茶叶蛋。参加茶叶蛋后，本轮不能报短池。
-              </p>
-              {data.rows.map((x) => {
-                const id = x.id,
-                  left = Math.max(0, Math.ceil((x.draw_at - now) / 1000)),
-                  pending = x.status === "review",
-                  settled = x.status === "settled",
-                  paused = x.status === "paused",
-                  waiting = x.opens_at > now,
-                  full = x.current_count >= x.max_participants;
-                const state = x.frozen
-                  ? "异常冻结"
-                  : pending
-                    ? "待审核"
-                    : settled
-                      ? "已开奖"
-                      : x.status === "withdrawn"
-                        ? "已撤回"
-                        : !left || x.status === "closed"
-                          ? "结算中"
-                          : paused
-                            ? "暂停报名"
-                            : waiting
-                              ? "未开放"
-                              : full
-                                ? "已满员"
-                                : "可报名";
+            </>
+          )}
+
+          {!claimOnly && tab === "后台" && adminSub === "settings" && (
+            <>
+              {admin && (
+                <article>
+                  <AdminTextForm
+                    title="建站妈妈特别鸣谢"
+                    desc="只填已同意公开的代称，每行一位。赞助妈妈的公开署名会自动显示。"
+                    value={g.config?.builders || ""}
+                    maxLength={600}
+                    buttonLabel="保存鸣谢名单"
+                    saving={pendingKey === "setting:builders"}
+                    onSave={(value) =>
+                      run(
+                        "setting",
+                        { name: "builders", value },
+                        "setting:builders",
+                      )
+                    }
+                  />
+                  <Brand config={g.config} run={run} pendingKey={pendingKey} />
+                </article>
+              )}
+
+              {me.sponsor && (
+                <article>
+                  <h2>赞助妈妈的选择</h2>
+                  <SponsorProfileForm
+                    profile={data.profile}
+                    saving={pendingKey === "profile"}
+                    onSave={(vals) => run("profile", vals, "profile")}
+                  />
+                </article>
+              )}
+
+              <article>
+                <h2>报名与浏览设置</h2>
+                <p>
+                  中奖后需等 <b>{data.cooldown} 分钟</b> 才能再次报名，每天最多中
+                  2 次。
+                </p>
+                {admin && (
+                  <button
+                    type="button"
+                    disabled={pendingKey === "setting:cooldown"}
+                    onClick={() =>
+                      askInput({
+                        title: "修改中奖冷却时间",
+                        message: "请输入 1 到 1440 之间的分钟数。",
+                        inputType: "number",
+                        min: 1,
+                        max: 1440,
+                        defaultValue: String(data.cooldown || 60),
+                        required: true,
+                        confirmLabel: "保存",
+                        onConfirm: (value) =>
+                          run(
+                            "setting",
+                            { name: "cooldown", value },
+                            "setting:cooldown",
+                          ),
+                      })
+                    }
+                  >
+                    修改等待时间
+                  </button>
+                )}
+                <hr />
+                <p>
+                  当前
+                  {data.settings?.stop === "1"
+                    ? "已暂停新报名，之前的报名仍有效。"
+                    : "允许符合条件的成员报名。"}
+                </p>
+                <button
+                  type="button"
+                  className="lite"
+                  disabled={pendingKey === "setting:stop"}
+                  onClick={() => {
+                    const stopped = data.settings?.stop === "1";
+                    askConfirm({
+                      title: stopped ? "重新开放报名？" : "暂停全站新报名？",
+                      message: stopped
+                        ? "开放后，符合条件的成员可立即报名当前奖池。"
+                        : "暂停后不可新增报名，已报名的成员仍会正常参与开奖。",
+                      confirmLabel: stopped ? "确认开放" : "确认暂停",
+                      danger: !stopped,
+                      onConfirm: () =>
+                        run(
+                          "setting",
+                          { name: "stop", value: stopped ? "0" : "1" },
+                          "setting:stop",
+                        ),
+                    });
+                  }}
+                >
+                  {data.settings?.stop === "1" ? "重新开放报名" : "暂停新报名"}
+                </button>
+                <hr />
+                <p>
+                  {data.settings?.visibility === "1"
+                    ? "当前只有登录的成员能看奖池。"
+                    : "当前游客可以预览公开奖池，不能报名。"}
+                </p>
+                <button
+                  type="button"
+                  className="lite"
+                  disabled={pendingKey === "setting:visibility"}
+                  onClick={() => {
+                    const restricted = data.settings?.visibility === "1";
+                    askConfirm({
+                      title: restricted ? "允许游客预览？" : "设为仅成员可见？",
+                      message: restricted
+                        ? "允许未登录访客查看公开橱窗与感谢墙。"
+                        : "开启后，未登录访客无法查看奖池橱窗和感谢墙。",
+                      confirmLabel: "确认修改",
+                      onConfirm: () =>
+                        run(
+                          "setting",
+                          { name: "visibility", value: restricted ? "0" : "1" },
+                          "setting:visibility",
+                        ),
+                    });
+                  }}
+                >
+                  {data.settings?.visibility === "1"
+                    ? "允许游客预览"
+                    : "仅允许成员查看"}
+                </button>
+                {!cfg.offline && (
+                  <details>
+                    <summary>默认歌单</summary>
+                    <AdminTextForm
+                      desc="仅填写获授权的 HTTPS 音频直链，每行一个。"
+                      value={data.settings?.playlist || ""}
+                      maxLength={1499}
+                      buttonLabel="保存歌单"
+                      saving={pendingKey === "setting:playlist"}
+                      onSave={(value) =>
+                        run(
+                          "setting",
+                          { name: "playlist", value },
+                          "setting:playlist",
+                        )
+                      }
+                    />
+                  </details>
+                )}
+              </article>
+            </>
+          )}
+
+          {showPoolList && (
+            <>
+              <div className="row" ref={listTopRef}>
+                <h2>
+                  {claimOnly
+                    ? "我的中奖记录"
+                    : tab === "后台"
+                      ? "场次管理"
+                      : mine
+                        ? "我的投蛋与报名"
+                        : "奖池大厅"}
+                </h2>
+                <button
+                  type="button"
+                  className="lite"
+                  disabled={listLoading}
+                  onClick={() => load(me, page, mine, false)}
+                >
+                  {listLoading ? "刷新中…" : "刷新"}
+                </button>
+              </div>
+
+              {!claimOnly && (
+                <>
+                  <div className="filters">
+                    {[
+                      ["all", `全部 (${filterCounts.all})`],
+                      ["joinable", `可报名 (${filterCounts.joinable})`],
+                      ["active", `进行中 (${filterCounts.active})`],
+                      ...(filterCounts.review > 0
+                        ? [["review", `待审核 (${filterCounts.review})`]]
+                        : []),
+                      ["settled", `已开奖 (${filterCounts.settled})`],
+                    ].map(([k, label]) => (
+                      <button
+                        type="button"
+                        key={k}
+                        className={filter === k ? "on" : "lite"}
+                        onClick={() => setFilter(k)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <details className="rule-tip">
+                    <summary>本轮规则说明（点击展开）</summary>
+                    <p>
+                      本轮长短池二选一：报过闪电或常规池，即使未中也不能再报本轮茶叶蛋；参加茶叶蛋后，本轮不能报短池。每人每日按北京时间最多中奖
+                      2 次，中奖冷却跨日有效。
+                    </p>
+                  </details>
+                </>
+              )}
+
+              {!visibleRows.length && (
+                <article>
+                  {listLoading
+                    ? "正在加载场次…"
+                    : filter !== "all"
+                      ? "当前筛选下暂无场次，可切换上方「全部」查看。"
+                      : me.donor
+                        ? "暂无场次，点击上方「投蛋」发起第一场。"
+                        : "暂无场次，等蛋妈妈发布后再来看看。"}
+                </article>
+              )}
+
+              {visibleRows.map(({ row: x, meta }) => {
+                const id = x.id;
+                const state = meta.label;
+                const pending = x.status === "review";
+                const settled = x.status === "settled";
+                const paused = x.status === "paused";
+                const waiting = x.opens_at > nowTs;
                 const shared = x.kind === "tea" && !pending;
-                const change = (action, args) => run(action, { id, ...args });
+                const timerTarget = waiting ? x.opens_at : x.draw_at;
+                const showTimer =
+                  !pending &&
+                  !settled &&
+                  !x.frozen &&
+                  x.status !== "withdrawn" &&
+                  timerTarget > nowTs;
+
+                const change = (action, args, keyHint) =>
+                  run(action, { id, ...args }, keyHint || action + ":" + id);
+
+                const cardClass =
+                  "pool-card" +
+                  (x.prize ? " won" : state === "可报名" ? " open" : "");
+
                 return (
-                  <article key={id}>
+                  <article key={id} className={cardClass}>
                     <div className="row">
-                      <span className="chip">
-                        {kinds[x.kind]} · {state}
+                      <span className={"chip " + meta.badge}>
+                        {POOL_KINDS[x.kind]} · {state}
                       </span>
                       <small>
                         {x.avatar && (
@@ -872,49 +1726,79 @@ export default function Page() {
                             alt=""
                             src={x.avatar}
                             referrerPolicy="no-referrer"
+                            style={{
+                              borderRadius: "50%",
+                              verticalAlign: "middle",
+                              marginRight: 4,
+                            }}
                           />
-                        )}{" "}
+                        )}
                         🥚 {x.alias}
                       </small>
                     </div>
+
                     <h2>{x.title}</h2>
-                    <p>{x.note}</p>
-                    {x.comments && g.threads?.some((v) => v.pool === x.id) ? (
+                    {x.note && <p>{x.note}</p>}
+
+                    {x.comments &&
+                    g.threads?.some((v) => v.pool === x.id) ? (
                       <small>
                         来自队伍的感谢 ·{" "}
                         {g.threads.find((v) => v.pool === x.id).body}
                       </small>
                     ) : null}
+
                     {x.own && x.question && (
-                      <button onClick={() => change("answers")}>
-                        查看最近回答
+                      <button
+                        type="button"
+                        className="lite"
+                        disabled={pendingKey === "answers:" + id}
+                        onClick={() =>
+                          change("answers", { _title: x.title }, "answers:" + id)
+                        }
+                      >
+                        {pendingKey === "answers:" + id
+                          ? "加载中…"
+                          : "查看最近回答"}
                       </button>
                     )}
+
                     <div className="row">
                       <b>
                         {x.key_count} 枚 Key · {x.current_count}/
                         {x.max_participants} 人
                       </b>
-                      {!pending &&
-                        !settled &&
-                        !x.frozen &&
-                        x.status !== "withdrawn" && (
-                          <span className="timer">{time(left)}</span>
-                        )}
+                      {showTimer && (
+                        <Countdown
+                          target={timerTarget}
+                          offset={offset}
+                          prefix={waiting ? "距开放 " : ""}
+                          onExpire={() =>
+                            schedulePoolRefresh(
+                              id + ":" + timerTarget + ":" + x.status,
+                            )
+                          }
+                        />
+                      )}
                     </div>
+
                     <progress
                       value={x.current_count}
                       max={x.max_participants}
                     />
                     <p>
-                      剩 {x.max_participants - x.current_count} 位 · {x.units} ·{" "}
+                      剩 {Math.max(0, x.max_participants - x.current_count)} 位
+                      {" · "}
+                      {x.units}
+                      {" · "}
                       {x.full_action === "draw" ? "满员即开" : "满员锁车"}
                     </p>
                     <small>
-                      {fmt(x.opens_at)} 开放 · {fmt(x.closed_at || x.draw_at)}{" "}
+                      {fmtTime(x.opens_at)} 开放 ·{" "}
+                      {fmtTime(x.closed_at || x.draw_at)}{" "}
                       {settled ? "开奖" : "预计开奖"}
                       {!settled && x.current_count > 0
-                        ? " · 当前约 " +
+                        ? " · 当前中奖率约 " +
                           Math.min(
                             100,
                             (100 * x.key_count) / x.current_count,
@@ -922,56 +1806,94 @@ export default function Page() {
                           "%"
                         : ""}
                     </small>
-                    <p>
-                      {x.own
-                        ? "我的投蛋"
-                        : x.joined
-                          ? x.prize
-                            ? "恭喜中奖"
-                            : settled
-                              ? "本轮未中"
-                              : "已入队"
-                          : ""}
-                    </p>
+
+                    {(x.own || x.joined) && (
+                      <p>
+                        <b>
+                          {x.own
+                            ? "我的投蛋"
+                            : x.prize
+                              ? x.claimed
+                                ? "🎉 已中奖（已领取）"
+                                : "🎉 恭喜中奖，请及时领取！"
+                              : settled
+                                ? "本轮未中"
+                                : "✓ 已入队"}
+                        </b>
+                      </p>
+                    )}
+
                     {state === "可报名" &&
                       !x.own &&
                       !x.joined &&
                       !!x.conflict && (
-                        <p>本轮已选择另一类奖池，请等下轮茶叶蛋。</p>
+                        <p className="muted">
+                          本轮已选择另一类奖池，请等下一轮再报名。
+                        </p>
                       )}
+
                     {state === "可报名" &&
                       !x.own &&
                       !x.joined &&
                       !x.conflict && (
                         <button
+                          type="button"
+                          className="on"
                           disabled={
-                            busy ||
+                            pendingKey === "join:" + id ||
                             data.settings?.stop === "1" ||
                             !me.member ||
-                            sec > 0 ||
-                            history.today >= 2
+                            inCooldown ||
+                            (history.today || 0) >= 2
                           }
                           onClick={() => {
-                            const answer = x.question ? prompt(x.question) : "";
-                            if (answer !== null) change("join", { answer });
+                            if (x.question) {
+                              askInput({
+                                title: "报名回答",
+                                message: x.question,
+                                placeholder: "请填写你的回答",
+                                maxLength: 200,
+                                required: true,
+                                confirmLabel: "提交并报名",
+                                onConfirm: (answer) =>
+                                  change("join", { answer }, "join:" + id),
+                              });
+                            } else {
+                              change("join", { answer: "" }, "join:" + id);
+                            }
                           }}
                         >
-                          {!me.member
-                            ? "需能工智人身份组"
-                            : sec > 0
-                              ? "冷却中"
-                              : history.today >= 2
-                                ? "今日已满额"
-                                : "报名排队"}
+                          {pendingKey === "join:" + id
+                            ? "报名中…"
+                            : !me.member
+                              ? "需能工智人身份组"
+                              : inCooldown
+                                ? "冷却中"
+                                : (history.today || 0) >= 2
+                                  ? "今日已满额"
+                                  : "报名排队"}
                         </button>
                       )}
+
                     {x.prize &&
                       (["held", "appeal"].includes(x.review) ? (
                         <button
-                          disabled={x.review === "appeal"}
+                          type="button"
+                          disabled={
+                            x.review === "appeal" ||
+                            pendingKey === "appeal:" + id
+                          }
                           onClick={() =>
-                            change("appeal", {
-                              reason: prompt("共享网络或其他情况（选填）"),
+                            askInput({
+                              title: "申请复核",
+                              message:
+                                "若因共享网络或校园网触发暂缓，可说明情况供管理员复核。",
+                              inputType: "textarea",
+                              placeholder: "选填说明",
+                              maxLength: 200,
+                              confirmLabel: "提交复核",
+                              onConfirm: (reason) =>
+                                change("appeal", { reason }, "appeal:" + id),
                             })
                           }
                         >
@@ -981,73 +1903,142 @@ export default function Page() {
                         </button>
                       ) : (
                         <>
-                          <button onClick={() => run("claim", { id: x.prize })}>
-                            领取 Key
+                          <button
+                            type="button"
+                            className={x.claimed ? "lite" : "on"}
+                            disabled={pendingKey === "claim:" + x.prize}
+                            onClick={() =>
+                              run("claim", { id: x.prize }, "claim:" + x.prize)
+                            }
+                          >
+                            {pendingKey === "claim:" + x.prize
+                              ? "读取中…"
+                              : x.claimed
+                                ? "查看 Key"
+                                : "🎁 领取 Key"}
                           </button>
-                          {["ok", "invalid"].map((v) => (
-                            <button
-                              className="lite"
-                              key={v}
-                              onClick={() =>
-                                run("feedback", { id: x.prize, value: v })
-                              }
-                            >
-                              {x.feedback === v ? "✓ " : ""}
-                              {v === "ok" ? "可用" : "失效"}
-                            </button>
-                          ))}
+                          {!!x.claimed &&
+                            ["ok", "invalid"].map((v) => (
+                              <button
+                                type="button"
+                                className={x.feedback === v ? "on" : "lite"}
+                                key={v}
+                                disabled={
+                                  pendingKey === "feedback:" + x.prize + v
+                                }
+                                onClick={() =>
+                                  run(
+                                    "feedback",
+                                    { id: x.prize, value: v },
+                                    "feedback:" + x.prize + v,
+                                  )
+                                }
+                              >
+                                {x.feedback === v ? "✓ " : ""}
+                                {v === "ok" ? "可用" : "失效"}
+                              </button>
+                            ))}
                         </>
                       ))}
+
                     {staff && pending && !x.own && (
                       <>
-                        <button onClick={() => change("approve")}>
-                          通过并发布
+                        <button
+                          type="button"
+                          className="on"
+                          disabled={pendingKey === "approve:" + id}
+                          onClick={() => change("approve", {}, "approve:" + id)}
+                        >
+                          {pendingKey === "approve:" + id
+                            ? "发布中…"
+                            : "通过并发布"}
                         </button>
                         {x.kind !== "tea" && (
                           <button
-                            onClick={() => {
-                              const t = prompt("本地时间 YYYY-MM-DDTHH:mm");
-                              if (Date.parse(t))
-                                change("approve", { when: Date.parse(t) });
-                            }}
+                            type="button"
+                            className="lite"
+                            disabled={pendingKey === "approve:" + id}
+                            onClick={() =>
+                              askInput({
+                                title: "选择排期开放时间",
+                                message: "到达设定时间后将自动开放报名。",
+                                inputType: "datetime-local",
+                                defaultValue: defaultDateTimeLocal(10),
+                                required: true,
+                                confirmLabel: "按排期发布",
+                                onConfirm: (t) => {
+                                  const ts = Date.parse(t);
+                                  if (!Number.isFinite(ts)) {
+                                    showToast("时间格式无效", "err");
+                                    return;
+                                  }
+                                  change(
+                                    "approve",
+                                    { when: ts },
+                                    "approve:" + id,
+                                  );
+                                },
+                              })
+                            }
                           >
                             排期审核
                           </button>
                         )}
                       </>
                     )}
+
                     {admin && tab === "后台" && (
                       <button
+                        type="button"
                         className="lite"
+                        disabled={pendingKey === "trust:" + x.author}
                         onClick={() =>
-                          confirm(
-                            x.trusted
-                              ? "确认移除直发授权？"
-                              : "确认加入直发白名单？",
-                          ) &&
-                          run("trust", {
-                            id: x.author,
-                            on: !x.trusted,
+                          askConfirm({
+                            title: x.trusted
+                              ? "移除直发白名单？"
+                              : "授予直发白名单？",
+                            message: x.trusted
+                              ? "移除后，该投蛋妈妈的新场次将恢复管理员审核。"
+                              : "授予后，该投蛋妈妈可选择免审直接发布场次。",
+                            confirmLabel: "确认",
+                            onConfirm: () =>
+                              run(
+                                "trust",
+                                { id: x.author, on: !x.trusted },
+                                "trust:" + x.author,
+                              ),
                           })
                         }
                       >
                         {x.trusted ? "移除直发授权" : "授予直发权限"}
                       </button>
                     )}
+
                     {shared &&
                       !!x.own &&
                       ["open", "scheduled", "paused"].includes(x.status) &&
                       !x.frozen &&
-                      left > 0 && (
+                      x.draw_at > nowTs && (
                         <button
+                          type="button"
+                          className="lite"
+                          disabled={pendingKey === "withdraw:" + id}
                           onClick={() =>
-                            confirm("撤回本人在本轮的全部 Key？") &&
-                            change("withdraw")
+                            askConfirm({
+                              title: "撤回我的投蛋？",
+                              message:
+                                "将撤回你投进本轮共享池的全部 Key 并退回个人库存。",
+                              confirmLabel: "确认撤回",
+                              danger: true,
+                              onConfirm: () =>
+                                change("withdraw", {}, "withdraw:" + id),
+                            })
                           }
                         >
                           只撤回我的投蛋
                         </button>
                       )}
+
                     {((x.own && !shared) || staff) &&
                       !settled &&
                       x.status !== "withdrawn" &&
@@ -1056,26 +2047,55 @@ export default function Page() {
                           <summary>场次操作</summary>
                           {!pending && (
                             <button
+                              type="button"
+                              disabled={
+                                pendingKey === (paused ? "resume:" : "pause:") + id
+                              }
                               onClick={() =>
-                                change(paused ? "resume" : "pause")
+                                change(
+                                  paused ? "resume" : "pause",
+                                  {},
+                                  (paused ? "resume:" : "pause:") + id,
+                                )
                               }
                             >
-                              {paused ? "恢复" : "暂停报名"}
+                              {paused ? "恢复报名" : "暂停报名"}
                             </button>
                           )}
                           <button
-                            onClick={() => {
-                              const note = prompt("修改说明", x.note);
-                              if (note !== null) change("note", { note });
-                            }}
+                            type="button"
+                            className="lite"
+                            disabled={pendingKey === "note:" + id}
+                            onClick={() =>
+                              askInput({
+                                title: "修改场次说明",
+                                inputType: "textarea",
+                                defaultValue: x.note || "",
+                                maxLength: 200,
+                                placeholder: "输入说明内容（留空清除）",
+                                confirmLabel: "保存说明",
+                                onConfirm: (note) =>
+                                  change("note", { note }, "note:" + id),
+                              })
+                            }
                           >
                             改说明
                           </button>
                           {!shared && (
                             <button
+                              type="button"
+                              className="lite"
+                              disabled={pendingKey === "withdraw:" + id}
                               onClick={() =>
-                                confirm("撤回并退回未分配库存？") &&
-                                change("withdraw")
+                                askConfirm({
+                                  title: "撤回整场并退回库存？",
+                                  message:
+                                    "撤回后本场取消，所有未分配 Key 退回投蛋人库存。",
+                                  confirmLabel: "确认撤回",
+                                  danger: true,
+                                  onConfirm: () =>
+                                    change("withdraw", {}, "withdraw:" + id),
+                                })
                               }
                             >
                               撤回
@@ -1083,62 +2103,118 @@ export default function Page() {
                           )}
                           {staff && !pending && (
                             <button
-                              onClick={() => {
-                                const reason = prompt("冻结原因");
-                                if (reason) change("freeze", { reason });
-                              }}
+                              type="button"
+                              className="danger"
+                              disabled={pendingKey === "freeze:" + id}
+                              onClick={() =>
+                                askInput({
+                                  title: "异常冻结场次",
+                                  message: "冻结后暂停开奖，待管理员裁决。",
+                                  placeholder: "请填写冻结原因",
+                                  required: true,
+                                  confirmLabel: "确认冻结",
+                                  danger: true,
+                                  onConfirm: (reason) =>
+                                    change("freeze", { reason }, "freeze:" + id),
+                                })
+                              }
                             >
                               异常冻结
                             </button>
                           )}
                         </details>
                       )}
+
                     {admin && x.frozen && (
                       <>
-                        <button onClick={() => change("restore")}>
+                        <button
+                          type="button"
+                          className="on"
+                          disabled={pendingKey === "restore:" + id}
+                          onClick={() =>
+                            change("restore", {}, "restore:" + id)
+                          }
+                        >
                           解除冻结
                         </button>
                         <button
+                          type="button"
+                          className="danger"
+                          disabled={pendingKey === "void:" + id}
                           onClick={() =>
-                            confirm("确认作废？") && change("void")
+                            askConfirm({
+                              title: "作废本场并回池？",
+                              message: "作废后场次取消，未分配 Key 退回库存。",
+                              confirmLabel: "确认作废",
+                              danger: true,
+                              onConfirm: () => change("void", {}, "void:" + id),
+                            })
                           }
                         >
                           作废回池
                         </button>
                       </>
                     )}
+
                     <Thread
                       x={x}
                       g={g}
                       change={change}
-                      busy={busy}
+                      pendingKey={pendingKey}
                       admin={admin}
+                      serverNow={nowTs}
+                      askConfirm={askConfirm}
+                      claimOnly={claimOnly}
                     />
                   </article>
                 );
               })}
-              {page > 0 && (
-                <button
-                  onClick={() => {
-                    P(page - 1);
-                    load(me, page - 1);
-                  }}
-                >
-                  上一页
-                </button>
-              )}
-              {data.rows.length === 50 && (
-                <button
-                  onClick={() => {
-                    P(page + 1);
-                    load(me, page + 1);
-                  }}
-                >
-                  下一页
-                </button>
-              )}
+
+              <div className="row" style={{ marginTop: 12 }}>
+                {page > 0 ? (
+                  <button
+                    type="button"
+                    className="lite"
+                    disabled={listLoading}
+                    onClick={() => {
+                      const next = page - 1;
+                      clearScheduledRefreshes();
+                      setPage(next);
+                      load(me, next, mine, false);
+                      listTopRef.current?.scrollIntoView({
+                        behavior: "smooth",
+                        block: "start",
+                      });
+                    }}
+                  >
+                    上一页
+                  </button>
+                ) : (
+                  <span />
+                )}
+                {data.rows.length === 50 && (
+                  <button
+                    type="button"
+                    className="lite"
+                    disabled={listLoading}
+                    onClick={() => {
+                      const next = page + 1;
+                      clearScheduledRefreshes();
+                      setPage(next);
+                      load(me, next, mine, false);
+                      listTopRef.current?.scrollIntoView({
+                        behavior: "smooth",
+                        block: "start",
+                      });
+                    }}
+                  >
+                    下一页
+                  </button>
+                )}
+              </div>
             </>
           )}
+
           <footer>
             <details>
               <summary>小游戏 · 筹备中</summary>尚未开放。
@@ -1148,10 +2224,8 @@ export default function Page() {
           </footer>
         </>
       )}
-      {key && <Prize value={key} close={() => K("")} />}
+
+      {prizeModal && <Prize value={prizeModal} close={closePrize} />}
     </main>
   );
-}
-function recommend(h) {
-  return !h ? "normal" : +h <= 3 ? "flash" : +h >= 20 ? "tea" : "normal";
 }

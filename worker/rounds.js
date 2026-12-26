@@ -25,7 +25,7 @@ const audit = (q, uid, kind, target, detail = "") =>
 export async function settle(e) {
   const q = sql(e),
     id = await e.DB.prepare(due).first("id");
-  if (!id) return;
+  if (!id) return false;
   const op = nonce(),
     active = "id=?1 and json_extract(rules_json,'$.op')=?2 and status='closed'";
   const run = (s) => q(s, id, op);
@@ -56,6 +56,7 @@ export async function settle(e) {
         `update pools set status='settled',rules_json=json_remove(rules_json,'$.op') where ${active}`,
       ),
     ]);
+    return true;
   } catch {
     await q(
       "insert or ignore into notices values(?,'blocked',0,0)",
@@ -64,17 +65,31 @@ export async function settle(e) {
     fail(503, "前序奖池待核查，暂未结算");
   }
 }
+export async function settleAll(e, max = 10) {
+  for (let i = 0; i < max; i++) {
+    if (!(await settle(e))) break;
+  }
+}
+async function commit(e, ops, conflictMsg = "状态已变化，请刷新后重试") {
+  try {
+    await e.DB.batch(ops);
+  } catch (err) {
+    if (/must_pass|unique|constraint/i.test(err?.message || ""))
+      fail(409, conflictMsg);
+    throw err;
+  }
+}
 export async function tick(e) {
   const q = sql(e);
   try {
-    await settle(e);
+    await settleAll(e);
   } catch {}
   for (const [kind, ms] of [
     ["half", 1800000],
     ["day", 86400000],
   ]) {
     await q(
-      `insert or ignore into notices select ?||id||json_extract(rules_json,'$.frozen'),?,0,0 from pools where json_extract(rules_json,'$.frozen')<=${clock}-?`,
+      `insert or ignore into notices select ?||id||json_extract(rules_json,'$.frozen'),?,0,0 from pools where status in ('scheduled','open','paused','closed') and json_extract(rules_json,'$.frozen')<=${clock}-?`,
       kind,
       kind,
       ms,
@@ -301,15 +316,27 @@ async function donate(e, s, b, profile) {
   const count = b.fixed
     ? bounded(b.fixed, k, 5000)
     : k * bounded(b.mult || 5, 3, 10);
-  const direct = !!profile?.trusted && b.direct,
-    when = Math.max(Date.now(), Number(b.when) || 0);
-  const expiry = h ? Date.now() + h * 3600000 : null;
+  const direct = !!profile?.trusted && b.direct;
+  const nowMs = Date.now();
+  const rawWhen = b.when ? Number(b.when) : 0;
+  if (rawWhen && (!Number.isFinite(rawWhen) || rawWhen > nowMs + 30 * 86400000))
+    fail(400, "排期时间无效，仅支持 30 天内");
+  const when = Math.max(nowMs, rawWhen || 0);
+  if (!direct) {
+    const pendingCount = await q(
+      "select count(*) n from pools where donor=? and status='review'",
+      uid,
+    ).first("n");
+    if ((pendingCount || 0) >= 5)
+      fail(429, "当前待审核场次较多（上限 5 场），请待管理员审核后再投");
+  }
+  const expiry = h ? nowMs + h * 3600000 : null;
   if (expiry && expiry <= when + minutes * 60000)
     fail(400, "预计开奖晚于刷新，请调整池型或排期");
   const identity =
     b.privacy === "discord"
       ? await q(
-          "select detail from events where actor=? and kind='identity' order by at desc limit 1",
+          "select detail from events where id='identity:'||?",
           uid,
         ).first("detail")
       : null;
@@ -353,13 +380,15 @@ async function donate(e, s, b, profile) {
   );
   const parts = bounded(b.parts || 1, 1, Math.min(10, k));
   const ops = [];
+  let cursor = 0;
   for (let j = 0; j < parts; j++) {
     const id = nonce(),
-      lo = Math.floor((j * k) / parts),
-      hi = Math.floor(((j + 1) * k) / parts),
-      size = hi - lo,
+      size = Math.floor(k / parts) + (j >= parts - (k % parts) ? 1 : 0),
+      lo = cursor,
+      hi = cursor + size,
       start = when + j * minutes * 60000,
       end = start + minutes * 60000;
+    cursor = hi;
     if (expiry && end >= expiry) fail(400, "最后一批预计超过刷新时间");
     const max = b.fixed
       ? Math.floor(count / parts) + (j >= parts - (count % parts) ? 1 : 0)
@@ -426,7 +455,7 @@ export async function business(e, s, p, b, local, r) {
     observe = staff || (p.sponsor && profile?.mode === "read");
   const cooldown = await e.DB.prepare("select " + cd + " as n").first("n");
   if (["list", "join", "claim"].includes(action))
-    await settle(e).catch((err) => {
+    await settleAll(e).catch((err) => {
       if (action === "join") throw err;
     });
   if (action === "list") {
@@ -436,6 +465,7 @@ export async function business(e, s, p, b, local, r) {
  case when ?2 then donor end author,
  case when ?2 then coalesce((select trusted from profiles where uid=p.donor),0) end trusted,exists(select 1 from tickets where pool=p.id and uid=?1) joined,
  (select id from vault where pool=p.id and winner=?1) prize,
+ (select first_view is not null from vault where pool=p.id and winner=?1) claimed,
  (select feedback from vault where pool=p.id and winner=?1) feedback,
  (select status from reviews where pool=p.id and uid=?1) review
  from pools p where json_extract(rules_json,'$.merged') is null and (status<>'review' or donor=?1 or ?2)
@@ -515,7 +545,11 @@ export async function business(e, s, p, b, local, r) {
         id,
       ).all()
     ).results;
-    return { msg: replies.map((x) => x.detail).join(" · ") || "暂无回答" };
+    const list = replies.map((x) => x.detail);
+    return {
+      msg: list.join(" · ") || "暂无回答",
+      answers: list,
+    };
   }
   if (action === "profile") {
     requireOk(p.sponsor && ["co", "quiet", "read"].includes(b.mode));
@@ -618,7 +652,7 @@ export async function business(e, s, p, b, local, r) {
     );
     if (b.value === "invalid")
       await q(
-        `insert or ignore into reviews select winner,pool,'watch','反馈失效',${clock} from vault where id=?`,
+        `insert into reviews select winner,pool,'watch','反馈失效',${clock} from vault where id=? on conflict(uid,pool) do update set status='watch',reason='反馈失效',at=${clock} where status='released'`,
         id,
       ).run();
   } else if (["hold", "appeal", "release"].includes(action)) {
@@ -628,17 +662,21 @@ export async function business(e, s, p, b, local, r) {
       action
     ];
     const reason = txt(b.reason) || "申请核对";
-    await e.DB.batch([
-      q(
-        `update reviews set status=?,reason=?,at=${clock} where pool=? and uid=? and ${action === "appeal" ? "status='held'" : action === "hold" ? "status='watch'" : "status in ('held','appeal','watch')"}`,
-        status,
-        reason,
-        id,
-        who,
-      ),
-      q(guard("changes()=1")),
-      audit(q, uid, action, id, reason),
-    ]);
+    await commit(
+      e,
+      [
+        q(
+          `update reviews set status=?,reason=?,at=${clock} where pool=? and uid=? and ${action === "appeal" ? "status='held'" : action === "hold" ? "status='watch'" : "status in ('held','appeal','watch')"}`,
+          status,
+          reason,
+          id,
+          who,
+        ),
+        q(guard("changes()=1")),
+        audit(q, uid, action, id, reason),
+      ],
+      "复核状态已变化，请刷新核对",
+    );
   } else {
     const a = await q("select * from pools where id=?", id).first();
     requireOk(a);
@@ -651,26 +689,30 @@ export async function business(e, s, p, b, local, r) {
       const left = roster.filter((r) => r.uid !== uid);
       const next = { ...JSON.parse(a.rules_json), ...present(left) };
       requireOk(!next.frozen);
-      await e.DB.batch([
-        q(
-          `update pools set donor=?,rules_json=?,key_count=?,status=? where id=? and rules_json=? and status=? and status in ('scheduled','open','paused') and draw_at>${clock}`,
-          left[0]?.uid || uid,
-          JSON.stringify(left.length ? next : JSON.parse(a.rules_json)),
-          left.length ? a.key_count - own : a.key_count,
-          left.length ? a.status : "withdrawn",
-          id,
-          a.rules_json,
-          a.status,
-        ),
-        q(guard("changes()=1")),
-        q(
-          "update vault set pool=null,slot=null where pool=? and donor=? and winner is null",
-          id,
-          uid,
-        ),
-        q(guard("changes()=" + own)),
-        audit(q, uid, "withdraw", id),
-      ]);
+      await commit(
+        e,
+        [
+          q(
+            `update pools set donor=?,rules_json=?,key_count=?,status=? where id=? and rules_json=? and status=? and status in ('scheduled','open','paused') and draw_at>${clock}`,
+            left[0]?.uid || uid,
+            JSON.stringify(left.length ? next : JSON.parse(a.rules_json)),
+            left.length ? a.key_count - own : a.key_count,
+            left.length ? a.status : "withdrawn",
+            id,
+            a.rules_json,
+            a.status,
+          ),
+          q(guard("changes()=1")),
+          q(
+            "update vault set pool=null,slot=null where pool=? and donor=? and winner is null",
+            id,
+            uid,
+          ),
+          q(guard("changes()=" + own)),
+          audit(q, uid, "withdraw", id),
+        ],
+        "共享池状态已变化或已封盘，请刷新核对",
+      );
       return { msg: "自己的 Key 已退回库存" };
     }
     requireOk(staff || (!roster && a.donor === uid));
@@ -689,7 +731,7 @@ export async function business(e, s, p, b, local, r) {
         a.key_count,
         JSON.parse(a.rules_json),
       );
-      await e.DB.batch(ops);
+      await commit(e, ops, "共享池状态已变化，请刷新后重试");
       return { msg: "已加入茶叶蛋共享池" };
     }
     const m = JSON.parse(a.rules_json),
@@ -724,7 +766,10 @@ export async function business(e, s, p, b, local, r) {
       if (action === "approve") {
         requireOk(staff && uid !== a.donor && state === "review", "不能自审");
         const dur = end - start;
-        start = Math.max(now, +b.when || start);
+        const reqWhen = b.when ? Number(b.when) : 0;
+        if (reqWhen && (!Number.isFinite(reqWhen) || reqWhen > now + 30 * 86400000))
+          fail(400, "排期时间无效，仅支持 30 天内");
+        start = Math.max(now, reqWhen || start);
         end = start + dur;
         requireOk(!m.expiry || end < m.expiry, "超过刷新时间，需重新投蛋");
         state = "scheduled";
@@ -760,7 +805,7 @@ export async function business(e, s, p, b, local, r) {
           id,
         ),
       );
-    await e.DB.batch(ops);
+    await commit(e, ops, "场次状态已变化或已封盘，请刷新核对");
   }
   return { msg: "操作已保存" };
 }

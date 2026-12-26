@@ -179,7 +179,7 @@ function garden() {
 }
 export async function simulate(path, b = {}) {
   settle();
-  if (path === "config") return { local: true, offline: true };
+  if (path === "config") return { local: true, offline: true, roundVerify: [] };
   if (path === "quick") {
     if (!["member", "guest2", "guest3", "both"].some((u) => allowed(u, now())))
       fail("体验成员都在冷却，请点重置后再试");
@@ -296,6 +296,7 @@ export async function simulate(path, b = {}) {
           conflict: clash(y),
           joined: who in y.tickets,
           prize: y.winners[who] ? y.id : null,
+          claimed: !!y.seen[who],
           feedback: y.feedbacks[who],
           trusted: profiles[y.author]?.trusted,
           current_count: Object.keys(y.tickets).length,
@@ -452,8 +453,10 @@ export async function simulate(path, b = {}) {
     x.status = "open";
   } else if (act === "pause") x.status = "paused";
   else if (act === "resume") x.status = "open";
-  else if (act === "answers")
-    return ok(Object.values(x.answers).join(" · ") || "暂无回答");
+  else if (act === "answers") {
+    const list = Object.values(x.answers).filter(Boolean);
+    return { msg: list.join(" · ") || "暂无回答", answers: list };
+  }
   else if (act === "note") x.note = b.note;
   else if (act === "freeze") x.frozen = true;
   else if (act === "restore") {

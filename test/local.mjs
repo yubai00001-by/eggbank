@@ -254,3 +254,97 @@ test("UTC+8 midnight, no forced skip, pool rules, webhook whitelist", async () =
       ),
     );
 });
+test("login-only Turnstile default, opt-in TURNSTILE_ROUND_ACTIONS, and claimed state", async () => {
+  const defaultCfg = await (await api(req("config"), e, false)).json();
+  assert.deepEqual(defaultCfg.roundVerify, []);
+
+  const strictEnv = { ...e, TURNSTILE_ROUND_ACTIONS: "join, bogus" };
+  const strictCfg = await (await api(req("config"), strictEnv, false)).json();
+  assert.deepEqual(strictCfg.roundVerify, ["join"]);
+
+  const c = cookie(await login("fixture2", []));
+  const before = await (
+    await api(req("round", c, { action: "list" }), e, false)
+  ).json();
+  assert.equal(before.rows[0].claimed, 0);
+
+  // Logged-in claim succeeds without Turnstile token by default
+  const claimRes = await api(
+    req("round", c, { action: "claim", id: "a2" }),
+    e,
+    false,
+  );
+  assert.equal(claimRes.status, 200);
+  const after = await (
+    await api(req("round", c, { action: "list" }), e, false)
+  ).json();
+  assert.equal(after.rows[0].claimed, 1);
+
+  // Opt-in TURNSTILE_ROUND_ACTIONS enforces Turnstile on specified actions only
+  const memberCookie = cookie(await login("ts_member", ["active"]));
+  const blockedJoin = await api(
+    req("round", memberCookie, { action: "join", id: "nonexistent" }),
+    strictEnv,
+    false,
+    async () => Response.json({ success: false }),
+  );
+  assert.equal(blockedJoin.status, 403);
+  const blockedBody = await blockedJoin.json();
+  assert.equal(blockedBody.verifyRequired, true);
+  assert.equal(blockedBody.verifyAction, "bank");
+
+  // Passive list does NOT extend session idle TTL
+  const idleBefore = (
+    await q("SELECT idle FROM sessions WHERE uid=?", "ts_member").first("idle")
+  );
+  await q("UPDATE sessions SET idle=? WHERE uid=?", Date.now() + 600000, "ts_member").run();
+  const shortIdle = await q("SELECT idle FROM sessions WHERE uid=?", "ts_member").first("idle");
+  assert.equal(
+    (await api(req("round", memberCookie, { action: "list" }), e, false)).status,
+    200,
+  );
+  assert.equal(
+    await q("SELECT idle FROM sessions WHERE uid=?", "ts_member").first("idle"),
+    shortIdle,
+  );
+  await q("UPDATE sessions SET idle=? WHERE uid=?", idleBefore, "ts_member").run();
+
+  // Smart >1h session join verification: stale session gets verifyRequired, valid token refreshes human_until
+  const staleNow = Date.now();
+  await q(
+    "UPDATE sessions SET human_until=?, until=? WHERE uid=?",
+    staleNow - 1000,
+    staleNow + 20000000,
+    "ts_member",
+  ).run();
+  const staleJoin = await api(
+    req("round", memberCookie, { action: "join", id: "nonexistent" }),
+    e,
+    false,
+  );
+  assert.equal(staleJoin.status, 403);
+  assert.equal((await staleJoin.json()).verifyRequired, true);
+
+  const verifiedJoin = await api(
+    req("round", memberCookie, {
+      action: "join",
+      id: "nonexistent",
+      challenge: "ok-token",
+    }),
+    e,
+    false,
+    async () =>
+      Response.json({
+        success: true,
+        hostname: "bank.invalid",
+        action: "bank",
+      }),
+  );
+  // Passes Turnstile and reaches business logic (409 pool not open) + refreshes human_until
+  assert.equal(verifiedJoin.status, 409);
+  const refreshedHumanUntil = await q(
+    "SELECT human_until FROM sessions WHERE uid=?",
+    "ts_member",
+  ).first("human_until");
+  assert.ok(refreshedHumanUntil > Date.now() + 3000000);
+});

@@ -44,11 +44,38 @@ export async function garden(e, user = null, ids = []) {
     )
     .map((x) => safe(x.alias));
   const [wall, feed, threads, showcase] = await db.batch([
-    db.prepare(`select json_extract(p.rules_json,'$.alias') alias, sum(p.key_count) eggs,count(*) rounds,
- (select count(*) from comments c join pools pp on pp.id=c.pool where pp.donor=p.donor and json_extract(pp.rules_json,'$.honor')=1 and json_extract(pp.rules_json,'$.alias')=json_extract(p.rules_json,'$.alias') and pp.status not in ('withdrawn','review') and c.hidden=0 and c.share=1 and json_extract(pp.rules_json,'$.comments')=1 and json_extract(pp.rules_json,'$.screen')=1) thanks
- from pools p where ${ready} and json_extract(p.rules_json,'$.honor')=1 group by p.donor,json_extract(p.rules_json,'$.alias') order by max(p.opens_at) desc limit 100`),
-    db.prepare(`with recent as (select c.uid,c.body,c.at,p.title,json_extract(p.rules_json,'$.alias') alias,json_extract(p.rules_json,'$.honor') honor,row_number() over(partition by c.uid order by c.at desc,c.id) n from comments c join pools p on p.id=c.pool where ${shared} order by c.at desc limit 300)
- select body,title,alias,honor,(select count(distinct pool) from comments where uid=r.uid and hidden=0) rounds,(select count(*) from comments cc join likes l on cc.id=l.comment where cc.uid=r.uid and cc.hidden=0) hearts from recent r where n=1`),
+    db.prepare(`with pool_thanks as (
+ select c.pool, count(*) cnt
+ from comments c join pools pp on pp.id=c.pool
+ where pp.status not in ('withdrawn','review')
+   and json_extract(pp.rules_json,'$.honor')=1
+   and json_extract(pp.rules_json,'$.comments')=1
+   and json_extract(pp.rules_json,'$.screen')=1
+   and c.share=1 and c.hidden=0
+ group by c.pool
+)
+select json_extract(p.rules_json,'$.alias') alias,
+ sum(p.key_count) eggs,
+ count(*) rounds,
+ coalesce(sum(pt.cnt),0) thanks
+from pools p
+left join pool_thanks pt on pt.pool=p.id
+where ${ready} and json_extract(p.rules_json,'$.honor')=1
+group by p.donor,json_extract(p.rules_json,'$.alias')
+order by max(p.opens_at) desc limit 100`),
+    db.prepare(`with top300 as (
+ select c.id,c.uid,c.body,c.at,p.title,json_extract(p.rules_json,'$.alias') alias,json_extract(p.rules_json,'$.honor') honor
+ from comments c join pools p on p.id=c.pool
+ where ${shared}
+ order by c.at desc limit 300
+),
+dedup as (
+ select *,row_number() over(partition by uid order by at desc,id) n from top300
+)
+select body,title,alias,honor,
+ (select count(distinct pool) from comments where uid=d.uid and hidden=0) rounds,
+ (select count(*) from comments cc join likes l on cc.id=l.comment where cc.uid=d.uid and cc.hidden=0) hearts
+from dedup d where n=1`),
     db
       .prepare(
         `with board as (select c.pool,c.id,c.body,c.at,c.pinned,c.share,c.uid=?1 mine,(select count(*) from likes where comment=c.id) hearts, exists(select 1 from likes where comment=c.id and uid=?1) liked,row_number() over(partition by c.pool order by c.pinned desc,c.at desc) n from comments c join pools p on p.id=c.pool where c.hidden=0 and ${enabled} and c.pool in (select value from json_each(?2))) select * from board where n<=20 order by pinned desc,at desc`,
@@ -89,7 +116,9 @@ export async function interact(e, s, p, b) {
   if (p.claimOnly || !(p.member || p.donor)) fail(403, "请先取得社区身份");
   let result;
   if (action === "comment") {
-    const text = String(b.text || "").trim();
+    const text = String(b.text || "")
+      .replace(/\s+/g, " ")
+      .trim();
     if (!text || text.length > 120 || text !== safe(text))
       fail(400, "请写 1–120 字，不含链接、联系方式或长号码");
     result = await q(
