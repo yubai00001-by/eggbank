@@ -1,0 +1,6 @@
+{
+ "name":"bank-local","main":"worker/index.js","compatibility_date":"2026-05-15",
+ "compatibility_flags":["nodejs_compat"],
+ "d1_databases":[{"binding":"DB","migrations_dir":"drizzle","database_name":"bank-placeholder","database_id":"00000000-0000-4000-8000-000000000000"}],
+ "triggers":{"crons":["* * * * *"]}
+}

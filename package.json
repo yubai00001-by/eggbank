@@ -1,0 +1,31 @@
+{
+  "name": "bank-local",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.mjs",
+    "build": "vinext build",
+    "dev": "vite --host 127.0.0.1",
+    "init": "node local.mjs",
+    "preview:phone": "vite build --config phone.config.js && node phone.mjs",
+    "demo": "node single.mjs"
+  },
+  "dependencies": {
+    "@cloudflare/vite-plugin": "1.37.1",
+    "@vitejs/plugin-react": "6.0.2",
+    "@vitejs/plugin-rsc": "0.5.26",
+    "drizzle-kit": "0.31.10",
+    "drizzle-orm": "0.45.2",
+    "next": "16.3.4",
+    "react": "19.2.6",
+    "react-dom": "19.2.6",
+    "react-server-dom-webpack": "19.2.6",
+    "vinext": "1.0.0-beta.5",
+    "vite": "8.0.13",
+    "wrangler": "4.92.0"
+  },
+  "devDependencies": {
+    "miniflare": "4.20260515.0",
+    "prettier": "3.5.3"
+  }
+}

@@ -1,0 +1,378 @@
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { Miniflare } from "miniflare";
+import { issue, claimCheck, api } from "../worker/api.js";
+import { wrap, unwrap, rotate, nonce } from "../worker/crypto.js";
+import { discord } from "../worker/discord.js";
+import { pool, day, eligible, canJoin, alert } from "../worker/policy.js";
+const mf = new Miniflare({
+  modules: true,
+  script: "export default {fetch(){return new Response()}}",
+  d1Databases: ["DB"],
+  compatibilityDate: "2026-05-15",
+});
+after(() => mf.dispose());
+const DB = await mf.getD1Database("DB");
+for (const f of fs
+  .readdirSync("drizzle")
+  .filter((x) => x.endsWith(".sql"))
+  .sort())
+  await DB.batch(
+    fs
+      .readFileSync("drizzle/" + f, "utf8")
+      .split("--> statement-breakpoint")
+      .map((s) => DB.prepare(s.trim())),
+  );
+const origin = "https://bank.invalid";
+const e = {
+  DB,
+  APP_ORIGIN: origin,
+  REQUIRED_ROLE_IDS: "active",
+  DONOR_ROLE_IDS: "base",
+  ADMIN_DISCORD_IDS: "admin",
+  SPONSOR_DISCORD_IDS: "sponsor",
+  KEY_VERSION: 1,
+};
+for (const k of [
+  "SESSION_ENCRYPTION_SECRET",
+  "SESSION_SIGNING_SECRET",
+  "OAUTH_TOKEN_SECRET",
+  "KEY_ENCRYPTION_SECRET",
+  "KEY_FINGERPRINT_SECRET",
+  "RISK_HMAC_SECRET",
+  "TURNSTILE_SECRET",
+  "TURNSTILE_SITE_KEY",
+  "DISCORD_CLIENT_ID",
+  "DISCORD_CLIENT_SECRET",
+  "REQUIRED_GUILD_ID",
+])
+  e[k] = nonce();
+import { business, settle, tick } from "../worker/rounds.js";
+const q3 = (s, ...a) => DB.prepare(s).bind(...a);
+async function user(uid, access, p) {
+  await issue(e, uid, access, { expires_in: 600 }, true);
+  const s = await q3("select * from sessions where uid=?", uid).first();
+  return (action, b = {}) =>
+    business(e, s, p, { ...b, action }, true, new Request(origin));
+}
+test("round lifecycle, undo, freeze, split, limits, recycle", async () => {
+  const donor = await user("d", ["base", "active"], {
+      donor: true,
+      member: true,
+    }),
+    admin = await user("admin", ["active"], { admin: true }),
+    m = await user("m", ["active"], { member: true });
+  await donor("donate", {
+    title: "one",
+    kind: "tea",
+    codes: "TEST-foo",
+    baseUrl: "https://api.example.com/v1",
+    models: "demo",
+    validity: "7天",
+    instructions: "仅测试",
+    fixed: 1,
+    full: "draw",
+  });
+  const id = (await admin("list")).rows[0].id;
+  const tally = async (expected) => {
+    const { donated, waiting, queued, awarded, claimed, returned } = (
+      await admin("list")
+    ).stats;
+    assert.deepEqual(
+      [donated, waiting, queued, awarded - claimed, claimed, returned],
+      expected,
+    );
+  };
+  await tally([1, 1, 0, 0, 0, 0]);
+  await admin("approve", { id });
+  if (
+    (await q3("select duration_preset from pools where id=?", id).first(
+      "duration_preset",
+    )) === "slow"
+  )
+    await q3(
+      "update pools set max_participants=case when title='one' then 1 else 5 end where id=?",
+      id,
+    ).run();
+  await tally([1, 0, 1, 0, 0, 0]);
+  await assert.rejects(donor("join", { id }));
+  await m("join", { id });
+  await Promise.all([settle(e), settle(e)]);
+  const a = (await m("list")).rows.find((r) => r.id === id);
+  assert.ok(a.prize);
+  await tally([1, 0, 0, 1, 0, 0]);
+  await assert.rejects(donor("claim", { id: a.prize }));
+  assert.ok(!JSON.stringify(await admin("list")).includes("api.example.com"));
+  const received = await m("claim", { id: a.prize });
+  assert.equal(received.plain, "TEST-foo");
+  assert.deepEqual(received.info, {
+    baseUrl: "https://api.example.com/v1",
+    models: "demo",
+    validity: "7天",
+    instructions: "仅测试",
+  });
+  await m("claim", { id: a.prize });
+  await tally([1, 0, 0, 0, 1, 0]);
+  await m("feedback", { id: a.prize, value: "ok" });
+  await admin("trust", { id: "d", on: true });
+  await donor("donate", {
+    title: "two",
+    codes: "TEST-bar\nTEST-baz",
+    baseUrl: "https://example.org/v1",
+    direct: true,
+    parts: 2,
+  });
+  const ids = (await donor("list")).rows
+    .filter((r) => r.title.startsWith("two"))
+    .map((r) => r.id);
+  assert.equal(ids.length, 2);
+  await assert.rejects(m("join", { id: ids[1] }), /冷却/);
+  await donor("pause", { id: ids[1] });
+  await donor("resume", { id: ids[1] });
+  await admin("freeze", { id: ids[1], reason: "test" });
+  await assert.rejects(donor("withdraw", { id: ids[1] }));
+  await admin("restore", { id: ids[1] });
+  await donor("withdraw", { id: ids[1] });
+  const assets = (await donor("list")).inventory;
+  assert.equal(assets.length, 1);
+  await tally([3, 0, 1, 0, 1, 1]);
+  await donor("donate", {
+    title: "reuse",
+    reuse: assets,
+    direct: true,
+    kind: "tea",
+  });
+  assert.equal((await donor("list")).inventory.length, 0);
+  await tally([3, 0, 2, 0, 1, 0]);
+  await donor("withdraw", {
+    id: (await donor("list")).rows.find((x) => x.title === "reuse").id,
+  });
+  await tick(e);
+});
+test("same cutoff ordered substitution and daily third excluded; no forced skip", async () => {
+  const t = Date.UTC(2025, 11, 14, 1);
+  await DB.batch(
+    ["x1", "x2", "x3", "x4"].map((uid) =>
+      q3("insert into users(uid,verified_until,created_at) values(?,0,0)", uid),
+    ),
+  );
+  for (const [i, h] of [0, 0, 1, 2].entries()) {
+    const id = "past" + i,
+      end = t + h * 3600000;
+    await DB.batch([
+      q3(
+        "insert into pools(id,donor,title,status,opens_at,draw_at,key_count,max_participants,current_count,full_action,duration_preset) values(?,'d','fixture','open',?,?,1,4,4,'lock','flash')",
+        id,
+        end - 60000,
+        end,
+      ),
+      q3(
+        "insert into vault(id,donor,fingerprint,ciphertext,iv,key_version,pool,slot) values(?,'d',?,'fixture',?,1,?,1)",
+        id,
+        id,
+        id,
+        id,
+      ),
+      ...["x1", "x2", "x3", "x4"].map((uid, j) =>
+        q3(
+          "insert into tickets values(?,?,?,?)",
+          id,
+          uid,
+          String(j).padStart(48, "0"),
+          end - 1000,
+        ),
+      ),
+    ]);
+  }
+  for (let i = 0; i < 4; i++) await settle(e);
+  assert.deepEqual(
+    (
+      await DB.prepare(
+        "select winner from allocations where pool like 'past%' order by pool",
+      ).all()
+    ).results.map((a) => a.winner),
+    ["x1", "x2", "x1", "x2"],
+  );
+});
+test("parallel applicants and retries; closed winner restriction, appeal and release", async () => {
+  const admin = await user("chief", ["active"], { admin: true });
+  const donor = await user("submitter", ["base"], { donor: true });
+  const people = await Promise.all(
+    Array.from({ length: 12 }, (_, i) =>
+      user("p" + i, ["active"], { member: true }),
+    ),
+  );
+  await donor("donate", {
+    title: "mass",
+    kind: "tea",
+    codes: "TEST-mass",
+    baseUrl: "https://example.org/v1",
+    full: "draw",
+    fixed: 5,
+  });
+  const id = await DB.prepare("select id from pools where title='mass'").first(
+    "id",
+  );
+  await admin("approve", { id });
+  if (
+    (await q3("select duration_preset from pools where id=?", id).first(
+      "duration_preset",
+    )) === "slow"
+  )
+    await q3(
+      "update pools set max_participants=case when title='one' then 1 else 5 end where id=?",
+      id,
+    ).run();
+  await Promise.allSettled(
+    [...people, ...people].map((m) => m("join", { id })),
+  );
+  await settle(e);
+  assert.equal(
+    await q3("select count(*) n from tickets where pool=?", id).first("n"),
+    5,
+  );
+  const a = await q3("select * from vault where pool=?", id).first();
+  const person = people[+a.winner.slice(1)];
+  await q3(
+    "insert into reviews values(?,?,'watch','test',?)",
+    a.winner,
+    id,
+    Date.now(),
+  ).run();
+  await admin("hold", { id, who: a.winner });
+  await assert.rejects(person("claim", { id: a.id }));
+  await person("appeal", { id, reason: "校园网" });
+  await admin("release", { id, who: a.winner });
+  assert.equal((await person("claim", { id: a.id })).plain, "TEST-mass");
+});
+import { garden, interact } from "../worker/garden.js";
+test("public whitelist, registered participant, consent, pinned hearts, withdrawal, private site", async () => {
+  const session = (uid) => ({ uid }),
+    person = { member: true };
+  const admin = await user("host", ["active"], { admin: true });
+  const donor = await user("farmer", ["base"], { donor: true });
+  const player = await user("player", ["active"], person);
+  await donor("donate", {
+    title: "garden",
+    codes: "TEST-garden",
+    baseUrl: "https://example.org/v1",
+    privacy: "named",
+    alias: "Sun",
+    honor: true,
+    screen: true,
+  });
+  const id = await DB.prepare(
+    "select id from pools where title='garden'",
+  ).first("id");
+  await admin("approve", { id });
+  if (
+    (await q3("select duration_preset from pools where id=?", id).first(
+      "duration_preset",
+    )) === "slow"
+  )
+    await q3(
+      "update pools set max_participants=case when title='one' then 1 else 5 end where id=?",
+      id,
+    ).run();
+  const note = (uid, text, share) =>
+    interact(e, session(uid), person, { action: "comment", id, text, share });
+  await assert.rejects(note("player", "no", true));
+  await player("join", { id });
+  await note("player", "private", false);
+  await note("player", "public", true);
+  const pub = await garden(e);
+  assert.equal(pub.feed[0].text, "public");
+  assert.equal(pub.wall[0].thanks, 1);
+  assert.ok(
+    !JSON.stringify(pub).includes("TEST-garden") &&
+      !JSON.stringify(pub).includes("private") &&
+      !JSON.stringify(pub).includes("player"),
+  );
+  const mid = (await garden(e, session("player"), [id])).threads.find(
+    (x) => x.share,
+  ).id;
+  const act = (uid, action) =>
+    interact(e, session(uid), person, { action, id, mid });
+  await assert.rejects(act("player", "pin"));
+  await act("farmer", "pin");
+  await act("farmer", "like");
+  await assert.rejects(act("player", "like"));
+  await act("player", "unshare");
+  assert.equal((await garden(e)).feed.length, 0);
+  await act("farmer", "hide");
+  await note("player", "last", true);
+  await assert.rejects(note("player", "extra", true));
+  await admin("setting", { name: "visibility", value: "1" });
+  assert.equal((await garden(e)).showcase.length, 0);
+  assert.equal((await garden(e, session("player"))).feed.length, 1);
+});
+test("shared tea, race, withdrawal, elapsed short ticket", async () => {
+  const a = await user("t1", ["base"], { donor: true }),
+    b = await user("t2", ["base"], { donor: true }),
+    admin = await user("ta", ["active"], { admin: true }),
+    m = await user("tm", ["active"], { member: true });
+  async function give(f, title, kind = "tea") {
+    await f("donate", {
+      codes: "TEST-" + title,
+      title,
+      kind,
+      baseUrl: "https://example.org/" + title,
+    });
+    const id = await q3("select id from pools where title=?", title).first(
+      "id",
+    );
+    await admin("approve", { id });
+    return id;
+  }
+  const id = await give(a, "tea1");
+  await give(b, "tea2");
+  const pool = () => q3("select * from pools where id=?", id).first();
+  assert.equal((await pool()).key_count, 2);
+  assert.equal((await pool()).max_participants, 100);
+  assert.equal((await pool()).draw_at - (await pool()).opens_at, 18000000);
+  await a("withdraw", { id });
+  assert.equal((await pool()).donor, "t2");
+  await give(a, "tea3");
+  const flash = await give(a, "fast", "flash");
+  assert.equal(
+    await q3("select draw_at-opens_at as d from pools where id=?", flash).first(
+      "d",
+    ),
+    60000,
+  );
+  const race = await Promise.allSettled([
+    m("join", { id: flash }),
+    m("join", { id }),
+  ]);
+  assert.equal(race.filter((x) => x.status === "fulfilled").length, 1);
+  const player = await user("m43", ["active"], { member: true });
+  await player("join", { id: flash });
+  await q3("update pools set status='settled' where id=?", flash).run();
+  await assert.rejects(player("join", { id }), /互斥/);
+  const t = await user("m44", ["active"], { member: true });
+  await t("join", { id });
+  const normal = await give(a, "nn", "normal");
+  assert.equal(
+    await q3(
+      "select draw_at-opens_at as d from pools where id=?",
+      normal,
+    ).first("d"),
+    180000,
+  );
+  assert.equal((await t("list")).rows.find((x) => x.id === normal).conflict, 1);
+  await assert.rejects(t("join", { id: normal }), /互斥/);
+  await q3(
+    "update pools set opens_at=opens_at-18001000,draw_at=draw_at-18001000 where id=?",
+    id,
+  ).run();
+  await settle(e);
+  assert.equal((await pool()).status, "settled");
+  const win = (await t("list")).rows.find((r) => r.id === id);
+  assert.ok(win.prize);
+  const prize = await t("claim", { id: win.prize });
+  assert.equal(
+    prize.info.baseUrl,
+    "https://example.org/" + prize.plain.slice(5),
+  );
+});

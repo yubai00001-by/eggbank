@@ -1,0 +1,9 @@
+.dev.vars
+.env
+.env.*
+.wrangler
+.next
+dist
+node_modules
+*.log
+.phone

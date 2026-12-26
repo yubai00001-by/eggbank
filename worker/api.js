@@ -1,0 +1,467 @@
+import { garden, interact } from "./garden.js";
+import { business } from "./rounds.js";
+import { nonce, tag, seal, open, sign, verify } from "./crypto.js";
+import { permissions } from "./policy.js";
+import { discord, member, headers, token, fail, Stop } from "./discord.js";
+const q = (e, s, ...b) => e.DB.prepare(s).bind(...b);
+const reply = (data, status = 200, h = {}) =>
+  Response.json(data, {
+    status,
+    headers: {
+      "Cache-Control": "private,no-store",
+      "Referrer-Policy": "no-referrer",
+      ...h,
+    },
+  });
+const read = (r, k) =>
+  r.headers
+    .get("cookie")
+    ?.split(/; */)
+    .find((x) => x.startsWith(k + "="))
+    ?.slice(k.length + 1) || "";
+const name = (local) => (local ? "local-bank" : "__Host-bank");
+const set = (key, v, max, local) =>
+  key +
+  "=" +
+  v +
+  "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" +
+  max +
+  (local ? "" : "; Secure");
+const canClaim = (e, id) =>
+  q(
+    e,
+    "SELECT 1 FROM vault v JOIN pools p ON p.id=v.pool WHERE winner=? AND p.status=? LIMIT 1",
+    id,
+    "settled",
+  ).first();
+export async function issue(e, id, roles, t, local = false) {
+  const p = permissions(e, id, roles),
+    allowed = p.donor || p.member;
+  if (!allowed && !(await canClaim(e, id)))
+    fail(403, "请先在社区取得基础认证后投蛋，或获得「能工智人」后参加抽奖。");
+  const sid = nonce(),
+    now = Date.now(),
+    ttl = allowed ? 28800 : 600;
+  const signed = await sign(e, sid);
+  const ops = [];
+  if (allowed)
+    ops.push(
+      q(
+        e,
+        "INSERT INTO users(uid,verified_until,created_at) VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET active=1,verified_until=excluded.verified_until",
+        id,
+        now + 300000,
+        now,
+      ),
+    );
+  ops.push(
+    q(
+      e,
+      "INSERT INTO sessions(sid,uid,access,token,expires,checked,idle,until) VALUES(?,?,?,?,?,?,?,?)",
+      sid,
+      id,
+      JSON.stringify(allowed ? roles : null),
+      allowed ? await seal(e.OAUTH_TOKEN_SECRET, JSON.stringify(t), sid) : "",
+      now + t.expires_in * 1000,
+      now,
+      now + 1800000,
+      now + ttl * 1000,
+    ),
+  );
+  await e.DB.batch(ops);
+  return set(name(local), signed, ttl, local);
+}
+async function session(e, r, local) {
+  let sid;
+  try {
+    sid = await verify(e, read(r, name(local)));
+  } catch {
+    fail(401, "请登录");
+  }
+  const now = Date.now();
+  const s = await q(
+    e,
+    "SELECT * FROM sessions WHERE sid=? AND until>? AND idle>?",
+    sid,
+    now,
+    now,
+  ).first();
+  if (!s) fail(401, "会话已过期");
+  if (s.idle - now < 1500000)
+    await q(
+      e,
+      "UPDATE sessions SET idle=? WHERE sid=?",
+      now + 1800000,
+      sid,
+    ).run();
+  return s;
+}
+export async function claimCheck(e, r, id, local = false) {
+  const s = await session(e, r, local);
+  const a = await q(
+    e,
+    "SELECT v.id FROM vault v JOIN pools p ON p.id=v.pool WHERE v.id=? AND winner=? AND p.status='settled'",
+    id,
+    s.uid,
+  ).first();
+  if (!a) fail(403, "无领取权限");
+  return true;
+}
+async function check(e, s, local, manage, send) {
+  let roles = JSON.parse(s.access);
+  const now = Date.now();
+  if (
+    roles !== null &&
+    !local &&
+    now - s.checked >= (manage ? 60000 : 300000)
+  ) {
+    const lock = await q(
+      e,
+      "UPDATE sessions SET lease=? WHERE sid=? AND lease<? AND checked=?",
+      now + 60000,
+      s.sid,
+      now,
+      s.checked,
+    ).run();
+    if (!lock.meta.changes) fail(429, "正在复核，请稍候", 2);
+    try {
+      let t = JSON.parse(await open(e.OAUTH_TOKEN_SECRET, s.token, s.sid));
+      const refresh = async () => {
+        const n = await token(
+          e,
+          { grant_type: "refresh_token", refresh_token: t.refresh_token },
+          send,
+        );
+        t = { ...n, refresh_token: n.refresh_token || t.refresh_token };
+        await q(
+          e,
+          "UPDATE sessions SET token=?,expires=? WHERE sid=?",
+          await seal(e.OAUTH_TOKEN_SECRET, JSON.stringify(t), s.sid),
+          Date.now() + n.expires_in * 1000,
+          s.sid,
+        ).run();
+      };
+      const expired = s.expires <= now + 30000;
+      if (expired) await refresh();
+      try {
+        roles = await member(e, s.uid, t, send);
+      } catch (err) {
+        if (err.status !== 401 || expired) throw err;
+        await refresh();
+        roles = await member(e, s.uid, t, send);
+      }
+      const p = permissions(e, s.uid, roles);
+      const keep = p.donor || p.member;
+      await e.DB.batch([
+        q(
+          e,
+          "UPDATE sessions SET access=?,checked=?,lease=0 WHERE sid=?",
+          JSON.stringify(keep ? roles : null),
+          now,
+          s.sid,
+        ),
+        q(
+          e,
+          "UPDATE users SET verified_until=?,active=? WHERE uid=?",
+          keep ? now + 300000 : 0,
+          +keep,
+          s.uid,
+        ),
+      ]);
+      if (!keep) {
+        roles = null;
+        await q(
+          e,
+          "UPDATE sessions SET access='null',token='',until=min(until,?) WHERE uid=?",
+          now + 600000,
+          s.uid,
+        ).run();
+      }
+    } catch (err) {
+      await q(e, "UPDATE sessions SET lease=0 WHERE sid=?", s.sid).run();
+      if (err.status === 401)
+        await q(e, "DELETE FROM sessions WHERE sid=?", s.sid).run();
+      throw err;
+    }
+  }
+  return { ...permissions(e, s.uid, roles || []), claimOnly: roles === null };
+}
+async function rate(e, r, action) {
+  const now = Date.now(),
+    bucket = await tag(
+      e.RISK_HMAC_SECRET,
+      action +
+        ":" +
+        (r.headers.get("CF-Connecting-IP") || "dev") +
+        ":" +
+        Math.floor(now / 60000),
+    );
+  const a = await q(
+    e,
+    "INSERT INTO rates VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET n=n+1 WHERE n<120 RETURNING n",
+    bucket,
+    now + 120000,
+  ).first();
+  if (!a) fail(429, "请稍候再试", 60);
+}
+export async function api(r, e, local = false, send = fetch) {
+  const u = new URL(r.url),
+    path = u.pathname.slice(6),
+    post = r.method === "POST";
+  try {
+    if (
+      !local &&
+      (e.LOCAL_MOCK === "true" ||
+        !e.APP_ORIGIN?.startsWith("https://") ||
+        ![
+          "DISCORD_CLIENT_ID",
+          "DISCORD_CLIENT_SECRET",
+          "REQUIRED_GUILD_ID",
+          "REQUIRED_ROLE_IDS",
+          "DONOR_ROLE_IDS",
+          "TURNSTILE_SECRET",
+          "TURNSTILE_SITE_KEY",
+          "RISK_HMAC_SECRET",
+          "SESSION_SIGNING_SECRET",
+          "SESSION_ENCRYPTION_SECRET",
+          "OAUTH_TOKEN_SECRET",
+        ].every((k) => e[k]))
+    )
+      fail(503, "请完成独立环境配置");
+    if (
+      u.origin !== e.APP_ORIGIN ||
+      (post &&
+        (r.headers.get("origin") !== u.origin ||
+          r.headers.get("x-bank") !== "1" ||
+          !r.headers.get("content-type")?.startsWith("application/json")))
+    )
+      fail(403, "请求来源不符");
+    if (path === "garden" && r.method === "GET") {
+      if (!local) await rate(e, r, "garden");
+      return reply(await garden(e));
+    }
+    if (path === "config")
+      return reply({ local, site: local ? "" : e.TURNSTILE_SITE_KEY });
+    if (import.meta.env?.DEV && path === "mock" && local && post) {
+      const { role } = await r.json();
+      const map = {
+        member: ["active"],
+        guest2: ["active"],
+        guest3: ["active"],
+        donor: ["base"],
+        both: ["base", "active"],
+        admin: ["active"],
+        sponsor: ["base"],
+        denied: [],
+      };
+      if (!Object.hasOwn(map, role)) fail(400, "未知角色");
+      return reply({ ok: true }, 200, {
+        "Set-Cookie": await issue(
+          e,
+          role,
+          map[role],
+          { expires_in: 3600 },
+          true,
+        ),
+      });
+    }
+    const redirect_uri = e.APP_ORIGIN + "/bank/callback";
+    if (path === "start" && post && !local) {
+      await rate(e, r, "start");
+      const { challenge } = await r.json();
+      const v = await (
+        await send(
+          "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+          {
+            method: "POST",
+            body: new URLSearchParams({
+              secret: e.TURNSTILE_SECRET,
+              response: challenge,
+            }),
+          },
+        )
+      ).json();
+      if (!v.success || v.hostname !== u.hostname || v.action !== "login")
+        fail(403, "请重新完成人机验证");
+      const state = nonce(),
+        binding = nonce();
+      await q(
+        e,
+        "INSERT INTO oauth_states VALUES(?,?)",
+        await tag(e.SESSION_SIGNING_SECRET, state + ":" + binding),
+        Date.now() + 300000,
+      ).run();
+      return reply(
+        {
+          url:
+            "https://discord.com/oauth2/authorize?" +
+            new URLSearchParams({
+              state,
+              redirect_uri,
+              scope: "identify guilds.members.read",
+              response_type: "code",
+              client_id: e.DISCORD_CLIENT_ID,
+            }),
+        },
+        200,
+        { "Set-Cookie": set("__Host-flow", binding, 300, false) },
+      );
+    }
+    if (path === "callback" && !local && r.method === "GET") {
+      await rate(e, r, "callback");
+      const state = u.searchParams.get("state"),
+        code = u.searchParams.get("code");
+      if (
+        !state ||
+        !code ||
+        !(await q(
+          e,
+          "DELETE FROM oauth_states WHERE digest=? AND until>? RETURNING digest",
+          await tag(
+            e.SESSION_SIGNING_SECRET,
+            state + ":" + read(r, "__Host-flow"),
+          ),
+          Date.now(),
+        ).first())
+      )
+        fail(400, "授权过期或取消，请重新登录");
+      const t = await token(
+        e,
+        { grant_type: "authorization_code", code, redirect_uri },
+        send,
+      );
+      const user = await discord("users/@me", headers(t), send);
+      const roles = await member(e, user.id, t, send);
+      const cookie = await issue(e, user.id, roles, t);
+      if (user.username && roles.length) {
+        const avatar =
+          user.avatar && /^[a-z0-9_]+$/i.test(user.avatar)
+            ? "https://cdn.discordapp.com/avatars/" +
+              user.id +
+              "/" +
+              user.avatar +
+              ".png"
+            : null;
+        await q(
+          e,
+          "insert or replace into events values(?,?,'identity','',?,?)",
+          "identity:" + user.id,
+          user.id,
+          JSON.stringify({ name: user.global_name || user.username, avatar }),
+          Date.now(),
+        ).run();
+      }
+      return reply({}, 303, {
+        Location: "/",
+        "Set-Cookie": cookie,
+      });
+    }
+    if (path === "round" && post) {
+      const s = await session(e, r, local);
+      const b = await r.json();
+      const action = b.action;
+      if (typeof action !== "string" || action.length > 16)
+        fail(400, "请求错误");
+      const exempt = ["claim", "feedback", "appeal"].includes(action);
+      const p = exempt
+        ? {}
+        : await check(
+            e,
+            s,
+            local,
+            !["list", "join", "donate"].includes(action),
+            send,
+          );
+      if (action !== "list") {
+        const bucket = await tag(
+          e.RISK_HMAC_SECRET,
+          [s.uid, action, Math.floor(Date.now() / 60000)].join(":"),
+        );
+        const limit = action === "donate" ? 6 : action === "join" ? 10 : 30;
+        if (
+          !(await q(
+            e,
+            "insert into rates values(?,1,?) on conflict(bucket) do update set n=n+1 where n<? returning n",
+            bucket,
+            Date.now() + 120000,
+            limit,
+          ).first())
+        )
+          fail(429, "操作频繁，请稍后重试", 60);
+        if (
+          !local &&
+          ["join", "donate", "claim", "appeal", "comment"].includes(action)
+        ) {
+          const v = await (
+            await send(
+              "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+              {
+                method: "POST",
+                body: new URLSearchParams({
+                  secret: e.TURNSTILE_SECRET,
+                  response: b.challenge || "",
+                }),
+              },
+            )
+          ).json();
+          if (!v.success || v.hostname !== u.hostname || v.action !== "bank")
+            fail(403, "请重新完成人机验证");
+        }
+      }
+      if (
+        [
+          "comment",
+          "like",
+          "unshare",
+          "pin",
+          "hide",
+          "privacy",
+          "brand",
+        ].includes(action)
+      )
+        return reply(await interact(e, s, p, b));
+      const result = await business(e, s, p, b, local, r);
+      if (action === "list" && !p.claimOnly)
+        result.garden = await garden(
+          e,
+          s,
+          result.rows.map((x) => x.id),
+        );
+      return reply(result);
+    }
+    if (path === "logout" && post) {
+      const s = await session(e, r, local).catch(() => null);
+      if (s) await q(e, "DELETE FROM sessions WHERE sid=?", s.sid).run();
+      return reply({}, 200, { "Set-Cookie": set(name(local), "", 0, local) });
+    }
+    if (path === "me" || (path.startsWith("probe/") && post)) {
+      const s = await session(e, r, local);
+      const p = await check(
+        e,
+        s,
+        local,
+        ["probe/admin", "probe/sponsor"].includes(path),
+        send,
+      );
+      if (path === "me") return reply(p);
+      const key = path.slice(6);
+      if (!["admin", "member", "donor", "sponsor"].includes(key) || !p[key])
+        fail(403, "当前账号没有这项权限");
+      return reply({ ok: true });
+    }
+    fail(404, "未开放");
+  } catch (err) {
+    const known = err instanceof Stop,
+      status = known ? err.status : 503,
+      error = known ? err.message : "服务暂不可用，请稍后重试";
+    if (path === "callback")
+      return reply({}, 303, {
+        Location: "/?notice=" + encodeURIComponent(error),
+      });
+    return reply(
+      { error },
+      status,
+      err.retry ? { "Retry-After": String(err.retry) } : {},
+    );
+  }
+}

@@ -1,0 +1,159 @@
+import { nonce } from "./crypto.js";
+import { fail } from "./discord.js";
+const ready =
+  "p.status in ('scheduled','open','paused','closed','settled') and p.opens_at<=unixepoch('subsec')*1000";
+const enabled = ready + " and json_extract(p.rules_json,'$.comments')=1";
+const shared =
+  enabled +
+  " and c.share=1 and c.hidden=0 and json_extract(p.rules_json,'$.screen')=1";
+const safe = (s) =>
+  String(s || "")
+    .replace(/https?:\/\/\S+|[\w.+-]+@[\w.-]+|\d{12,}|@[\w.-]+/gi, "…")
+    .replace(/[\x00-\x1f]/g, " ")
+    .trim();
+export async function garden(e, user = null, ids = []) {
+  const db = e.DB,
+    uid = user?.uid || "";
+  const config = Object.fromEntries(
+    (
+      await db
+        .prepare(
+          "select name,value from settings where name in ('title','banner','notice','builders','visibility','playlist')",
+        )
+        .all()
+    ).results.map((v) => [v.name, v.value]),
+  );
+  const restricted = config.visibility === "1" && !user;
+  if (restricted)
+    return {
+      restricted: true,
+      config: { title: config.title },
+      feed: [],
+      wall: [],
+      sponsors: [],
+      showcase: [],
+    };
+  const sponsors = (
+    await db.prepare("select uid,alias from profiles where alias<>''").all()
+  ).results
+    .filter((x) =>
+      (e.SPONSOR_DISCORD_IDS || "")
+        .split(",")
+        .map((y) => y.trim())
+        .includes(x.uid),
+    )
+    .map((x) => safe(x.alias));
+  const [wall, feed, threads, showcase] = await db.batch([
+    db.prepare(`select json_extract(p.rules_json,'$.alias') alias, sum(p.key_count) eggs,count(*) rounds,
+ (select count(*) from comments c join pools pp on pp.id=c.pool where pp.donor=p.donor and json_extract(pp.rules_json,'$.honor')=1 and json_extract(pp.rules_json,'$.alias')=json_extract(p.rules_json,'$.alias') and pp.status not in ('withdrawn','review') and c.hidden=0 and c.share=1 and json_extract(pp.rules_json,'$.comments')=1 and json_extract(pp.rules_json,'$.screen')=1) thanks
+ from pools p where ${ready} and json_extract(p.rules_json,'$.honor')=1 group by p.donor,json_extract(p.rules_json,'$.alias') order by max(p.opens_at) desc limit 100`),
+    db.prepare(`with recent as (select c.uid,c.body,c.at,p.title,json_extract(p.rules_json,'$.alias') alias,json_extract(p.rules_json,'$.honor') honor,row_number() over(partition by c.uid order by c.at desc,c.id) n from comments c join pools p on p.id=c.pool where ${shared} order by c.at desc limit 300)
+ select body,title,alias,honor,(select count(distinct pool) from comments where uid=r.uid and hidden=0) rounds,(select count(*) from comments cc join likes l on cc.id=l.comment where cc.uid=r.uid and cc.hidden=0) hearts from recent r where n=1`),
+    db
+      .prepare(
+        `with board as (select c.pool,c.id,c.body,c.at,c.pinned,c.share,c.uid=?1 mine,(select count(*) from likes where comment=c.id) hearts, exists(select 1 from likes where comment=c.id and uid=?1) liked,row_number() over(partition by c.pool order by c.pinned desc,c.at desc) n from comments c join pools p on p.id=c.pool where c.hidden=0 and ${enabled} and c.pool in (select value from json_each(?2))) select * from board where n<=20 order by pinned desc,at desc`,
+      )
+      .bind(uid, JSON.stringify(ids)),
+    db.prepare(
+      `select p.title,p.current_count total,p.key_count eggs,p.max_participants cap,coalesce(p.closed_at,p.draw_at) ends,p.status='settled' done,json_extract(p.rules_json,'$.kind') kind from pools p where ${ready} and json_extract(p.rules_json,'$.frozen') is null order by done,p.draw_at desc limit 12`,
+    ),
+  ]);
+  const entries = feed.results
+    .map((x) => ({
+      text: safe(x.body),
+      title: safe(x.title),
+      alias: x.honor ? safe(x.alias) : "",
+      score:
+        -Math.log(1 - Math.random()) /
+        (1 +
+          Math.min(3, Math.log1p(x.rounds)) +
+          Math.min(3, Math.log1p(x.hearts))),
+    }))
+    .sort((a, b) => a.score - b.score)
+    .slice(0, 16)
+    .map(({ score, ...x }) => x);
+  return {
+    config,
+    sponsors,
+    wall: wall.results.map((x) => ({ ...x, alias: safe(x.alias) })),
+    feed: entries,
+    threads: threads.results,
+    showcase: showcase.results.map((x) => ({ ...x, title: safe(x.title) })),
+  };
+}
+export async function interact(e, s, p, b) {
+  const q = (stmt, ...args) => e.DB.prepare(stmt).bind(...args);
+  const { action, id } = b,
+    uid = s.uid,
+    mid = b.mid || "";
+  if (p.claimOnly || !(p.member || p.donor)) fail(403, "请先取得社区身份");
+  let result;
+  if (action === "comment") {
+    const text = String(b.text || "").trim();
+    if (!text || text.length > 120 || text !== safe(text))
+      fail(400, "请写 1–120 字，不含链接、联系方式或长号码");
+    result = await q(
+      `insert into comments(id,pool,uid,body,share,at) select ?,p.id,?,?,?,? from pools p where p.id=? and ${enabled} and exists(select 1 from tickets where pool=p.id and uid=?) and (select count(*) from comments where pool=p.id and uid=?)<3`,
+      nonce(),
+      uid,
+      text,
+      +!!b.share,
+      Date.now(),
+      id,
+      uid,
+      uid,
+    ).run();
+  } else if (action === "like") {
+    result = await q(
+      `insert or ignore into likes select c.id,? from comments c join pools p on p.id=c.pool where c.id=? and c.uid<>? and c.hidden=0 and ${enabled}`,
+      uid,
+      mid,
+      uid,
+    ).run();
+  } else if (action === "unshare") {
+    result = await q(
+      "update comments set share=0 where id=? and uid=?",
+      mid,
+      uid,
+    ).run();
+  } else if (action === "privacy") {
+    result = await q(
+      "update pools set rules_json=json_set(rules_json,'$.comments',?,'$.screen',?,'$.honor',case when json_extract(rules_json,'$.named')=1 then ? else 0 end) where donor=? and id=? and duration_preset<>'slow'",
+      +!!b.comments,
+      +(!!b.comments && !!b.screen),
+      +!!b.honor,
+      uid,
+      id,
+    ).run();
+  } else if (["pin", "hide"].includes(action)) {
+    result = await q(
+      `update comments set ${action === "pin" ? "pinned=1-pinned" : "hidden=1,share=0"} where id=? and hidden=0 and pool in(select id from pools where donor=? or ?=1)`,
+      mid,
+      uid,
+      +(p.admin && action === "hide"),
+    ).run();
+  } else if (action === "brand" && p.admin) {
+    await e.DB.batch(
+      [
+        ["title", 16],
+        ["banner", 45],
+        ["notice", 160],
+      ].map(([key, n]) =>
+        q(
+          "insert or replace into settings values(?,?)",
+          key,
+          safe(b[key]).slice(0, n),
+        ),
+      ),
+    );
+    return { msg: "站点文案已更新" };
+  } else fail(403, "没有操作权限");
+  if (!result.meta.changes)
+    fail(
+      409,
+      action === "comment"
+        ? "需先报名，且每人每场限 3 条。请检查留言区是否开放。"
+        : "操作未生效，请刷新核对权限",
+    );
+  return { msg: action === "comment" ? "感谢已送达" : "已更新" };
+}
