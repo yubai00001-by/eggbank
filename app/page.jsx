@@ -217,28 +217,33 @@ function defaultDateTimeLocal(minutesAhead = 10) {
 async function call(path, data) {
   if (import.meta.env.MODE === "offline" && window.bankDemo)
     return window.bankDemo(path, data);
-  let res;
+  const read = !data || (path === "round" && ["list", "admin_data"].includes(data.action));
+  const signal = read ? AbortSignal.timeout?.(15000) : undefined;
+  let res, text;
   try {
     res = await fetch(
       "/bank/" + path,
       data
         ? {
+            signal,
             method: "POST",
             headers: { "content-type": "application/json", "x-bank": "1" },
             body: JSON.stringify(data),
           }
-        : {},
+        : { signal },
     );
+    text = await res.text();
   } catch {
+    if (signal?.aborted) throw new Error("加载超时，请重试");
     throw new Error("网络连接失败，请检查网络或代理后重试");
   }
-  const text = await res.text();
+  if (read && res.ok && !text) throw new Error("服务未返回数据，请重试");
   let json = {};
   if (text) {
     try {
       json = JSON.parse(text);
     } catch {
-      if (!res.ok)
+      if (read || !res.ok)
         throw new Error(`服务响应异常（HTTP ${res.status}），请稍后重试`);
     }
   }
@@ -1111,6 +1116,9 @@ export default function Page() {
 
   const pendingRef = useRef(false);
   const verRef = useRef(0);
+  const busyRef = useRef(false);
+  const lastLoadRef = useRef(-Infinity);
+  const adminVersion = useRef(0);
   const offsetRef = useRef(0);
   const loadedMineRef = useRef(false);
   const triggeredRef = useRef(new Set());
@@ -1198,7 +1206,11 @@ export default function Page() {
   }, []);
 
   const load = useCallback(
-    async (user = me, currentPage = page, isMine = mine, quiet = false) => {
+    async (user = me, currentPage = page, isMine = mine, quiet = false, passive = false) => {
+      const now = performance.now();
+      if (passive && (busyRef.current || now - lastLoadRef.current < 800)) return;
+      lastLoadRef.current = now;
+      busyRef.current = true;
       const v = ++verRef.current;
       if (!quiet) setListLoading(true);
       try {
@@ -1213,6 +1225,12 @@ export default function Page() {
           page: currentPage,
         });
         if (v === verRef.current) {
+          // Keep the visible page and its rows together until navigation succeeds.
+          if (currentPage > page && a.rows?.length === 0) {
+            showToast("已经是最后一页了", "info");
+            return;
+          }
+          setPage(currentPage);
           loadedMineRef.current = isMine;
           setLoadedMine(isMine);
           offsetRef.current = a.now - Date.now();
@@ -1242,7 +1260,10 @@ export default function Page() {
           }
         }
       } finally {
-        if (v === verRef.current && !quiet) setListLoading(false);
+        if (v === verRef.current) {
+          busyRef.current = false;
+          setListLoading(false);
+        }
       }
     },
     [me, page, mine, showToast, clearScheduledRefreshes],
@@ -1310,18 +1331,25 @@ export default function Page() {
 
   const loadAdminData = useCallback(
     async (query = "") => {
+      const version = ++adminVersion.current;
       setAdminLoading(true);
       try {
         const res = await call("round", { action: "admin_data", query });
-        setAdminData(res);
+        if (version === adminVersion.current) setAdminData(res);
       } catch (e) {
-        showToast(e?.message || "加载后台数据失败", "err");
+        if (version === adminVersion.current) showToast(e?.message || "加载后台数据失败", "err");
       } finally {
-        setAdminLoading(false);
+        if (version === adminVersion.current) setAdminLoading(false);
       }
     },
     [showToast],
   );
+
+  useEffect(() => {
+    adminVersion.current++;
+    setAdminData(null);
+    setAdminLoading(false);
+  }, [me]);
 
   // Lazily fetch admin overview/users/logs/comments when entering stats or members sub-tabs
   useEffect(() => {
@@ -1332,15 +1360,16 @@ export default function Page() {
     ) {
       loadAdminData();
     }
-  }, [tab, adminSub, me?.admin, me?.sponsor, loadAdminData]);
+  }, [tab, adminSub, me, loadAdminData]);
 
   // Initial atomic bootstrap (1 round trip, 1 paint — no login-page flash)
   useEffect(() => {
     bootstrap();
   }, []);
 
-  // Fast quiet auto-sync (5s) + instant refresh on tab/window focus so new eggs appear without manual reload
+  // Guest polling follows the server garden cache lifetime.
   useEffect(() => {
+    if (booting || bootError) return;
     const canSync = () => {
       if (
         document.hidden ||
@@ -1358,15 +1387,9 @@ export default function Page() {
     };
     const syncNow = () => {
       if (!canSync()) return;
-      if (me) {
-        load(me, page, mine, true);
-      } else {
-        call("garden")
-          .then((res) => setG(res))
-          .catch(() => {});
-      }
+      load(me, page, mine, true, true);
     };
-    const id = setInterval(syncNow, 5000);
+    const id = setInterval(syncNow, me ? 5000 : 10000);
     const onVisible = () => {
       if (!document.hidden) syncNow();
     };
@@ -1377,18 +1400,18 @@ export default function Page() {
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("focus", syncNow);
     };
-  }, [me, page, mine, tab, modal, prizeModal, verifying, load]);
+  }, [booting, bootError, me, page, mine, tab, modal, prizeModal, verifying, load]);
 
   // Single-shot guarded refresh using live viewStateRef; retries if mutation is busy
   const schedulePoolRefresh = useCallback(
     (key) => {
-      setClockTick((c) => c + 1);
       if (triggeredRef.current.has(key)) return;
+      setClockTick((c) => c + 1);
       triggeredRef.current.add(key);
       const timerId = setTimeout(() => {
         refreshTimersRef.current.delete(timerId);
         const cur = viewStateRef.current;
-        if (!cur.me) return;
+        if (!cur.me || document.hidden) return;
         if (pendingRef.current) {
           triggeredRef.current.delete(key);
           const retryId = setTimeout(() => {
@@ -1398,7 +1421,7 @@ export default function Page() {
           refreshTimersRef.current.add(retryId);
           return;
         }
-        load(cur.me, cur.page, cur.mine, true);
+        load(cur.me, cur.page, cur.mine, true, true);
       }, 1500);
       refreshTimersRef.current.add(timerId);
     },
@@ -1427,7 +1450,7 @@ export default function Page() {
       }
     }
     if (!Number.isFinite(soonest)) return;
-    const delay = Math.min(soonest - nowTs + 1500, 3600000);
+    const delay = Math.min(soonest - nowTs, 2147483647);
     const t = setTimeout(() => schedulePoolRefresh(soonestKey), delay);
     return () => clearTimeout(t);
   }, [data.rows, me, schedulePoolRefresh]);
@@ -1458,7 +1481,7 @@ export default function Page() {
     setPrizeModal(null);
     if (nextTab === "大厅" || nextTab === "我的" || nextTab === "后台") {
       setFilter("all");
-      if (loadedMineRef.current !== nextMine || page !== 0) {
+      if (loadedMineRef.current !== nextMine || page !== 0 || busyRef.current) {
         setPage(0);
         load(me, 0, nextMine, false);
       }
@@ -1512,6 +1535,9 @@ export default function Page() {
 
       if (action === "role") {
         verRef.current++;
+        busyRef.current = false;
+        setListLoading(false);
+        setData({ rows: [] });
         clearScheduledRefreshes();
         triggeredRef.current.clear();
         setPrizeModal(null);
@@ -1610,7 +1636,8 @@ export default function Page() {
         await load(me, 0, true, false);
         navRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
       } else {
-        await load(me, page, mine, true);
+        const cur = viewStateRef.current;
+        if (cur.me === me) await load(cur.me, cur.page, cur.mine, true);
       }
       return true;
     } catch (e) {
@@ -1728,7 +1755,7 @@ export default function Page() {
   }, [categorizedRows, filter]);
 
   const claimOnly = !!me?.claimOnly;
-  const scopeSwitching = !claimOnly && listLoading && loadedMine !== mine;
+  const scopeSwitching = !claimOnly && loadedMine !== mine;
   const showPoolList =
     claimOnly ||
     tab === "大厅" ||
@@ -2414,7 +2441,12 @@ export default function Page() {
                 </>
               )}
 
-              {scopeSwitching ? (
+              {scopeSwitching && !listLoading ? (
+                <article role="status">
+                  暂时无法加载当前列表。{" "}
+                  <button onClick={() => load(me, page, mine)}>重新加载</button>
+                </article>
+              ) : scopeSwitching ? (
                 <article className="boot-card" aria-busy="true">
                   <div className="skel-line" style={{ width: "32%", height: 20 }} />
                   <div className="skel-line" style={{ width: "78%" }} />
@@ -2920,7 +2952,6 @@ export default function Page() {
                     onClick={() => {
                       const next = page - 1;
                       clearScheduledRefreshes();
-                      setPage(next);
                       load(me, next, mine, false);
                       listTopRef.current?.scrollIntoView({
                         behavior: "smooth",
@@ -2941,7 +2972,6 @@ export default function Page() {
                     onClick={() => {
                       const next = page + 1;
                       clearScheduledRefreshes();
-                      setPage(next);
                       load(me, next, mine, false);
                       listTopRef.current?.scrollIntoView({
                         behavior: "smooth",

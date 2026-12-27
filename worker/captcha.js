@@ -11,22 +11,13 @@ const CHALLENGE_TTL_MS = 120 * 1000;
 const PASS_TOKEN_TTL_MS = 180 * 1000;
 const HASH_SALT = "spirit-bank-v1::";
 
-// In-memory store for single-use challenges & pass tokens (plus D1 rate-limit protection)
-const challenges = new Map();
-const passTokens = new Map();
-
-function pruneMaps(now) {
-  if (challenges.size > 500) {
-    for (const [k, v] of challenges) {
-      if (v.until <= now) challenges.delete(k);
-    }
-  }
-  if (passTokens.size > 500) {
-    for (const [k, v] of passTokens) {
-      if (v.until <= now) passTokens.delete(k);
-    }
-  }
-}
+// Single-use challenges & pass tokens live in D1 (table captcha_state) so that a
+// request landing on a different Worker isolate than the one that issued the
+// challenge still validates. Only HMAC digests are stored, never raw tokens.
+const challengeDigest = (e, challengeId) =>
+  tag(e.SESSION_SIGNING_SECRET, "spirit:challenge:" + challengeId);
+const passDigest = (e, rawToken, subject) =>
+  tag(e.SESSION_SIGNING_SECRET, "spirit:" + rawToken + ":" + subject);
 
 // 5 distinct high-contrast geometric/farm sigils (in 0..54 coordinate box)
 const SIGILS = [
@@ -151,9 +142,11 @@ function renderPuzzleSvgs(slots, targetIdx, pieceY) {
   return { bg_url: toDataUri(bgSvg), piece_url: toDataUri(pieceSvg) };
 }
 
-export function issueCaptcha(subject) {
+export async function issueCaptcha(e, subject) {
   const now = Date.now();
-  pruneMaps(now);
+  await e.DB.prepare("DELETE FROM captcha_state WHERE until<=?")
+    .bind(now)
+    .run();
 
   // Pick 3 well-separated horizontal slot positions within [68, WIDTH - PIECE_SIZE - 12]
   const minX = 68;
@@ -175,11 +168,17 @@ export function issueCaptcha(subject) {
   const challengeId = nonce(16);
   const { bg_url, piece_url } = renderPuzzleSvgs(slots, targetIdx, pieceY);
 
-  challenges.set(challengeId, {
-    subject,
-    targetX: slots[targetIdx].x,
-    until: now + CHALLENGE_TTL_MS,
-  });
+  await e.DB.prepare(
+    "INSERT INTO captcha_state(digest,kind,subject,target_x,until) VALUES(?,?,?,?,?)",
+  )
+    .bind(
+      await challengeDigest(e, challengeId),
+      "challenge",
+      subject,
+      slots[targetIdx].x,
+      now + CHALLENGE_TTL_MS,
+    )
+    .run();
 
   return {
     challenge_id: challengeId,
@@ -263,18 +262,22 @@ function validateTrajectory(input, challengeId, targetX) {
 
 export async function verifyCaptcha(e, subject, input) {
   const now = Date.now();
-  pruneMaps(now);
   const cid = typeof input?.challenge_id === "string" ? input.challenge_id.trim() : "";
-  const rec = challenges.get(cid);
-  // Always consume challenge on first attempt (anti-binary-search)
-  if (rec) challenges.delete(cid);
+  // Always consume challenge on first attempt (anti-binary-search).
+  const rec = cid
+    ? await e.DB.prepare(
+        "DELETE FROM captcha_state WHERE digest=? AND kind='challenge' RETURNING subject,target_x,until",
+      )
+        .bind(await challengeDigest(e, cid))
+        .first()
+    : null;
   if (!rec || rec.until <= now || rec.subject !== subject) {
     return {
       verified: false,
       message: "拼图已过期，请刷新重试",
     };
   }
-  const check = validateTrajectory(input, cid, rec.targetX);
+  const check = validateTrajectory(input, cid, rec.target_x);
   if (!check.ok) {
     return {
       verified: false,
@@ -282,8 +285,12 @@ export async function verifyCaptcha(e, subject, input) {
     };
   }
   const rawToken = nonce(24);
-  const digest = await tag(e.SESSION_SIGNING_SECRET, "spirit:" + rawToken + ":" + subject);
-  passTokens.set(digest, { until: now + PASS_TOKEN_TTL_MS });
+  const digest = await passDigest(e, rawToken, subject);
+  await e.DB.prepare(
+    "INSERT INTO captcha_state(digest,kind,subject,target_x,until) VALUES(?,?,?,NULL,?)",
+  )
+    .bind(digest, "pass", subject, now + PASS_TOKEN_TTL_MS)
+    .run();
   return {
     verified: true,
     pass_token: rawToken,
@@ -294,12 +301,12 @@ export async function verifyCaptcha(e, subject, input) {
 
 export async function consumeCaptchaToken(e, subject, tokenStr) {
   const now = Date.now();
-  pruneMaps(now);
   const raw = typeof tokenStr === "string" ? tokenStr.trim() : "";
   if (!raw) return false;
-  const digest = await tag(e.SESSION_SIGNING_SECRET, "spirit:" + raw + ":" + subject);
-  const rec = passTokens.get(digest);
-  if (!rec) return false;
-  passTokens.delete(digest);
-  return rec.until > now;
+  const rec = await e.DB.prepare(
+    "DELETE FROM captcha_state WHERE digest=? AND kind='pass' RETURNING until",
+  )
+    .bind(await passDigest(e, raw, subject))
+    .first();
+  return !!rec && rec.until > now;
 }

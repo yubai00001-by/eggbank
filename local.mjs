@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { ensureWorkerdPath } from "./scripts/workerd-path.mjs";
+await ensureWorkerdPath();
 if (!fs.existsSync(".dev.vars")) {
   const config = {
     LOCAL_MOCK: "true",

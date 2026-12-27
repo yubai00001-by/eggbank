@@ -3,9 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test test/*.mjs",
+    "test": "node scripts/test.mjs",
     "build": "vinext build",
-    "dev": "vite --host 127.0.0.1",
+    "dev": "node scripts/dev.mjs",
     "init": "node local.mjs",
     "preview:phone": "vite build --config phone.config.js && node phone.mjs",
     "demo": "node single.mjs"

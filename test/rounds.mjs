@@ -69,6 +69,8 @@ test("round lifecycle, undo, freeze, split, limits, recycle", async () => {
     codes: "TEST-foo",
     baseUrl: "https://api.example.com/v1",
     models: "demo",
+    usageCount: "10次",
+    expireLabel: "7天",
     validity: "7天",
     instructions: "仅测试",
     fixed: 1,
@@ -84,18 +86,18 @@ test("round lifecycle, undo, freeze, split, limits, recycle", async () => {
       expected,
     );
   };
-  await tally([1, 1, 0, 0, 0, 0]);
-  await admin("approve", { id });
+  // Customised build: the first tea-egg donation publishes immediately as the
+  // shared pool (no approval step); other pool types wait in 鸡蛋留存处.
+  await tally([1, 0, 1, 0, 0, 0]);
   if (
     (await q3("select duration_preset from pools where id=?", id).first(
       "duration_preset",
     )) === "slow"
   )
-    await q3(
-      "update pools set max_participants=case when title='one' then 1 else 5 end where id=?",
-      id,
-    ).run();
-  await tally([1, 0, 1, 0, 0, 0]);
+      await q3(
+        "update pools set max_participants=case when title like 'one%' then 1 else 5 end where id=?",
+        id,
+      ).run();
   await assert.rejects(donor("join", { id }));
   await m("join", { id });
   await Promise.all([settle(e), settle(e)]);
@@ -120,6 +122,9 @@ test("round lifecycle, undo, freeze, split, limits, recycle", async () => {
     title: "two",
     codes: "TEST-bar\nTEST-baz",
     baseUrl: "https://example.org/v1",
+    models: "demo",
+    usageCount: "10次",
+    expireLabel: "7天",
     direct: true,
     parts: 2,
   });
@@ -127,6 +132,9 @@ test("round lifecycle, undo, freeze, split, limits, recycle", async () => {
     .filter((r) => r.title.startsWith("two"))
     .map((r) => r.id);
   assert.equal(ids.length, 2);
+  // Non-tea donations land in 鸡蛋留存处 and need a manual release by the donor or admin.
+  await admin("approve", { id: ids[0] });
+  await admin("approve", { id: ids[1] });
   await assert.rejects(m("join", { id: ids[1] }), /冷却/);
   await donor("pause", { id: ids[1] });
   await donor("resume", { id: ids[1] });
@@ -139,14 +147,16 @@ test("round lifecycle, undo, freeze, split, limits, recycle", async () => {
   await tally([3, 0, 1, 0, 1, 1]);
   await donor("donate", {
     title: "reuse",
-    reuse: assets,
+    reuse: assets.map((x) => x.id),
+    modelItems: [{ model: "demo", usage: "10次" }],
+    expireLabel: "7天",
     direct: true,
     kind: "tea",
   });
   assert.equal((await donor("list")).inventory.length, 0);
   await tally([3, 0, 2, 0, 1, 0]);
   await donor("withdraw", {
-    id: (await donor("list")).rows.find((x) => x.title === "reuse").id,
+    id: (await donor("list")).rows.find((x) => x.title.startsWith("reuse")).id,
   });
   await tick(e);
 });
@@ -208,22 +218,24 @@ test("parallel applicants and retries; closed winner restriction, appeal and rel
     kind: "tea",
     codes: "TEST-mass",
     baseUrl: "https://example.org/v1",
+    models: "demo",
+    usageCount: "10次",
+    expireLabel: "7天",
     full: "draw",
     fixed: 5,
   });
-  const id = await DB.prepare("select id from pools where title='mass'").first(
-    "id",
-  );
-  await admin("approve", { id });
+  const id = await DB.prepare(
+    "select id from pools where title like 'mass%'",
+  ).first("id");
   if (
     (await q3("select duration_preset from pools where id=?", id).first(
       "duration_preset",
     )) === "slow"
   )
-    await q3(
-      "update pools set max_participants=case when title='one' then 1 else 5 end where id=?",
-      id,
-    ).run();
+      await q3(
+        "update pools set max_participants=case when title like 'one%' then 1 else 5 end where id=?",
+        id,
+      ).run();
   await Promise.allSettled(
     [...people, ...people].map((m) => m("join", { id })),
   );
@@ -257,13 +269,16 @@ test("public whitelist, registered participant, consent, pinned hearts, withdraw
     title: "garden",
     codes: "TEST-garden",
     baseUrl: "https://example.org/v1",
+    models: "demo",
+    usageCount: "10次",
+    expireLabel: "7天",
     privacy: "named",
     alias: "Sun",
     honor: true,
     screen: true,
   });
   const id = await DB.prepare(
-    "select id from pools where title='garden'",
+    "select id from pools where title like 'garden%'",
   ).first("id");
   await admin("approve", { id });
   if (
@@ -327,11 +342,14 @@ test("shared tea, race, withdrawal, elapsed short ticket", async () => {
       title,
       kind,
       baseUrl: "https://example.org/" + title,
+      models: "demo",
+      usageCount: "10次",
+      expireLabel: "7天",
     });
-    const id = await q3("select id from pools where title=?", title).first(
+    const id = await q3("select id from pools where title like ? || '%'", title).first(
       "id",
     );
-    await admin("approve", { id });
+    if (kind !== "tea") await admin("approve", { id });
     return id;
   }
   const id = await give(a, "tea1");
@@ -421,10 +439,19 @@ test("admin console: live rules, draw_now, admin direct donate, unseen-uid trust
     kind: "flash",
     codes: "TEST-adm-direct",
     baseUrl: "https://example.org/adm",
+    models: "demo",
+    usageCount: "10次",
+    expireLabel: "7天",
     direct: true,
   });
+  const reviewRow = (await admin("list")).rows.find(
+    (r) => r.title.startsWith("adm_direct"),
+  );
+  assert.equal(reviewRow.status, "review");
+  // Admin donations also wait in 鸡蛋留存处 until manually released.
+  await admin("approve", { id: reviewRow.id });
   const poolRow = (await admin("list")).rows.find(
-    (r) => r.title === "adm_direct",
+    (r) => r.id === reviewRow.id,
   );
   assert.equal(poolRow.status, "scheduled");
   assert.equal(poolRow.full_action, "draw");
@@ -454,4 +481,84 @@ test("admin console: live rules, draw_now, admin direct donate, unseen-uid trust
     ),
     0,
   );
+});
+test("key auto-verification is capped and keeps outgoing requests within Worker limits", async () => {
+  await user("vk_donor", ["base"], { donor: true });
+  const s = await q3("select * from sessions where uid=?", "vk_donor").first();
+  const codes = Array.from({ length: 45 }, (_, i) => "vk-test-" + i).join("\n");
+  const rawFetch = globalThis.fetch;
+  let calls = 0,
+    inFlight = 0,
+    maxInFlight = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((r) => setTimeout(r, 5));
+    inFlight--;
+    return Response.json({ data: [{ id: "demo" }] });
+  };
+  try {
+    const res = await business(
+      e,
+      s,
+      { donor: true },
+      {
+        action: "donate",
+        title: "vk",
+        kind: "normal",
+        codes,
+        baseUrl: "https://api.example.com/v1",
+        models: "demo",
+        usageCount: "1次",
+        expireLabel: "7天",
+      },
+      false,
+      new Request(origin),
+    );
+    assert.match(res.msg, /已自动校验前 20 枚，其余 25 枚未校验/);
+  } finally {
+    globalThis.fetch = rawFetch;
+  }
+  // One request per key here, capped at 20, never more than 6 in flight.
+  assert.equal(calls, 20);
+  assert.ok(maxInFlight <= 6, `max in-flight ${maxInFlight}`);
+  // Every submitted key is still accepted into 鸡蛋留存处.
+  const poolId = await q3(
+    "select id from pools where title like 'vk · %'",
+  ).first("id");
+  assert.equal(
+    await q3("select count(*) n from vault where pool=?", poolId).first("n"),
+    45,
+  );
+
+  // VERIFY_KEY_LIMIT=0 turns the automatic check off entirely.
+  let offCalls = 0;
+  globalThis.fetch = async () => {
+    offCalls++;
+    return Response.json({ data: [] });
+  };
+  try {
+    const res = await business(
+      { ...e, VERIFY_KEY_LIMIT: "0" },
+      s,
+      { donor: true },
+      {
+        action: "donate",
+        title: "vkm",
+        kind: "normal",
+        codes: "vkm-test-1\nvkm-test-2",
+        baseUrl: "https://api.example.com/v1",
+        models: "demo",
+        usageCount: "1次",
+        expireLabel: "7天",
+      },
+      false,
+      new Request(origin),
+    );
+    assert.match(res.msg, /2 枚未自动校验/);
+  } finally {
+    globalThis.fetch = rawFetch;
+  }
+  assert.equal(offCalls, 0);
 });

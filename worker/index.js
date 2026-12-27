@@ -19,7 +19,7 @@ export default {
       new Date(event.scheduledTime).getUTCMinutes() % 10 === 0;
     if (runCleanup) {
       await e.DB.batch(
-        ["sessions", "oauth_states", "rates"].map((table) =>
+        ["sessions", "oauth_states", "rates", "captcha_state"].map((table) =>
           e.DB.prepare(
             "DELETE FROM " +
               table +

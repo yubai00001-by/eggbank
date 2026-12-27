@@ -322,7 +322,20 @@ async function publishTea(e, ops, id, donor, n, meta, teaMin = 300) {
     q(guard("changes()=" + n)),
   );
 }
-async function verifyKeys(baseUrl, codes) {
+// Cloudflare Workers limit each invocation to a small number of subrequests
+// (50 on the free plan, 1000 on paid) and to 6 simultaneous outbound
+// connections, so verification is bounded per donation: only the first
+// VERIFY_KEY_LIMIT (default 20) new keys are probed, 6 at a time, 5 s each.
+const VERIFY_CONCURRENCY = 6;
+const VERIFY_TIMEOUT_MS = 5000;
+const VERIFY_DEFAULT_LIMIT = 20;
+function verifyKeyLimit(e) {
+  const raw = e?.VERIFY_KEY_LIMIT;
+  if (raw === undefined || raw === null || raw === "") return VERIFY_DEFAULT_LIMIT;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 && n <= 100 ? n : VERIFY_DEFAULT_LIMIT;
+}
+async function verifyKeys(e, baseUrl, codes) {
   const rawUrl = txt(baseUrl, 512).replace(/\/+$/, "");
   let parsedUrl;
   try {
@@ -351,6 +364,9 @@ async function verifyKeys(baseUrl, codes) {
   const fallbackUrl = hasV1 ? null : rawUrl + "/models";
   const mask = (k) =>
     k.length <= 10 ? k.slice(0, 3) + "***" : k.slice(0, 6) + "..." + k.slice(-4);
+  const limit = verifyKeyLimit(e);
+  const checked = codes.slice(0, limit);
+  if (!checked.length) return { checked: 0, skipped: codes.length };
   const probeOne = async (code, idx) => {
     const tryFetch = async (target) =>
       fetch(target, {
@@ -359,7 +375,7 @@ async function verifyKeys(baseUrl, codes) {
           Authorization: "Bearer " + code,
           Accept: "application/json",
         },
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
         redirect: "manual",
       });
     try {
@@ -402,12 +418,17 @@ async function verifyKeys(baseUrl, codes) {
       };
     }
   };
-  const failed = [];
-  for (let i = 0; i < codes.length; i += 10) {
-    const batch = codes.slice(i, i + 10);
-    const res = await Promise.all(batch.map((c, j) => probeOne(c, i + j)));
-    for (const r of res) if (!r.ok) failed.push(r);
-  }
+  const results = new Array(checked.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(VERIFY_CONCURRENCY, checked.length) }, async () => {
+      while (next < checked.length) {
+        const i = next++;
+        results[i] = await probeOne(checked[i], i);
+      }
+    }),
+  );
+  const failed = results.filter((r) => !r.ok);
   if (failed.length) {
     const detail = failed
       .slice(0, 5)
@@ -418,12 +439,13 @@ async function verifyKeys(baseUrl, codes) {
       "Key 自动检测未通过（" +
         failed.length +
         "/" +
-        codes.length +
+        checked.length +
         " 枚不可用）：" +
         detail +
         (failed.length > 5 ? " 等" : ""),
     );
   }
+  return { checked: checked.length, skipped: codes.length - checked.length };
 }
 async function donate(e, s, b, profile, cfg, isAdmin = false, local = false) {
   const q = sql(e),
@@ -549,7 +571,7 @@ async function donate(e, s, b, profile, cfg, isAdmin = false, local = false) {
   if (codes.length && !info.baseUrl) fail(400, "请为新 Key 填写接口地址");
   if (!codes.length && Object.keys(info).length)
     fail(400, "库存保留原配置，请清空新 Key 的说明");
-  if (codes.length && !local) await verifyKeys(info.baseUrl, codes);
+  const verify = codes.length && !local ? await verifyKeys(e, info.baseUrl, codes) : null;
   const expanded = [];
   for (const c of codes) {
     const packed = pack(c, info);
@@ -628,7 +650,16 @@ async function donate(e, s, b, profile, cfg, isAdmin = false, local = false) {
       fail(409, "Key 重复、库存已用或场次有变，请刷新核对");
     throw err;
   }
-  return { msg: direct ? "已验证通过并直接放出" : "已存入鸡蛋留存处，等待管理员手动放出" };
+  const note = verify?.skipped
+    ? verify.checked
+      ? `（已自动校验前 ${verify.checked} 枚，其余 ${verify.skipped} 枚未校验）`
+      : `（本批 ${verify.skipped} 枚未自动校验）`
+    : "";
+  return {
+    msg:
+      (direct ? "已验证通过并直接放出" : "已存入鸡蛋留存处，等待管理员手动放出") +
+      note,
+  };
 }
 export async function business(e, s, p, b, local, r) {
   const q = sql(e),

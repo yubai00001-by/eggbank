@@ -364,7 +364,7 @@ export async function api(r, e, local = false, send = fetch) {
     if (path === "captcha" && r.method === "GET") {
       if (!local) await rate(e, r, "captcha");
       const subject = r.headers.get("CF-Connecting-IP") || "dev";
-      return reply(issueCaptcha(subject));
+      return reply(await issueCaptcha(e, subject));
     }
     if (path === "captcha/verify" && post) {
       if (!local) await rate(e, r, "captcha_v");

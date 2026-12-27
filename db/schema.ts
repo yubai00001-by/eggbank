@@ -232,3 +232,18 @@ export const likes = sqliteTable(
   { comment: s().references(() => comments.id), uid: person() },
   (t) => [primaryKey({ columns: [t.comment, t.uid] })],
 );
+export const captchaState = sqliteTable(
+  "captcha_state",
+  {
+    digest: s().primaryKey(),
+    kind: s(),
+    subject: s(),
+    target_x: integer(),
+    until: i(),
+  },
+  (t) => [
+    index("captcha_expiry").on(t.until),
+    check("captcha_kind", sql`kind IN ('challenge','pass')`),
+    check("captcha_target", sql`(kind='challenge')=(target_x IS NOT NULL)`),
+  ],
+);

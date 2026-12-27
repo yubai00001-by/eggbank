@@ -50,6 +50,13 @@
       "when": 1798324800000,
       "tag": "0006_open_comments",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1798411200000,
+      "tag": "0007_captcha",
+      "breakpoints": true
     }
   ]
 }

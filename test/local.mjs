@@ -6,6 +6,7 @@ import { issue, claimCheck, api } from "../worker/api.js";
 import { wrap, unwrap, rotate, nonce } from "../worker/crypto.js";
 import { discord } from "../worker/discord.js";
 import { pool, day, eligible, canJoin, alert } from "../worker/policy.js";
+import { captchaPayload } from "./support/captcha.mjs";
 const mf = new Miniflare({
   modules: true,
   script: "export default {fetch(){return new Response()}}",
@@ -63,6 +64,22 @@ function req(path, cookie = "", data) {
 const cookie = (x) => x.split(";")[0],
   t = { expires_in: 3600, access_token: nonce(), refresh_token: nonce() };
 let memberCalls = 0;
+// The customised build replaced Cloudflare Turnstile with its own Spirit-Sigil
+// puzzle. Human-proof tokens now come from /bank/captcha -> /bank/captcha/verify.
+async function passToken() {
+  const challengeRes = await api(req("captcha"), e, false);
+  assert.equal(challengeRes.status, 200);
+  const challenge = await challengeRes.json();
+  const verified = await api(
+    req("captcha/verify", "", captchaPayload(challenge)),
+    e,
+    false,
+  );
+  assert.equal(verified.status, 200);
+  const data = await verified.json();
+  assert.equal(data.verified, true, data.message);
+  return data.pass_token;
+}
 async function login(id, roles) {
   const stub = async (url) => {
     if (url.includes("siteverify"))
@@ -80,7 +97,7 @@ async function login(id, roles) {
     throw Error("unexpected");
   };
   const start = await api(
-    req("start", "", { challenge: "test" }),
+    req("start", "", { challenge: await passToken() }),
     e,
     false,
     stub,
@@ -110,11 +127,11 @@ test("OAuth denial, no records, one-use state, split roles, production mock off"
     ["donor", ["base"], ["donor"]],
     ["member", ["active"], ["member"]],
     ["both", ["base", "active"], ["member", "donor"]],
-    ["admin", ["active"], ["member", "admin"]],
+    ["admin", ["active"], ["member", "admin", "donor"]],
     ["sponsor", ["base"], ["donor", "sponsor"]],
   ]) {
     const full = await login(id, roles);
-    assert.match(full, /HttpOnly; SameSite=Lax; Max-Age=28800; Secure/);
+    assert.match(full, /HttpOnly; SameSite=Lax; Max-Age=432000; Secure/);
     const c = cookie(full);
     for (const k of ["admin", "sponsor", "member", "donor"])
       assert.equal(
@@ -329,16 +346,10 @@ test("login-only Turnstile default, opt-in TURNSTILE_ROUND_ACTIONS, and claimed 
     req("round", memberCookie, {
       action: "join",
       id: "nonexistent",
-      challenge: "ok-token",
+      challenge: await passToken(),
     }),
     e,
     false,
-    async () =>
-      Response.json({
-        success: true,
-        hostname: "bank.invalid",
-        action: "bank",
-      }),
   );
   // Passes Turnstile and reaches business logic (409 pool not open) + refreshes human_until
   assert.equal(verifiedJoin.status, 409);
@@ -351,7 +362,7 @@ test("login-only Turnstile default, opt-in TURNSTILE_ROUND_ACTIONS, and claimed 
   // Atomic GET /bank/boot returns config + me + data in 1 round trip (guest, member, claimOnly)
   const guestBoot = await (await api(req("boot"), e, false)).json();
   assert.equal(guestBoot.me, null);
-  assert.equal(guestBoot.config.site, e.TURNSTILE_SITE_KEY);
+  assert.equal(guestBoot.config.site, "spirit");
   assert.ok(Array.isArray(guestBoot.data.rows));
   assert.ok(guestBoot.data.garden);
 

@@ -1,26 +1,24 @@
 
 
-✔ private batch configuration survives withdrawal and reuse (9.810401ms)
-✔ legacy keys and invalid endpoints (2.048926ms)
-✔ OAuth denial, no records, one-use state, split roles, production mock off (1398.568107ms)
-✔ role expiry and logout (456.622899ms)
-✔ 429 retry-after and bounded fallback (1.517029ms)
-✔ 500 unique signed sessions + 500 encrypted allocations, no Discord member requests (23352.541683ms)
-✔ existing allocation after loss grants only claim access (142.497876ms)
-✔ AES-GCM rotation, stable fingerprint, old key retirement and wrong context (50.317769ms)
-✔ UTC+8 midnight, no forced skip, pool rules, webhook whitelist (1.096655ms)
-✔ round lifecycle, undo, freeze, split, limits, recycle (4348.079211ms)
-✔ same cutoff ordered substitution and daily third excluded; no forced skip (545.026495ms)
-✔ parallel applicants and retries; closed winner restriction, appeal and release (2567.911092ms)
-✔ public whitelist, registered participant, consent, pinned hearts, withdrawal, private site (517.886499ms)
-✔ shared tea, race, withdrawal, elapsed short ticket (1823.567787ms)
-ℹ tests 14
-ℹ suites 0
-ℹ pass 14
-ℹ fail 0
-ℹ cancelled 0
-ℹ skipped 0
-ℹ todo 0
-ℹ duration_ms 27035.127955
+2026-12-28 修复后复测（Windows，Node v22.22.2，npm ci 后 npm test）：
+✔ private batch configuration survives withdrawal and reuse
+✔ legacy keys and invalid endpoints
+✔ captcha challenges and pass tokens survive across worker isolates and stay single-use
+✔ OAuth denial, no records, one-use state, split roles, production mock off
+✔ role expiry and logout
+✔ 429 retry-after and bounded fallback
+✔ 500 unique signed sessions + 500 encrypted allocations, no Discord member requests
+✔ existing allocation after loss grants only claim access
+✔ AES-GCM rotation, stable fingerprint, old key retirement and wrong context
+✔ UTC+8 midnight, no forced skip, pool rules, webhook whitelist
+✔ login-only Turnstile default, opt-in TURNSTILE_ROUND_ACTIONS, and claimed state
+✔ round lifecycle, undo, freeze, split, limits, recycle
+✔ same cutoff ordered substitution and daily third excluded; no forced skip
+✔ parallel applicants and retries; closed winner restriction, appeal and release
+✔ public whitelist, registered participant, consent, pinned hearts, withdrawal, private site
+✔ shared tea, race, withdrawal, elapsed short ticket
+✔ admin console: live rules, draw_now, admin direct donate, unseen-uid trust, kick, admin_data
+✔ key auto-verification is capped and keeps outgoing requests within Worker limits
+ℹ tests 18, pass 18, fail 0（约 29 秒）
 
-Vinext build PASS. Chromium offline 390x844: quick claim, two donors, approval, mutually exclusive entry, homepage credits PASS. No production deployment.
+Vinext build PASS。未做生产部署。
