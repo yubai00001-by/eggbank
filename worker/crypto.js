@@ -70,7 +70,7 @@ function key(e, v) {
     ? e.KEY_ENCRYPTION_SECRET
     : JSON.parse(e.OLD_KEYS_JSON || "{}")[v];
 }
-export async function wrap(e, id, donor, plain) {
+export async function wrap(e, id, donor, plain, fpSalt = "") {
   const v = Number(e.KEY_VERSION);
   if (!Number.isSafeInteger(v) || v < 1 || !plain.trim())
     throw Error("invalid");
@@ -85,7 +85,7 @@ export async function wrap(e, id, donor, plain) {
     key_version: v,
     fingerprint: await tag(
       e.KEY_FINGERPRINT_SECRET,
-      plain.trim().split("\n")[0],
+      plain.trim().split("\n")[0] + (fpSalt ? "#" + fpSalt : ""),
     ),
   };
 }

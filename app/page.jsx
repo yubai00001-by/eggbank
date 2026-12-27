@@ -6,6 +6,7 @@ import { Farm, style } from "./farm.jsx";
 import { Wall, Feed, Thread, Brand } from "./community.jsx";
 import { useTurnstile } from "./turnstile.jsx";
 import { Countdown, ToastBanner, ActionModal } from "./modals.jsx";
+import { EggRain } from "./egg-rain.jsx";
 import {
   AdminOverview,
   AdminComments,
@@ -30,21 +31,162 @@ const POOL_KINDS = {
   tea: "茶叶蛋池",
 };
 
+const MODEL_PRESETS = [
+  "4C",
+  "4N",
+  "4H",
+  "4He",
+  "3.1 Pro",
+  "3.8 Flash",
+];
+
+const USAGE_PRESETS = ["10次", "20次", "30次", "50次", "100次", "无限次"];
+
+function normalizeUsage(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  return /^\d+$/.test(s) ? s + "次" : s;
+}
+
+function next1600Date(extraDays = 0) {
+  const now = new Date();
+  const target = new Date(now);
+  target.setHours(16, 0, 0, 0);
+  if (target.getTime() <= now.getTime()) {
+    target.setDate(target.getDate() + 1);
+  }
+  if (extraDays > 0) target.setDate(target.getDate() + extraDays);
+  return target;
+}
+
+function toLocalInputValue(d) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return (
+    d.getFullYear() +
+    "-" +
+    pad(d.getMonth() + 1) +
+    "-" +
+    pad(d.getDate()) +
+    "T" +
+    pad(d.getHours()) +
+    ":" +
+    pad(d.getMinutes())
+  );
+}
+
+function formatExpireDate(d) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return (
+    d.getMonth() +
+    1 +
+    "/" +
+    d.getDate() +
+    " " +
+    pad(d.getHours()) +
+    ":" +
+    pad(d.getMinutes()) +
+    "到期"
+  );
+}
+
+function resolveExpireLabel(mode, customDt) {
+  if (mode === "next16") return formatExpireDate(next1600Date(0));
+  if (mode === "never") return "长期有效";
+  if (mode === "custom" && customDt) {
+    const d = new Date(customDt);
+    if (!Number.isNaN(d.getTime())) return formatExpireDate(d);
+  }
+  return "";
+}
+
+function parsePoolTitle(title, baseTitle, modelItems, modelTags, usageCount, expireLabel) {
+  if (Array.isArray(modelItems) && modelItems.length) {
+    return {
+      base: baseTitle || String(title || "").split(" · ")[0] || title || "",
+      items: modelItems.map((x) => ({
+        model: x.model || "",
+        usage: x.usage || "",
+      })),
+      expire: expireLabel || "",
+    };
+  }
+  if (Array.isArray(modelTags) && modelTags.length) {
+    return {
+      base: baseTitle || String(title || "").split(" · ")[0] || title || "",
+      items: modelTags.map((m) => ({ model: m, usage: usageCount || "" })),
+      expire: expireLabel || "",
+    };
+  }
+  const parts = String(title || "").split(" · ").map((s) => s.trim()).filter(Boolean);
+  if (parts.length >= 3) {
+    const rawSegs = parts[1].split("/").map((s) => s.trim()).filter(Boolean);
+    if (parts.length >= 4) {
+      return {
+        base: parts[0],
+        items: rawSegs.map((m) => ({ model: m, usage: parts[2] })),
+        expire: parts.slice(3).join(" · "),
+      };
+    }
+    const items = rawSegs.map((seg) => {
+      const idx = seg.lastIndexOf(" ");
+      return idx > 0
+        ? { model: seg.slice(0, idx), usage: seg.slice(idx + 1) }
+        : { model: seg, usage: "" };
+    });
+    return { base: parts[0], items, expire: parts[2] };
+  }
+  return { base: String(title || ""), items: [], expire: "" };
+}
+
+function PoolTitleBadge({
+  title,
+  baseTitle,
+  modelItems,
+  modelTags,
+  usageCount,
+  expireLabel,
+}) {
+  const { base, items, expire } = parsePoolTitle(
+    title,
+    baseTitle,
+    modelItems,
+    modelTags,
+    usageCount,
+    expireLabel,
+  );
+  return (
+    <span className="pool-title-wrap">
+      <span>{base}</span>
+      {items.map((it, i) => (
+        <span key={it.model + i} className="chip badge-open pool-tag">
+          {it.model}
+          {it.usage ? <span className="pool-tag-usage">{it.usage}</span> : null}
+        </span>
+      ))}
+      {expire && <span className="chip badge-done pool-tag">{expire}</span>}
+    </span>
+  );
+}
+
 const INITIAL_DRAFT = {
   kind: "normal",
+  shares: 1,
+  modelItems: [],
+  customModel: "",
+  expireMode: "next16",
+  expireCustom: "",
   baseUrl: "",
   models: "",
   validity: "",
   instructions: "",
   codes: "",
-  privacy: "anon",
+  privacy: "discord",
   alias: "",
   note: "",
   question: "",
   comments: true,
-  screen: false,
+  screen: true,
   honor: false,
-  direct: false,
 };
 
 function fmtTime(t) {
@@ -113,7 +255,7 @@ async function call(path, data) {
 function getPoolState(x, nowTs) {
   if (x.frozen) return { label: "异常冻结", badge: "badge-err", group: "other" };
   if (x.status === "review")
-    return { label: "待审核", badge: "badge-wait", group: "review" };
+    return { label: "鸡蛋留存处", badge: "badge-wait", group: "review" };
   if (x.status === "settled")
     return { label: "已开奖", badge: "badge-done", group: "settled" };
   if (x.status === "withdrawn")
@@ -229,13 +371,26 @@ function DonateForm({
   local,
   submitting,
   onSubmit,
+  onDeleteInventory,
+  askConfirm,
 }) {
   const [invOpen, setInvOpen] = useState(pick.length > 0);
+  const [expandedInv, setExpandedInv] = useState({});
+  const invItems = useMemo(
+    () =>
+      (inventory || []).map((x) =>
+        typeof x === "string"
+          ? { id: x, masked: x.slice(0, 8), baseUrl: "", models: "", validity: "", instructions: "" }
+          : x,
+      ),
+    [inventory],
+  );
+  const invIds = useMemo(() => invItems.map((x) => x.id), [invItems]);
   const update = (patch) => setDraft((prev) => ({ ...prev, ...patch }));
   const teaCap = rules?.teaCap || 100;
   const teaMin = rules?.teaMin || 300;
   const flashMin = rules?.flashMin || 1;
-  const normalMin = rules?.normalMin || 3;
+  const normalMin = rules?.normalMin || 5;
   const shortFullAction = rules?.shortFullAction === "draw" ? "draw" : "lock";
 
   const parsed = useMemo(() => {
@@ -250,10 +405,12 @@ function DonateForm({
       ? lines.filter((c) => !c.startsWith("TEST-")).length
       : 0;
     const maxAllowed = draft.kind === "tea" ? teaCap : 500;
-    const total = lines.length + pick.length;
+    const sharesNum = Math.max(1, Math.min(100, Number(draft.shares) || 1));
+    const total = lines.length * sharesNum + pick.length;
     return {
       lines,
       count: lines.length,
+      sharesNum,
       dupCount,
       tooLong,
       nonTest,
@@ -261,12 +418,58 @@ function DonateForm({
       total,
       overLimit: total > maxAllowed,
     };
-  }, [draft.codes, draft.kind, pick.length, local, teaCap]);
+  }, [draft.codes, draft.kind, draft.shares, pick.length, local, teaCap]);
 
   const onlyReuse = parsed.count === 0 && pick.length > 0;
   const canHonor = draft.privacy === "named" || draft.privacy === "discord";
 
+  const modelItems = Array.isArray(draft.modelItems) ? draft.modelItems : [];
+  const selectedModels = modelItems.map((x) => x.model);
+  const normalizedItems = modelItems.map((x) => ({
+    model: x.model,
+    usage: normalizeUsage(x.usage),
+  }));
+  const expireMode = draft.expireMode || "next16";
+  const resolvedExpire = resolveExpireLabel(expireMode, draft.expireCustom);
+  const missingUsageModel = normalizedItems.find((x) => !x.usage);
+  const missingSpec =
+    normalizedItems.length === 0 || !!missingUsageModel || !resolvedExpire;
+
+  const lastUsage =
+    [...modelItems].reverse().find((x) => String(x.usage || "").trim())?.usage ||
+    "";
+
+  const toggleModel = (tag) => {
+    const clean = String(tag || "").trim().slice(0, 24);
+    if (!clean) return;
+    if (selectedModels.includes(clean)) {
+      update({ modelItems: modelItems.filter((x) => x.model !== clean) });
+    } else if (modelItems.length < 6) {
+      update({
+        modelItems: [...modelItems, { model: clean, usage: lastUsage }],
+      });
+    }
+  };
+
+  const setModelUsage = (modelName, val) => {
+    update({
+      modelItems: modelItems.map((x) =>
+        x.model === modelName ? { ...x, usage: val } : x,
+      ),
+    });
+  };
+
+  const addCustomModel = () => {
+    const clean = String(draft.customModel || "").trim().slice(0, 24);
+    if (!clean) return;
+    const next = selectedModels.includes(clean)
+      ? modelItems
+      : [...modelItems, { model: clean, usage: lastUsage }].slice(0, 6);
+    update({ modelItems: next, customModel: "" });
+  };
+
   const hasValidationError =
+    missingSpec ||
     parsed.total === 0 ||
     parsed.dupCount > 0 ||
     parsed.tooLong > 0 ||
@@ -274,11 +477,16 @@ function DonateForm({
     parsed.overLimit ||
     (!onlyReuse && !draft.baseUrl.trim());
 
+  const previewBaseTitle =
+    draft.kind === "tea" ? "茶叶蛋共享池" : POOL_KINDS[draft.kind];
+
   const handleSubmit = (ev) => {
     ev.preventDefault();
     const payload = {
       kind: draft.kind,
-      title: draft.kind === "tea" ? "茶叶蛋共享池" : POOL_KINDS[draft.kind],
+      title: previewBaseTitle,
+      modelItems: normalizedItems,
+      expireLabel: resolvedExpire,
       parts: 1,
       minutes:
         draft.kind === "tea"
@@ -288,9 +496,12 @@ function DonateForm({
             : normalMin,
       reuse: pick,
       codes: draft.codes,
+      shares: parsed.sharesNum,
       baseUrl: onlyReuse ? "" : draft.baseUrl.trim(),
-      models: onlyReuse ? "" : draft.models.trim(),
-      validity: onlyReuse ? "" : draft.validity.trim(),
+      models: onlyReuse
+        ? ""
+        : normalizedItems.map((x) => x.model + " " + x.usage).join(", "),
+      validity: onlyReuse ? "" : resolvedExpire,
       instructions: onlyReuse ? "" : draft.instructions.trim(),
       privacy: draft.privacy,
       alias: draft.privacy === "named" ? draft.alias.trim() : "",
@@ -328,8 +539,8 @@ function DonateForm({
         </div>
         <p className="muted">
           {draft.kind === "tea"
-            ? `共享同一轮，${teaCap} 个报名位，满员即开，最长 ${teaMin >= 60 && teaMin % 60 === 0 ? teaMin / 60 + " 小时" : teaMin + " 分钟"}。追加不扩容、不延时。`
-            : `开放后 ${draft.kind === "flash" ? flashMin : normalMin} 分钟开奖，${shortFullAction === "draw" ? "满员立刻开奖" : "满员锁定等截止"}。`}
+            ? `共享同一轮，${teaCap} 个报名位，满员即开，最长 ${teaMin >= 60 && teaMin % 60 === 0 ? teaMin / 60 + " 小时" : teaMin + " 分钟"}。验证 Key 通过后直接放出到当前共享池。`
+            : `验证 Key 通过后存入「鸡蛋留存处」，可由你本人或管理员手动放出；放出后 ${draft.kind === "flash" ? flashMin : normalMin} 分钟开奖，${shortFullAction === "draw" ? "满员立刻开奖" : "满员锁定等截止"}。`}
         </p>
 
         <div style={{ margin: "12px 0 8px" }}>
@@ -379,43 +590,291 @@ function DonateForm({
           )}
         </div>
 
-        {inventory.length > 0 && (
+        <div className="spec-section">
+          <label style={{ display: "block", fontWeight: 700, marginTop: 10 }}>
+            包含模型（必选，可多选）
+          </label>
+          <div className="filters">
+            {MODEL_PRESETS.map((m) => {
+              const active = selectedModels.includes(m);
+              return (
+                <button
+                  type="button"
+                  key={m}
+                  className={active ? "on" : "lite"}
+                  onClick={() => toggleModel(m)}
+                >
+                  {m}
+                </button>
+              );
+            })}
+            {selectedModels
+              .filter((m) => !MODEL_PRESETS.includes(m))
+              .map((m) => (
+                <button
+                  type="button"
+                  key={m}
+                  className="on"
+                  onClick={() => toggleModel(m)}
+                  title="点击取消"
+                >
+                  {m} ×
+                </button>
+              ))}
+          </div>
+          <div className="inline-add">
+            <input
+              type="text"
+              maxLength={24}
+              placeholder="自定义模型名（回车或点击添加）"
+              value={draft.customModel || ""}
+              onChange={(ev) => update({ customModel: ev.target.value })}
+              onKeyDown={(ev) => {
+                if (ev.key === "Enter") {
+                  ev.preventDefault();
+                  addCustomModel();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="lite"
+              onClick={addCustomModel}
+              disabled={!String(draft.customModel || "").trim()}
+            >
+              添加
+            </button>
+          </div>
+
+          {modelItems.length > 0 && (
+            <div style={{ marginTop: 12 }}>
+              <label style={{ display: "block", fontWeight: 700, marginBottom: 6 }}>
+                各模型可用次数（必选）
+              </label>
+              {modelItems.map((item) => {
+                const cur = normalizeUsage(item.usage);
+                return (
+                  <div key={item.model} className="model-usage-row">
+                    <span className="chip badge-open pool-tag" style={{ minWidth: 56, textAlign: "center" }}>
+                      {item.model}
+                    </span>
+                    <div className="filters" style={{ margin: 0, flex: 1, alignItems: "center" }}>
+                      {USAGE_PRESETS.map((u) => (
+                        <button
+                          type="button"
+                          key={u}
+                          className={cur === u ? "on" : "lite"}
+                          onClick={() => setModelUsage(item.model, u)}
+                        >
+                          {u}
+                        </button>
+                      ))}
+                      <input
+                        type="text"
+                        className="compact-usage"
+                        maxLength={16}
+                        placeholder="自填次数"
+                        value={item.usage || ""}
+                        onChange={(ev) => setModelUsage(item.model, ev.target.value)}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <label style={{ display: "block", fontWeight: 700, marginTop: 12 }}>
+            到期时间
+          </label>
+          <div className="filters" style={{ alignItems: "center" }}>
+            {[
+              ["next16", formatExpireDate(next1600Date(0))],
+              ["never", "长期有效"],
+              ["custom", "自选时间"],
+            ].map(([k, label]) => (
+              <button
+                type="button"
+                key={k}
+                className={expireMode === k ? "on" : "lite"}
+                onClick={() =>
+                  update({
+                    expireMode: k,
+                    expireCustom:
+                      k === "custom" && !draft.expireCustom
+                        ? toLocalInputValue(next1600Date(0))
+                        : draft.expireCustom,
+                  })
+                }
+              >
+                {label}
+              </button>
+            ))}
+            {expireMode === "custom" && (
+              <input
+                type="datetime-local"
+                className="compact-dt"
+                required
+                value={draft.expireCustom || toLocalInputValue(next1600Date(0))}
+                onClick={(ev) => {
+                  try {
+                    ev.currentTarget.showPicker?.();
+                  } catch {}
+                }}
+                onChange={(ev) => update({ expireCustom: ev.target.value })}
+              />
+            )}
+          </div>
+
+          <div className="letter" style={{ marginTop: 8, padding: "10px 12px" }}>
+            <small style={{ display: "block", marginBottom: 4 }}>奖池标题预览</small>
+            <PoolTitleBadge
+              title={previewBaseTitle}
+              baseTitle={previewBaseTitle}
+              modelItems={normalizedItems}
+              expireLabel={resolvedExpire}
+            />
+            {missingSpec && (
+              <small style={{ display: "block", color: "#b13222", marginTop: 4 }}>
+                {normalizedItems.length === 0
+                  ? "请至少选择 1 个模型"
+                  : missingUsageModel
+                    ? "请为「" + missingUsageModel.model + "」选择或填写次数"
+                    : "请选择到期时间"}
+              </small>
+            )}
+          </div>
+        </div>
+
+        {invItems.length > 0 && (
           <details
             open={invOpen}
             onToggle={(ev) => setInvOpen(ev.currentTarget.open)}
           >
             <summary>
-              可续开库存 · {inventory.length} 枚
+              可续开库存 · {invItems.length} 枚
               {pick.length > 0 ? `（已选 ${pick.length} 枚）` : ""}
             </summary>
-            <div style={{ marginBottom: 8 }}>
+            <div className="filters" style={{ margin: "6px 0 8px" }}>
               <button
                 type="button"
                 className="lite"
                 onClick={() =>
-                  setPick(pick.length === inventory.length ? [] : inventory)
+                  setPick(pick.length === invIds.length ? [] : invIds)
                 }
               >
-                {pick.length === inventory.length ? "取消全选" : "全选库存"}
+                {pick.length === invIds.length ? "取消全选" : "全选库存"}
               </button>
+              {pick.length > 0 && onDeleteInventory && (
+                <button
+                  type="button"
+                  className="danger"
+                  onClick={() =>
+                    askConfirm({
+                      title: "删除选中的 " + pick.length + " 枚库存？",
+                      message: "删除后这些未发出的库存 Key 将从仓库永久移除，无法恢复。",
+                      confirmLabel: "确认删除",
+                      danger: true,
+                      onConfirm: async () => {
+                        await onDeleteInventory(pick);
+                        setPick([]);
+                      },
+                    })
+                  }
+                >
+                  删除选中 ({pick.length})
+                </button>
+              )}
             </div>
-            <div className="check-row">
-              {inventory.map((id, i) => (
-                <label key={id}>
-                  <input
-                    type="checkbox"
-                    checked={pick.includes(id)}
-                    onChange={(ev) =>
-                      setPick(
-                        ev.target.checked
-                          ? [...pick, id]
-                          : pick.filter((x) => x !== id),
-                      )
-                    }
-                  />
-                  库存 {i + 1}
-                </label>
-              ))}
+            <div>
+              {invItems.map((item, i) => {
+                const open = !!expandedInv[item.id];
+                return (
+                  <div
+                    key={item.id}
+                    className="letter"
+                    style={{ margin: "6px 0", padding: "8px 10px" }}
+                  >
+                    <div className="row" style={{ gap: 6 }}>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap", cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={pick.includes(item.id)}
+                          onChange={(ev) =>
+                            setPick(
+                              ev.target.checked
+                                ? [...pick, item.id]
+                                : pick.filter((x) => x !== item.id),
+                            )
+                          }
+                        />
+                        <b>库存 #{i + 1}</b>
+                        <span>{item.masked}</span>
+                        {item.models && (
+                          <span className="chip badge-open pool-tag">
+                            {item.models}
+                          </span>
+                        )}
+                        {item.validity && (
+                          <span className="chip badge-done pool-tag">
+                            {item.validity}
+                          </span>
+                        )}
+                      </label>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="lite"
+                          style={{ margin: 0, minHeight: 30, padding: "2px 8px", fontSize: 13 }}
+                          onClick={() =>
+                            setExpandedInv((prev) => ({
+                              ...prev,
+                              [item.id]: !prev[item.id],
+                            }))
+                          }
+                        >
+                          {open ? "收起" : "详情"}
+                        </button>
+                        {onDeleteInventory && (
+                          <button
+                            type="button"
+                            className="danger"
+                            style={{ margin: 0, minHeight: 30, padding: "2px 8px", fontSize: 13 }}
+                            onClick={() =>
+                              askConfirm({
+                                title: "删除库存 #" + (i + 1) + "？",
+                                message:
+                                  "将永久删除 " +
+                                  item.masked +
+                                  "（" +
+                                  (item.models || "未标注模型") +
+                                  "），删除后无法恢复。",
+                                confirmLabel: "确认删除",
+                                danger: true,
+                                onConfirm: async () => {
+                                  await onDeleteInventory([item.id]);
+                                  setPick((prev) => prev.filter((x) => x !== item.id));
+                                },
+                              })
+                            }
+                          >
+                            删除
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {open && (
+                      <div style={{ marginTop: 6, paddingTop: 6, borderTop: "1px dashed #c8c6ad", fontSize: 13 }}>
+                        <div><b>Key 摘要：</b>{item.masked}</div>
+                        {item.baseUrl && <div><b>接口地址：</b>{item.baseUrl}</div>}
+                        {item.models && <div><b>可用模型：</b>{item.models}</div>}
+                        {item.validity && <div><b>到期时间：</b>{item.validity}</div>}
+                        {item.instructions && <div><b>使用说明：</b>{item.instructions}</div>}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </details>
         )}
@@ -437,10 +896,12 @@ function DonateForm({
 
         <div className="key-meta">
           <span className={parsed.overLimit ? "bad" : "good"}>
-            共 {parsed.total} / {parsed.maxAllowed} 枚
-            {pick.length > 0
-              ? `（新填 ${parsed.count} + 库存 ${pick.length}）`
-              : ""}
+            共 {parsed.total} / {parsed.maxAllowed} 份
+            {parsed.sharesNum > 1 && parsed.count > 0
+              ? `（${parsed.count} 枚 Key × ${parsed.sharesNum} 人${pick.length > 0 ? " + 库存 " + pick.length : ""}）`
+              : pick.length > 0
+                ? `（新填 ${parsed.count} + 库存 ${pick.length}）`
+                : ""}
           </span>
           {parsed.dupCount > 0 && (
             <span className="bad">发现 {parsed.dupCount} 个重复 Key</span>
@@ -473,6 +934,44 @@ function DonateForm({
           )}
         </div>
 
+        {!onlyReuse && (
+          <div style={{ margin: "6px 0 12px" }}>
+            <label style={{ display: "block", fontWeight: 700, marginBottom: 4 }}>
+              每枚 Key 发给几人
+            </label>
+            <div className="filters" style={{ margin: 0, alignItems: "center" }}>
+              {[
+                [1, "1人独享"],
+                [2, "2人"],
+                [3, "3人"],
+                [5, "5人"],
+                [10, "10人"],
+              ].map(([n, label]) => (
+                <button
+                  type="button"
+                  key={n}
+                  className={parsed.sharesNum === n ? "on" : "lite"}
+                  onClick={() => update({ shares: n })}
+                >
+                  {label}
+                </button>
+              ))}
+              <input
+                type="number"
+                className="compact-usage"
+                min={1}
+                max={100}
+                placeholder="自填人数"
+                value={draft.shares ?? 1}
+                onChange={(ev) => {
+                  const v = ev.target.value;
+                  update({ shares: v === "" ? "" : Math.max(1, Math.min(100, Number(v) || 1)) });
+                }}
+              />
+            </div>
+          </div>
+        )}
+
         {onlyReuse ? (
           <p className="muted">
             仅续开库存时会自动沿用原接口配置，无需重新填写接口地址和说明。
@@ -492,34 +991,16 @@ function DonateForm({
               />
             </label>
             <small>
-              本批新 Key 共用此地址，仅中奖者领取时可见。请勿在网址中带密钥。
+              本批新 Key 共用此地址，仅中奖者领取时可见。提交时将自动拉取模型验证 Key 可用性，无效 Key 将被拦截。
             </small>
             <details>
-              <summary>可用模型、有效期和使用说明（选填）</summary>
-              <label>
-                可用模型
-                <input
-                  maxLength={200}
-                  placeholder="多个模型用逗号分隔"
-                  value={draft.models}
-                  onChange={(ev) => update({ models: ev.target.value })}
-                />
-              </label>
-              <label>
-                有效期
-                <input
-                  maxLength={100}
-                  placeholder="如激活后 7 天，仅作说明"
-                  value={draft.validity}
-                  onChange={(ev) => update({ validity: ev.target.value })}
-                />
-              </label>
+              <summary>使用说明（选填）</summary>
               <label>
                 使用说明
                 <textarea
                   maxLength={600}
                   rows={3}
-                  placeholder="填写接入步骤或额度限制，请勿重复填写 Key"
+                  placeholder="填写接入步骤或注意事项，请勿重复填写 Key"
                   value={draft.instructions}
                   onChange={(ev) => update({ instructions: ev.target.value })}
                 />
@@ -581,7 +1062,7 @@ function DonateForm({
             className="on"
             disabled={submitting || hasValidationError}
           >
-            {submitting ? "提交中…" : "确认投蛋"}
+            {submitting ? "正在验证 Key 并提交…" : "确认投蛋"}
           </button>
           {(draft.codes || draft.baseUrl || pick.length > 0) && (
             <button
@@ -614,6 +1095,8 @@ export default function Page() {
   const [adminLoading, setAdminLoading] = useState(false);
   const [filter, setFilter] = useState("all");
   const [toast, setToast] = useState(null);
+  const [eggBurst, setEggBurst] = useState(0);
+  const prevPoolStatusRef = useRef(new Map());
   const [pendingKey, setPendingKey] = useState("");
   const [listLoading, setListLoading] = useState(false);
   const [loadedMine, setLoadedMine] = useState(false);
@@ -856,25 +1339,44 @@ export default function Page() {
     bootstrap();
   }, []);
 
-  // Smart quiet polling (30s) — only when logged in, visible, idle, and not typing/in modal
+  // Fast quiet auto-sync (5s) + instant refresh on tab/window focus so new eggs appear without manual reload
   useEffect(() => {
-    if (!me) return;
-    const id = setInterval(() => {
+    const canSync = () => {
       if (
         document.hidden ||
         pendingRef.current ||
         verifying ||
         modal ||
-        prizeModal ||
-        tab === "投蛋" ||
-        tab === "感谢墙"
+        prizeModal
       )
-        return;
+        return false;
+      if (me && (tab === "投蛋" || tab === "感谢墙")) return false;
       const tag = document.activeElement?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      load(me, page, mine, true);
-    }, 30000);
-    return () => clearInterval(id);
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT")
+        return false;
+      return true;
+    };
+    const syncNow = () => {
+      if (!canSync()) return;
+      if (me) {
+        load(me, page, mine, true);
+      } else {
+        call("garden")
+          .then((res) => setG(res))
+          .catch(() => {});
+      }
+    };
+    const id = setInterval(syncNow, 5000);
+    const onVisible = () => {
+      if (!document.hidden) syncNow();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", syncNow);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", syncNow);
+    };
   }, [me, page, mine, tab, modal, prizeModal, verifying, load]);
 
   // Single-shot guarded refresh using live viewStateRef; retries if mutation is busy
@@ -1131,7 +1633,20 @@ export default function Page() {
     }
   }
 
-  const nowTs = Date.now() + offset;
+  useEffect(() => {
+    const prev = prevPoolStatusRef.current;
+    let newlySettled = false;
+    for (const row of data.rows || []) {
+      const oldStatus = prev.get(row.id);
+      if (oldStatus && oldStatus !== "settled" && row.status === "settled") {
+        newlySettled = true;
+      }
+      prev.set(row.id, row.status);
+    }
+    if (newlySettled) setEggBurst((n) => n + 1);
+  }, [data.rows]);
+
+    const nowTs = Date.now() + offset;
   const admin = me?.admin;
   const staff = data.staff;
   const history = data.history || {};
@@ -1232,10 +1747,22 @@ export default function Page() {
  summary{cursor:pointer;font-weight:bold;margin:10px 0}nav{display:flex;flex-wrap:wrap}nav button{flex:1;white-space:nowrap}
  .chip{background:#d8efd6;padding:4px 9px;border-radius:7px;font-size:14px;font-weight:bold}.row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}progress{width:100%;accent-color:#297b54}
  .timer{font:700 20px monospace}code{display:block;user-select:all;overflow-wrap:anywhere;padding:12px;background:#fff5c6;border-radius:8px;margin-top:4px}
+ .pool-title-wrap{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;line-height:1.4;vertical-align:middle}
+ .pool-tag{font-size:13px;padding:2px 8px;line-height:1.4;vertical-align:middle}
+ .pool-tag-usage{margin-left:5px;padding:1px 6px;border-radius:5px;background:#ffe9b3;color:#7a4b0b;font-size:12px}
+ .spec-section{margin:10px 0 14px;padding-top:8px;border-top:1px dashed #acb19c}
+ .inline-add{display:flex;gap:8px;align-items:center;margin:4px 0 8px}
+ .inline-add input{margin:0;flex:1}
+ .inline-add button{margin:0;white-space:nowrap;min-height:38px}
+ input.compact-dt{display:inline-block!important;width:auto!important;min-width:195px;max-width:230px;margin:0!important;padding:5px 10px;min-height:34px;font-size:14px;cursor:pointer}
+ .model-usage-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 0;border-bottom:1px dashed #d7d6be}
+ .model-usage-row:last-child{border-bottom:none}
+ input.compact-usage{display:inline-block!important;width:92px!important;margin:0!important;padding:4px 8px;min-height:34px;font-size:13px}
  `}</style>
       <style>{style}</style>
 
       <ToastBanner toast={toast} onClose={() => setToast(null)} />
+      <EggRain burstKey={eggBurst} />
       {turnstileModal}
       <ActionModal modal={modal} onClose={closeModal} />
 
@@ -1247,19 +1774,39 @@ export default function Page() {
             background: "#fff1bf",
             textAlign: "center",
             border: "3px solid #264f40",
-            padding: "14px",
+            padding: "10px 14px",
             boxShadow: "3px 4px #264f40",
             margin: "12px 0",
             overflowWrap: "anywhere",
           }}
         >
-          <strong style={{ fontSize: 19 }}>✦ 建站妈妈特别鸣谢 ✦</strong>
-          <div style={{ fontSize: 17, fontWeight: 800, color: "#864220" }}>
-            {specialNames.join("　✿　")}
-          </div>
-          <small>
-            感谢每一位参与建设{g.config?.title || "激荡银行"}的妈妈，也谢谢选择匿名的你。
-          </small>
+          <details style={{ margin: 0, borderTop: "none" }}>
+            <summary
+              style={{
+                margin: 0,
+                fontSize: 18,
+                fontWeight: 800,
+                color: "#1b3a33",
+                cursor: "pointer",
+              }}
+            >
+              ✦ 建站妈妈特别鸣谢 ✦
+            </summary>
+            <div
+              style={{
+                fontSize: 16,
+                fontWeight: 800,
+                color: "#864220",
+                marginTop: 8,
+                lineHeight: 1.7,
+              }}
+            >
+              {specialNames.join("　✿　")}
+            </div>
+            <small style={{ display: "block", marginTop: 4 }}>
+              感谢每一位参与建设{g.config?.title || "激荡银行"}的妈妈，也谢谢选择匿名的你。
+            </small>
+          </details>
         </section>
       )}
 
@@ -1351,7 +1898,7 @@ export default function Page() {
         <>
           <article>
             <h2>{g.restricted ? "仅成员可见" : "社区橱窗"}</h2>
-            <p>社区基础认证成员可以投蛋，持有「能工智人」身份组即可报名。</p>
+            <p>持有「能工智人」身份组即可登录参与社区抽奖。</p>
             {cfg.offline && (
               <small>
                 手动体验可展开上方「切换身份」，选择投蛋妈妈、管理员或普通成员。
@@ -1360,7 +1907,7 @@ export default function Page() {
             {!local && cfg.site && (
               <>
                 <p className="muted">
-                  登录后可报名、投蛋、留言和领奖；首次登录需经一次安全验证，登录后 1 小时内正常报名免验证。
+                  登录后可报名、留言和领奖；首次登录需经一次安全验证，登录后 1 小时内正常报名免验证。
                 </p>
                 <button
                   type="button"
@@ -1380,13 +1927,17 @@ export default function Page() {
               {g.showcase?.map((x, i) => (
                 <article key={i}>
                   <div className="row">
-                    <b>{x.title}</b>
+                    <b><PoolTitleBadge title={x.title} /></b>
                     <span className={"chip " + (x.done ? "badge-done" : "badge-open")}>
                       {x.done ? "已开奖" : "进行中"}
                     </span>
                   </div>
                   <p>
-                    {x.eggs} 枚 · {x.total}/{x.cap} 人 ·{" "}
+                    {x.shares > 1 && x.rawKeyCount > 0
+                      ? `${x.rawKeyCount} 枚 Key，每枚 Key ${x.shares} 人使用`
+                      : `${x.eggs} 枚`}
+                    {" · "}
+                    {x.total}/{x.cap} 人 ·{" "}
                     {x.done ? "已开奖" : fmtTime(x.ends) + " 开奖"}
                   </p>
                   <button
@@ -1459,7 +2010,7 @@ export default function Page() {
                 "大厅",
                 "我的",
                 "感谢墙",
-                ...(me.donor ? ["投蛋"] : []),
+                ...(me.donor || admin ? ["投蛋"] : []),
                 ...(admin || me.sponsor ? ["后台"] : []),
               ].map((t) => (
                 <button
@@ -1507,7 +2058,7 @@ export default function Page() {
 
           {!claimOnly && tab === "感谢墙" && <Wall g={g} />}
 
-          {!claimOnly && tab === "投蛋" && (
+          {!claimOnly && (me.donor || admin) && tab === "投蛋" && (
             <DonateForm
               draft={donateDraft}
               setDraft={setDonateDraft}
@@ -1518,6 +2069,10 @@ export default function Page() {
               local={local}
               submitting={pendingKey === "donate"}
               onSubmit={(payload) => run("donate", payload, "donate")}
+              onDeleteInventory={(ids) =>
+                run("delete_inventory", { ids }, "delete_inventory")
+              }
+              askConfirm={askConfirm}
             />
           )}
 
@@ -1828,8 +2383,8 @@ export default function Page() {
                       ["all", `全部 (${filterCounts.all})`],
                       ["joinable", `可报名 (${filterCounts.joinable})`],
                       ["active", `进行中 (${filterCounts.active})`],
-                      ...(filterCounts.review > 0
-                        ? [["review", `待审核 (${filterCounts.review})`]]
+                      ...(tab === "后台" || filterCounts.review > 0
+                        ? [["review", `鸡蛋留存处 (${filterCounts.review})`]]
                         : []),
                       ["settled", `已开奖 (${filterCounts.settled})`],
                     ].map(([k, label]) => (
@@ -1873,7 +2428,7 @@ export default function Page() {
                         ? "正在加载场次…"
                         : filter !== "all"
                           ? "当前筛选下暂无场次，可切换上方「全部」查看。"
-                          : me.donor
+                          : me.donor || admin
                             ? "暂无场次，点击上方「投蛋」发起第一场。"
                             : "暂无场次，等蛋妈妈发布后再来看看。"}
                     </article>
@@ -1927,10 +2482,19 @@ export default function Page() {
                       </small>
                     </div>
 
-                    <h2>{x.title}</h2>
+                    <h2>
+                      <PoolTitleBadge
+                        title={x.title}
+                        baseTitle={x.baseTitle}
+                        modelItems={x.modelItems}
+                        modelTags={x.modelTags}
+                        usageCount={x.usageCount}
+                        expireLabel={x.expireLabel}
+                      />
+                    </h2>
                     {x.note && <p>{x.note}</p>}
 
-                    {x.comments &&
+                    {Boolean(x.comments) &&
                     g.threads?.some((v) => v.pool === x.id) ? (
                       <small>
                         来自队伍的感谢 ·{" "}
@@ -1938,7 +2502,7 @@ export default function Page() {
                       </small>
                     ) : null}
 
-                    {x.own && x.question && (
+                    {Boolean(x.own && x.question) && (
                       <button
                         type="button"
                         className="lite"
@@ -1955,8 +2519,11 @@ export default function Page() {
 
                     <div className="row">
                       <b>
-                        {x.key_count} 枚 Key · {x.current_count}/
-                        {x.max_participants} 人
+                        {x.shares > 1 && x.rawKeyCount > 0
+                          ? `${x.rawKeyCount} 枚 Key，每枚 Key ${x.shares} 人使用`
+                          : `${x.key_count} 枚 Key`}
+                        {" · "}
+                        {x.current_count}/{x.max_participants} 人
                       </b>
                       {showTimer && (
                         <Countdown
@@ -1983,7 +2550,7 @@ export default function Page() {
                       {" · "}
                       {x.full_action === "draw" ? "满员即开" : "满员锁车"}
                     </p>
-                    <small>
+                    <small style={{ display: "block", margin: "4px 0 10px" }}>
                       {fmtTime(x.opens_at)} 开放 ·{" "}
                       {fmtTime(x.closed_at || x.draw_at)}{" "}
                       {settled ? "开奖" : "预计开奖"}
@@ -1997,7 +2564,7 @@ export default function Page() {
                         : ""}
                     </small>
 
-                    {(x.own || x.joined) && (
+                    {Boolean(x.own || x.joined) && (
                       <p>
                         <b>
                           {x.own
@@ -2026,6 +2593,7 @@ export default function Page() {
                       !x.own &&
                       !x.joined &&
                       !x.conflict && (
+                        <div style={{ margin: "10px 0 8px" }}>
                         <button
                           type="button"
                           className="on"
@@ -2063,9 +2631,10 @@ export default function Page() {
                                   ? "今日已满额"
                                   : "报名排队"}
                         </button>
+                        </div>
                       )}
 
-                    {x.prize &&
+                    {Boolean(x.prize) &&
                       (["held", "appeal"].includes(x.review) ? (
                         <button
                           type="button"
@@ -2131,7 +2700,7 @@ export default function Page() {
                         </>
                       ))}
 
-                    {staff && pending && !x.own && (
+                    {(staff || Boolean(x.own)) && pending && (
                       <button
                         type="button"
                         className="on"
@@ -2139,12 +2708,12 @@ export default function Page() {
                         onClick={() => change("approve", {}, "approve:" + id)}
                       >
                         {pendingKey === "approve:" + id
-                          ? "发布中…"
-                          : "通过并发布"}
+                          ? "放出中…"
+                          : "手动放出"}
                       </button>
                     )}
 
-                    {shared &&
+                    {Boolean(shared) &&
                       !!x.own &&
                       ["open", "scheduled", "paused"].includes(x.status) &&
                       !x.frozen &&
@@ -2169,7 +2738,29 @@ export default function Page() {
                         </button>
                       )}
 
-                    {((x.own && !shared) || staff) &&
+                    {admin && tab === "后台" && (
+                      <button
+                        type="button"
+                        className="danger"
+                        disabled={pendingKey === "delete:" + id}
+                        onClick={() =>
+                          askConfirm({
+                            title: "彻底删除该场次？",
+                            message:
+                              "将永久删除「" +
+                              x.title +
+                              "」及其关联的报名、中奖、Key 与留言记录，删除后无法恢复。",
+                            confirmLabel: "确认删除",
+                            danger: true,
+                            onConfirm: () => change("delete", {}, "delete:" + id),
+                          })
+                        }
+                      >
+                        {pendingKey === "delete:" + id ? "删除中…" : "删除场次"}
+                      </button>
+                    )}
+
+                    {Boolean((x.own && !shared) || staff) &&
                       !settled &&
                       x.status !== "withdrawn" &&
                       !x.frozen && (

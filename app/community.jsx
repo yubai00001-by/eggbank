@@ -3,27 +3,98 @@ import React, { useState, useEffect, useRef } from "react";
 
 export function Feed({ items = [] }) {
   const [pause, setPause] = useState(false);
+  const [active, setActive] = useState(null);
   if (!items.length) return null;
-  const line =
-    items.map((x) => "✦ " + x.title + "　" + x.text).join("　　　 ") +
-    "　　　 ";
-  return (
-    <div className="strip">
-      <strong>显眼包</strong>
-      <div>
+  const unitLen = items.reduce((acc, x) => acc + (x.text?.length || 0) + 5, 0);
+  const repeat = Math.max(2, Math.ceil(110 / Math.max(1, unitLen)));
+  const halfList = [];
+  for (let r = 0; r < repeat; r++) {
+    for (let i = 0; i < items.length; i++) {
+      halfList.push({ item: items[i], key: r + "-" + i });
+    }
+  }
+  const duration = Math.max(22, unitLen * repeat * 0.22);
+
+  const renderSeg = (prefix, hidden) => (
+    <span className="strip-seg" aria-hidden={hidden || undefined}>
+      {halfList.map(({ item, key }) => (
         <span
-          style={{
-            animationPlayState: pause ? "paused" : undefined,
-            animationDuration: Math.max(16, line.length * 0.18) + "s",
+          key={prefix + key}
+          className="strip-item"
+          role="button"
+          tabIndex={hidden ? -1 : 0}
+          title="点击查看来自哪个奖池"
+          onClick={() => setActive(item)}
+          onKeyDown={(ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              setActive(item);
+            }
           }}
         >
-          {line + line}
+          ✦ {item.text}
         </span>
+      ))}
+    </span>
+  );
+
+  return (
+    <>
+      <div className="strip">
+        <strong>显眼包</strong>
+        <div className="strip-viewport">
+          <div
+            className="strip-track"
+            style={{
+              animationPlayState: pause || active ? "paused" : undefined,
+              animationDuration: duration + "s",
+            }}
+          >
+            {renderSeg("a-", false)}
+            {renderSeg("b-", true)}
+          </div>
+        </div>
+        <button type="button" onClick={() => setPause(!pause)}>
+          {pause ? "继续" : "暂停"}
+        </button>
       </div>
-      <button type="button" onClick={() => setPause(!pause)}>
-        {pause ? "继续" : "暂停"}
-      </button>
-    </div>
+      {active && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setActive(null)}
+        >
+          <div
+            className="modal-box"
+            role="dialog"
+            aria-modal="true"
+            onClick={(ev) => ev.stopPropagation()}
+          >
+            <h3>✦ 显眼包感谢</h3>
+            <div className="letter" style={{ margin: "10px 0" }}>
+              {active.text}
+            </div>
+            <p style={{ fontSize: 14, margin: "8px 0 4px" }}>
+              <b>来自奖池：</b>
+              {active.title || "社区奖池"}
+            </p>
+            {active.alias && (
+              <p className="muted" style={{ margin: "2px 0 0" }}>
+                投蛋妈妈：{active.alias}
+              </p>
+            )}
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="on"
+                onClick={() => setActive(null)}
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -188,7 +259,7 @@ export function Thread({
 
   return (
     <>
-      {x.own && x.kind !== "tea" && (
+      {Boolean(x.own) && x.kind !== "tea" && (
         <PrivacyForm
           x={x}
           change={change}
@@ -220,7 +291,7 @@ export function Thread({
               >
                 ♥ {v.hearts}
               </button>
-              {x.own && x.kind !== "tea" && (
+              {Boolean(x.own) && x.kind !== "tea" && (
                 <button
                   type="button"
                   disabled={pendingKey === "pin:" + v.id}
@@ -229,7 +300,7 @@ export function Thread({
                   {v.pinned ? "取消翻牌" : "妈妈翻牌"}
                 </button>
               )}
-              {(x.own || admin) && (
+              {Boolean(x.own || admin) && (
                 <button
                   type="button"
                   className="lite"
@@ -246,6 +317,25 @@ export function Thread({
                   }
                 >
                   隐藏
+                </button>
+              )}
+              {Boolean(v.mine || x.own || admin) && (
+                <button
+                  type="button"
+                  className="danger"
+                  disabled={pendingKey === "del_comment:" + v.id}
+                  onClick={() =>
+                    askConfirm({
+                      title: "删除这条留言？",
+                      message: "删除后将从留言区与飘屏永久移除，不可恢复。",
+                      confirmLabel: "确认删除",
+                      danger: true,
+                      onConfirm: () =>
+                        change("del_comment", { mid: v.id }, "del_comment:" + v.id),
+                    })
+                  }
+                >
+                  {pendingKey === "del_comment:" + v.id ? "删除中…" : "删除"}
                 </button>
               )}
               {!!v.mine && !!v.share && (
@@ -383,6 +473,9 @@ export function Player() {
     tokenRef = useRef(0),
     prefsReadyRef = useRef(false);
 
+  const userPausedRef = useRef(false);
+  const autoTriedRef = useRef(false);
+
   useEffect(() => {
     if (!open) return;
     const onDown = (ev) => {
@@ -469,12 +562,71 @@ export function Player() {
     }
   }
 
+  // Auto-play on visit; if browser blocks unmuted autoplay, seamlessly start on first valid click/tap/key
+  useEffect(() => {
+    if (offline || !list.length || userPausedRef.current) return;
+    const audio = audioRef.current;
+    if (!audio) return;
+    const startIdx = index % list.length;
+    let active = true;
+    const tryAuto = async () => {
+      if (!active || userPausedRef.current || !audioRef.current || !list.length)
+        return true;
+      const n = ++tokenRef.current;
+      audioRef.current.muted = false;
+      audioRef.current.volume = vol;
+      if (!audioRef.current.getAttribute("src")) {
+        audioRef.current.src = list[startIdx];
+      }
+      try {
+        await audioRef.current.play();
+        if (n === tokenRef.current) {
+          setIndex(startIdx);
+          setOn(true);
+          setErr("");
+          badRef.current = 0;
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const cleanup = () => {
+      window.removeEventListener("click", onGesture, true);
+      window.removeEventListener("touchend", onGesture, true);
+      window.removeEventListener("keydown", onGesture, true);
+    };
+    const onGesture = async (ev) => {
+      if (!active || userPausedRef.current) {
+        cleanup();
+        return;
+      }
+      if (wrapRef.current?.contains(ev.target)) {
+        cleanup();
+        return;
+      }
+      const ok = await tryAuto();
+      if (ok) cleanup();
+    };
+    tryAuto().then((ok) => {
+      if (!ok && active && !userPausedRef.current) {
+        window.addEventListener("click", onGesture, true);
+        window.addEventListener("touchend", onGesture, true);
+        window.addEventListener("keydown", onGesture, true);
+      }
+    });
+    return () => {
+      active = false;
+      cleanup();
+    };
+  }, [list, offline]);
+
   return (
     <div className="player" ref={wrapRef}>
       <style>{`.player{position:fixed;z-index:5;bottom:14px;right:12px;max-width:calc(100vw - 28px);font:14px system-ui;color:#213b34}.player button{margin:3px}.player .deck label{display:block;margin-top:8px}.player .deck input[type=file]{display:block;max-width:100%;font-size:13px;padding:5px}.player .deck input[type=range]{display:block;width:100%;border:none;background:transparent;padding:0;margin:4px 0;accent-color:#245749}.player .deck p{margin:8px 0}.disc{display:inline-block;border-radius:50%;width:28px;height:28px;vertical-align:middle;background:radial-gradient(circle,#fff8da 7%,#ef865c 9% 24%,#243735 26% 44%,#6b7469 45% 48%,#1b2d31 49%);border-top:2px solid #8bb18c;margin-right:5px}.deck{background:#fff9d8;box-shadow:3px 4px #243735;border:2px solid #243735;padding:10px;border-radius:10px;max-width:265px;margin-bottom:8px}.player>button{display:block;margin-left:auto}.go{animation:spin 1.8s infinite steps(12)}.player i{position:absolute;right:5px;animation:notes 1.2s infinite steps(6)}@keyframes spin{to{transform:rotate(360deg)}}@keyframes notes{to{transform:translate(-14px,-34px);opacity:0}}`}</style>
       <audio
         ref={audioRef}
-        preload="none"
+        preload="auto"
         onEnded={() => play(index + 1)}
         loop={repeat}
         onError={() => {
@@ -524,10 +676,14 @@ export function Player() {
             disabled={!list.length}
             onClick={() => {
               if (on) {
+                userPausedRef.current = true;
                 tokenRef.current++;
                 audioRef.current?.pause();
                 setOn(false);
-              } else play(index, true);
+              } else {
+                userPausedRef.current = false;
+                play(index, true);
+              }
             }}
           >
             {on ? "暂停" : "播放"}

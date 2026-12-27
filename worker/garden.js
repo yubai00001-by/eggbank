@@ -82,7 +82,7 @@ from dedup d where n=1`),
       )
       .bind(uid, JSON.stringify(ids)),
     db.prepare(
-      `select p.title,p.current_count total,p.key_count eggs,p.max_participants cap,coalesce(p.closed_at,p.draw_at) ends,p.status='settled' done,json_extract(p.rules_json,'$.kind') kind from pools p where ${ready} and json_extract(p.rules_json,'$.frozen') is null order by done,p.draw_at desc limit 12`,
+      `select p.title,p.current_count total,p.key_count eggs,p.max_participants cap,coalesce(p.closed_at,p.draw_at) ends,p.status='settled' done,json_extract(p.rules_json,'$.kind') kind,json_extract(p.rules_json,'$.shares') shares,json_extract(p.rules_json,'$.rawKeyCount') rawKeyCount from pools p where ${ready} and json_extract(p.rules_json,'$.frozen') is null order by done,p.draw_at desc limit 12`,
     ),
   ]);
   const entries = feed.results
@@ -153,6 +153,20 @@ export async function interact(e, s, p, b) {
       uid,
       id,
     ).run();
+  } else if (action === "del_comment") {
+    const canDel = await q(
+      "select c.id from comments c join pools p on p.id=c.pool where c.id=? and (c.uid=? or p.donor=? or ?=1)",
+      mid,
+      uid,
+      uid,
+      +!!p.admin,
+    ).first();
+    if (!canDel) fail(403, "没有删除这条留言的权限");
+    await e.DB.batch([
+      q("delete from likes where comment=?", mid),
+      q("delete from comments where id=?", mid),
+    ]);
+    return { msg: "留言已删除" };
   } else if (["pin", "hide"].includes(action)) {
     result = await q(
       `update comments set ${action === "pin" ? "pinned=1-pinned" : "hidden=1,share=0"} where id=? and hidden=0 and pool in(select id from pools where donor=? or ?=1)`,

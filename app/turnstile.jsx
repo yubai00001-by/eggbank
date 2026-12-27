@@ -1,263 +1,370 @@
 "use client";
-import React, { useEffect, useRef, useState, useCallback } from "react";
+import React, { useState, useRef, useCallback, useEffect } from "react";
 
-const SCRIPT_SRC =
-  "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-let scriptPromise = null;
+const HASH_SALT = "spirit-bank-v1::";
+const DEFAULT_PROMPT = "向右拖动滑块，对准【图案相同】的格子";
 
-function loadTurnstileScript() {
-  if (typeof window === "undefined")
-    return Promise.reject(new Error("当前环境不支持人机验证"));
-  if (window.turnstile) return Promise.resolve(window.turnstile);
-  if (scriptPromise) return scriptPromise;
-  scriptPromise = new Promise((resolve, reject) => {
-    let el = document.querySelector(`script[src="${SCRIPT_SRC}"]`);
-    const cleanupBroken = (msg) => {
-      clearTimeout(timer);
-      scriptPromise = null;
-      if (el && !window.turnstile) {
-        try {
-          el.remove();
-        } catch {}
-      }
-      reject(new Error(msg));
-    };
-    const timer = setTimeout(() => {
-      cleanupBroken("Cloudflare 验证脚本加载超时，请检查网络或代理");
-    }, 15000);
-    const done = () => {
-      clearTimeout(timer);
-      if (window.turnstile) resolve(window.turnstile);
-      else cleanupBroken("Cloudflare 验证组件未能初始化，请刷新重试");
-    };
-    const fail = () => {
-      cleanupBroken("无法加载 Cloudflare 验证脚本，请检查网络或代理设置");
-    };
-    if (el) {
-      el.addEventListener("load", done, { once: true });
-      el.addEventListener("error", fail, { once: true });
-      return;
-    }
-    el = document.createElement("script");
-    el.src = SCRIPT_SRC;
-    el.async = true;
-    el.defer = true;
-    el.onload = done;
-    el.onerror = fail;
-    document.head.appendChild(el);
-  });
-  return scriptPromise;
+function computeProof(challengeId, x, durationMs, trailLen) {
+  const payload = `${HASH_SALT}${challengeId}|${Math.round(x * 10)}|${Math.round(durationMs)}|${trailLen}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < payload.length; i++) {
+    const c = payload.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= (c + i) & 0xff;
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return (
+    h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0")
+  );
 }
 
-export function useTurnstile(siteKey) {
-  const [req, setReq] = useState(null); // { action, id }
-  const [visible, setVisible] = useState(false);
-  const [interactive, setInteractive] = useState(false);
-  const hostRef = useRef(null);
-  const widgetRef = useRef(null);
-  const deferredRef = useRef(null);
-  const timersRef = useRef({ show: null, hard: null });
+function detectAutomation() {
+  if (typeof window === "undefined") return "";
+  if (navigator.webdriver) return "webdriver";
+  if (window.__playwright || window.__pw_manual || window.__PW_inspect)
+    return "playwright";
+  if (window._phantom || window.callPhantom) return "phantom";
+  for (const k of Object.keys(window)) {
+    if (/^cdc_|^__webdriver_/.test(k)) return "selenium";
+  }
+  return "";
+}
 
-  // Quietly warm up script without rendering any visible widget on the page
-  useEffect(() => {
-    if (!siteKey) return;
-    loadTurnstileScript().catch(() => {});
-  }, [siteKey]);
+function SpiritCaptchaModal({ onSuccess, onCancel }) {
+  const [challenge, setChallenge] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [dragX, setDragX] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const [statusMsg, setStatusMsg] = useState(DEFAULT_PROMPT);
+  const [statusState, setStatusState] = useState("idle"); // idle | error | ok
+  const [stageWidth, setStageWidth] = useState(320);
 
-  const removeWidgetOnly = useCallback(() => {
-    clearTimeout(timersRef.current.show);
-    clearTimeout(timersRef.current.hard);
-    timersRef.current = { show: null, hard: null };
-    if (widgetRef.current != null && window.turnstile) {
-      try {
-        window.turnstile.remove(widgetRef.current);
-      } catch {}
+  const stageRef = useRef(null);
+  const dragXRef = useRef(0);
+  const dragStartRef = useRef(null);
+  const submittingRef = useRef(false);
+
+  const loadChallenge = useCallback(async (errHint) => {
+    setLoading(true);
+    dragXRef.current = 0;
+    setDragX(0);
+    if (errHint) {
+      setStatusState("error");
+      setStatusMsg(errHint);
+    } else {
+      setStatusState("idle");
+      setStatusMsg(DEFAULT_PROMPT);
     }
-    widgetRef.current = null;
-    if (hostRef.current) hostRef.current.innerHTML = "";
+    try {
+      const res = await fetch("/bank/captcha", {
+        method: "GET",
+        credentials: "same-origin",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "加载拼图失败");
+      setChallenge(data);
+    } catch (err) {
+      setChallenge(null);
+      setStatusState("error");
+      setStatusMsg(err?.message || "加载拼图失败，请重试");
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
-  const cleanupWidget = useCallback(() => {
-    removeWidgetOnly();
-    setVisible(false);
-    setInteractive(false);
-    setReq(null);
-  }, [removeWidgetOnly]);
+  useEffect(() => {
+    loadChallenge();
+  }, [loadChallenge]);
 
-  const settle = useCallback(
-    (ok, val) => {
-      const d = deferredRef.current;
-      deferredRef.current = null;
-      cleanupWidget();
-      if (d) ok ? d.resolve(val) : d.reject(val);
-    },
-    [cleanupWidget],
-  );
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const sync = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setStageWidth(w);
+    };
+    sync();
+    window.addEventListener("resize", sync);
+    return () => window.removeEventListener("resize", sync);
+  }, [challenge]);
 
-  const cancel = useCallback(() => {
-    const err = new Error("已取消安全验证");
-    err.cancelled = true;
-    settle(false, err);
-  }, [settle]);
+  const natW = challenge?.width || 320;
+  const natH = challenge?.height || 150;
+  const pieceSize = challenge?.piece_size || 54;
+  const scale = stageWidth / natW;
+  const maxNatX = natW - pieceSize;
+  const maxVisualTrack = Math.max(1, stageWidth - 44);
 
-  const requestToken = useCallback(
-    (action = "login") => {
-      if (!siteKey) return Promise.resolve("");
-      if (deferredRef.current) {
-        const prev = deferredRef.current;
-        deferredRef.current = null;
-        cleanupWidget();
-        const err = new Error("已切换验证请求");
-        err.cancelled = true;
-        prev.reject(err);
-      }
-      return new Promise((resolve, reject) => {
-        deferredRef.current = { resolve, reject };
-        setVisible(false);
-        setInteractive(false);
-        setReq({ action, id: Date.now() + Math.random() });
+  const finishDrag = useCallback(async () => {
+    const start = dragStartRef.current;
+    dragStartRef.current = null;
+    setDragging(false);
+    if (!start || !challenge || submittingRef.current) return;
+
+    const finalX = dragXRef.current;
+    const durationMs = Math.max(1, Math.round(performance.now() - start.startMs));
+    const trail = start.trail;
+    if (finalX < 8) {
+      dragXRef.current = 0;
+      setDragX(0);
+      return;
+    }
+
+    submittingRef.current = true;
+    setSubmitting(true);
+    setStatusState("idle");
+    setStatusMsg("正在核验轨迹…");
+    try {
+      const automation = detectAutomation();
+      const proof = computeProof(
+        challenge.challenge_id,
+        finalX,
+        durationMs,
+        trail.length,
+      );
+      const res = await fetch("/bank/captcha/verify", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "content-type": "application/json",
+          "x-bank": "1",
+        },
+        body: JSON.stringify({
+          challenge_id: challenge.challenge_id,
+          x: finalX,
+          duration_ms: durationMs,
+          trail,
+          trusted: start.trusted,
+          webdriver: !!navigator.webdriver,
+          automation,
+          proof,
+        }),
       });
-    },
-    [siteKey, cleanupWidget],
-  );
-
-  // Full cleanup on unmount
-  useEffect(() => {
-    return () => {
-      removeWidgetOnly();
-      const d = deferredRef.current;
-      deferredRef.current = null;
-      if (d) {
-        const err = new Error("验证已取消");
-        err.cancelled = true;
-        d.reject(err);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.verified && data.pass_token) {
+        setStatusState("ok");
+        setStatusMsg("验证通过！");
+        setTimeout(() => onSuccess(data.pass_token), 220);
+      } else {
+        const msg = data.message || data.error || "未对准，请重试";
+        setTimeout(() => loadChallenge(msg), 320);
       }
+    } catch {
+      setTimeout(() => loadChallenge("网络波动，请重试"), 320);
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  }, [challenge, loadChallenge, onSuccess]);
+
+  const onPointerDown = (ev) => {
+    if (loading || submitting || !challenge) return;
+    ev.preventDefault();
+    ev.currentTarget.setPointerCapture?.(ev.pointerId);
+    const now = performance.now();
+    dragStartRef.current = {
+      clientX: ev.clientX,
+      startMs: now,
+      trusted: ev.isTrusted !== false,
+      trail: [{ x: 0, y: Math.round(ev.clientY), t: 0 }],
     };
-  }, [removeWidgetOnly]);
+    setDragging(true);
+    setStatusState("idle");
+    setStatusMsg("拖动滑块对准上方相同图案…");
+  };
 
-  useEffect(() => {
-    if (!req || !siteKey) return;
-    let alive = true;
+  const onPointerMove = (ev) => {
+    const start = dragStartRef.current;
+    if (!start) return;
+    const dxVisual = ev.clientX - start.clientX;
+    const ratio = Math.max(0, Math.min(1, dxVisual / maxVisualTrack));
+    const natX = Math.round(ratio * maxNatX * 10) / 10;
+    dragXRef.current = natX;
+    setDragX(natX);
+    if (start.trail.length < 360) {
+      start.trail.push({
+        x: natX,
+        y: Math.round(ev.clientY),
+        t: Math.round(performance.now() - start.startMs),
+      });
+    }
+  };
 
-    // On-demand render: uses default execution:"render" + appearance:"always" inside
-    // our hidden-for-1.2s modal to avoid Turnstile's mobile execute+interaction-only stall.
-    timersRef.current.show = setTimeout(() => {
-      if (alive && deferredRef.current) setVisible(true);
-    }, 1200);
+  const thumbLeft = (dragX / Math.max(1, maxNatX)) * maxVisualTrack;
+  const pieceLeft = dragX * scale;
 
-    timersRef.current.hard = setTimeout(() => {
-      if (alive && deferredRef.current)
-        settle(false, new Error("安全验证超时，请检查网络或代理后重试"));
-    }, 60000);
-
-    (async () => {
-      try {
-        const ts = await loadTurnstileScript();
-        if (!alive || !deferredRef.current || !hostRef.current) return;
-        hostRef.current.innerHTML = "";
-        const compact =
-          typeof window !== "undefined" && window.innerWidth < 340;
-        const wid = ts.render(hostRef.current, {
-          sitekey: siteKey,
-          action: req.action,
-          execution: "render",
-          appearance: "always",
-          size: compact ? "compact" : "normal",
-          theme: "light",
-          "before-interactive-callback": () => {
-            if (!alive) return;
-            setInteractive(true);
-            setVisible(true);
-            clearTimeout(timersRef.current.hard);
-            timersRef.current.hard = setTimeout(() => {
-              if (alive && deferredRef.current)
-                settle(false, new Error("安全验证已超时，请重试"));
-            }, 90000);
-          },
-          "after-interactive-callback": () => {
-            if (!alive) return;
-            setInteractive(false);
-          },
-          callback: (token) => {
-            if (!alive) return;
-            settle(true, token);
-          },
-          "expired-callback": () => {
-            if (!alive) return;
-            settle(false, new Error("人机验证已过期，请重试"));
-          },
-          "timeout-callback": () => {
-            if (!alive) return;
-            settle(false, new Error("人机验证超时，请重试"));
-          },
-          "error-callback": () => {
-            if (!alive) return;
-            settle(
-              false,
-              new Error("Cloudflare 安全验证失败，请稍后重试或切换代理节点"),
-            );
-          },
-        });
-        if (wid == null) {
-          throw new Error("Cloudflare 验证组件渲染失败，请重试");
-        }
-        widgetRef.current = wid;
-      } catch (e) {
-        if (alive) settle(false, e);
-      }
-    })();
-
-    return () => {
-      alive = false;
-      removeWidgetOnly();
-    };
-  }, [req, siteKey, settle, removeWidgetOnly]);
-
-  useEffect(() => {
-    if (!visible) return;
-    const onKey = (ev) => {
-      if (ev.key === "Escape") cancel();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [visible, cancel]);
-
-  const modal = req ? (
-    <div
-      className={"cf-overlay" + (visible ? " show" : "")}
-      role={visible ? "dialog" : undefined}
-      aria-modal={visible ? "true" : undefined}
-      aria-hidden={!visible}
-      onClick={(ev) => {
-        if (visible && ev.target === ev.currentTarget) cancel();
-      }}
-    >
-      <div className="cf-card">
-        <h3>安全验证</h3>
-        <p className="modal-desc">
-          {interactive
-            ? "请完成下方 Cloudflare 确认，通过后将自动继续。"
-            : "正在完成安全校验，通过后将自动继续…"}
-        </p>
-        <div className="cf-slot" ref={hostRef} />
-        <div className="cf-actions">
+  return (
+    <div className="modal-backdrop" onClick={onCancel}>
+      <div
+        className="modal-box spirit-box"
+        data-state={statusState}
+        role="dialog"
+        aria-modal="true"
+        onClick={(ev) => ev.stopPropagation()}
+      >
+        <style>{`
+          .spirit-box{width:min(100%,380px);padding:16px}
+          .spirit-box[data-state='error']{border-color:#c84333;animation:spShake .26s linear}
+          .spirit-box[data-state='ok']{border-color:#216453}
+          @keyframes spShake{25%{transform:translateX(-4px)}75%{transform:translateX(4px)}}
+          .spirit-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+          .spirit-head h3{margin:0;font-size:17px}
+          .spirit-stage{position:relative;width:100%;aspect-ratio:320 / 150;overflow:hidden;border:2px solid #193b34;border-radius:10px;background:#eaf5df;user-select:none}
+          .spirit-bg{display:block;width:100%;height:100%;pointer-events:none}
+          .spirit-piece{position:absolute;left:0;pointer-events:none;filter:drop-shadow(1px 3px 3px rgba(25,59,52,.45));will-change:left}
+          .spirit-refresh{position:absolute;top:6px;right:6px;margin:0;min-height:28px;padding:2px 8px;font-size:13px;background:#fffef7;border-radius:7px}
+          .spirit-track{position:relative;height:42px;margin-top:12px;border:2px solid #193b34;border-radius:10px;background:#f3f2dc;display:flex;align-items:center;justify-content:center;overflow:hidden;user-select:none;touch-action:none}
+          .spirit-fill{position:absolute;left:0;top:0;bottom:0;background:#c9efd7;pointer-events:none}
+          .spirit-tip{position:relative;z-index:1;padding:0 12px 0 48px;font-size:13px;font-weight:700;color:#283e35;pointer-events:none;text-align:center}
+          .spirit-tip.err{color:#b13222}
+          .spirit-tip.ok{color:#154a36}
+          .spirit-thumb{position:absolute;left:0;top:0;z-index:2;width:44px;height:38px;margin:0;min-height:38px;padding:0;border:none;border-right:2px solid #193b34;border-radius:8px 0 0 8px;background:#ffd968;color:#193b34;font-size:18px;font-weight:900;box-shadow:none;cursor:grab;touch-action:none}
+          .spirit-thumb:active{cursor:grabbing;transform:none}
+          .spirit-foot{display:flex;justify-content:space-between;align-items:center;margin-top:10px}
+        `}</style>
+        <div className="spirit-head">
+          <h3>安全验证 · 田野拼图</h3>
           <button
             type="button"
             className="lite"
-            tabIndex={visible ? 0 : -1}
-            onClick={cancel}
+            style={{ margin: 0, minHeight: 30, padding: "2px 10px", fontSize: 13 }}
+            onClick={onCancel}
           >
             取消
           </button>
         </div>
+
+        <div className="spirit-stage" ref={stageRef}>
+          {loading ? (
+            <div
+              style={{
+                width: "100%",
+                height: "100%",
+                display: "grid",
+                placeItems: "center",
+                color: "#476658",
+                fontSize: 14,
+              }}
+            >
+              正在生成拼图…
+            </div>
+          ) : (
+            challenge && (
+              <>
+                <img
+                  className="spirit-bg"
+                  src={challenge.bg_url}
+                  alt="拼图背景"
+                  draggable={false}
+                />
+                <img
+                  className="spirit-piece"
+                  src={challenge.piece_url}
+                  alt="拼图块"
+                  draggable={false}
+                  style={{
+                    top: challenge.piece_y * scale,
+                    left: pieceLeft,
+                    width: pieceSize * scale,
+                    height: pieceSize * scale,
+                  }}
+                />
+              </>
+            )
+          )}
+          <button
+            type="button"
+            className="spirit-refresh"
+            disabled={loading || submitting}
+            onClick={() => loadChallenge()}
+            title="换一张拼图"
+          >
+            ↻ 换一张
+          </button>
+        </div>
+
+        <div className="spirit-track">
+          <div
+            className="spirit-fill"
+            style={{ width: thumbLeft + 22 }}
+          />
+          <span
+            className={
+              "spirit-tip" +
+              (statusState === "error"
+                ? " err"
+                : statusState === "ok"
+                  ? " ok"
+                  : "")
+            }
+          >
+            {statusMsg}
+          </span>
+          <button
+            type="button"
+            className="spirit-thumb"
+            disabled={loading || submitting || !challenge}
+            style={{ transform: `translateX(${thumbLeft}px)` }}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={finishDrag}
+            onPointerCancel={finishDrag}
+            aria-label="向右拖动完成拼图"
+          >
+            {statusState === "ok" ? "✓" : "→"}
+          </button>
+        </div>
+
+        <div className="spirit-foot">
+          <small>田野安全验证 · 滑动即通过</small>
+          <small>{dragging ? "松手提交" : "拖入相同图案"}</small>
+        </div>
       </div>
     </div>
+  );
+}
+
+export function useTurnstile(siteKey) {
+  const [active, setActive] = useState(false);
+  const resolverRef = useRef(null);
+
+  const close = useCallback(() => {
+    setActive(false);
+    const r = resolverRef.current;
+    resolverRef.current = null;
+    if (r) r.reject(new Error("已取消安全验证"));
+  }, []);
+
+  const handleSuccess = useCallback((token) => {
+    setActive(false);
+    const r = resolverRef.current;
+    resolverRef.current = null;
+    if (r) r.resolve(token);
+  }, []);
+
+  const requestToken = useCallback(() => {
+    if (!siteKey) return Promise.resolve("");
+    return new Promise((resolve, reject) => {
+      if (resolverRef.current) {
+        resolverRef.current.reject(new Error("已取消上一次验证"));
+      }
+      resolverRef.current = { resolve, reject };
+      setActive(true);
+    });
+  }, [siteKey]);
+
+  const modal = active ? (
+    <SpiritCaptchaModal onSuccess={handleSuccess} onCancel={close} />
   ) : null;
 
   return {
     requestToken,
+    verifying: active,
+    turnstileVisible: active,
     turnstileModal: modal,
-    verifying: !!req,
-    turnstileVisible: visible,
+    modal,
   };
 }

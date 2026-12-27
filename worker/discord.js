@@ -18,7 +18,7 @@ export async function discord(
     const r = await send("https://discord.com/api/v10/" + path, {
       ...init,
       signal: AbortSignal.timeout(5000),
-      redirect: "error",
+      redirect: "manual",
     });
     if (r.status === 429) {
       const a = await r.json().catch(() => ({}));

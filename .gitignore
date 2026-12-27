@@ -7,3 +7,12 @@ dist
 node_modules
 *.log
 .phone
+
+# Local VPS data, backups, and BGM audio (never commit)
+data/
+data.bak-*/
+custom-bak-*/
+bgm/
+bgm-orig/
+*.bak
+next-env.d.ts

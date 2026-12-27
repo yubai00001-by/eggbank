@@ -322,19 +322,146 @@ async function publishTea(e, ops, id, donor, n, meta, teaMin = 300) {
     q(guard("changes()=" + n)),
   );
 }
-async function donate(e, s, b, profile, cfg, isAdmin = false) {
+async function verifyKeys(baseUrl, codes) {
+  const rawUrl = txt(baseUrl, 512).replace(/\/+$/, "");
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    fail(400, "请先填写有效的 HTTPS 接口地址");
+  }
+  if (
+    parsedUrl.protocol !== "https:" ||
+    parsedUrl.username ||
+    parsedUrl.password
+  )
+    fail(400, "接口地址必须为 HTTPS 且不能包含凭据");
+  const host = parsedUrl.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    /^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?$)/.test(
+      host,
+    )
+  )
+    fail(400, "禁止使用内网或本机接口地址");
+  const hasV1 = /\/v\d+$/i.test(parsedUrl.pathname.replace(/\/+$/, ""));
+  const primaryUrl = hasV1 ? rawUrl + "/models" : rawUrl + "/v1/models";
+  const fallbackUrl = hasV1 ? null : rawUrl + "/models";
+  const mask = (k) =>
+    k.length <= 10 ? k.slice(0, 3) + "***" : k.slice(0, 6) + "..." + k.slice(-4);
+  const probeOne = async (code, idx) => {
+    const tryFetch = async (target) =>
+      fetch(target, {
+        method: "GET",
+        headers: {
+          Authorization: "Bearer " + code,
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(8000),
+        redirect: "manual",
+      });
+    try {
+      let res = await tryFetch(primaryUrl);
+      if (res.status === 404 && fallbackUrl) {
+        res = await tryFetch(fallbackUrl);
+      }
+      if (!res.ok) {
+        return {
+          index: idx,
+          masked: mask(code),
+          ok: false,
+          error:
+            res.status === 401 || res.status === 403
+              ? "Key 无效或无权限 (" + res.status + ")"
+              : "接口返回异常 (" + res.status + ")",
+        };
+      }
+      const json = await res.json().catch(() => null);
+      const arr = Array.isArray(json?.data)
+        ? json.data
+        : Array.isArray(json?.models)
+          ? json.models
+          : null;
+      if (!arr) {
+        return {
+          index: idx,
+          masked: mask(code),
+          ok: false,
+          error: "接口未返回有效模型列表",
+        };
+      }
+      return { index: idx, masked: mask(code), ok: true };
+    } catch (err) {
+      return {
+        index: idx,
+        masked: mask(code),
+        ok: false,
+        error: err?.name === "TimeoutError" ? "请求超时" : "网络请求失败",
+      };
+    }
+  };
+  const failed = [];
+  for (let i = 0; i < codes.length; i += 10) {
+    const batch = codes.slice(i, i + 10);
+    const res = await Promise.all(batch.map((c, j) => probeOne(c, i + j)));
+    for (const r of res) if (!r.ok) failed.push(r);
+  }
+  if (failed.length) {
+    const detail = failed
+      .slice(0, 5)
+      .map((f) => "第 " + (f.index + 1) + " 枚(" + f.masked + "): " + f.error)
+      .join("；");
+    fail(
+      400,
+      "Key 自动检测未通过（" +
+        failed.length +
+        "/" +
+        codes.length +
+        " 枚不可用）：" +
+        detail +
+        (failed.length > 5 ? " 等" : ""),
+    );
+  }
+}
+async function donate(e, s, b, profile, cfg, isAdmin = false, local = false) {
   const q = sql(e),
     uid = s.uid;
-  const title =
-      txt(b.title, 60) ||
-      { tea: "茶叶蛋共享池", flash: "闪电池", normal: "常规池" }[b.kind] ||
-      "常规池",
+  const rawItems = Array.isArray(b.modelItems)
+    ? b.modelItems
+        .map((x) => ({
+          model: txt(x?.model, 24),
+          usage: txt(x?.usage, 24),
+        }))
+        .filter((x) => x.model)
+        .slice(0, 6)
+    : [];
+  const modelItems = rawItems.length
+    ? rawItems
+    : (Array.isArray(b.modelTags)
+        ? b.modelTags
+        : txt(b.models, 200).split(/[,，、/]+/)
+      )
+        .map((x) => ({ model: txt(x, 24), usage: txt(b.usageCount, 24) }))
+        .filter((x) => x.model)
+        .slice(0, 6);
+  const expireLabel = txt(b.expireLabel, 32);
+  if (!modelItems.length || modelItems.some((x) => !x.usage) || !expireLabel)
+    fail(400, "请为每个已选模型填写可用次数，并选择到期时间");
+  const baseTitle =
+    txt(b.title, 30) ||
+    { tea: "茶叶蛋共享池", flash: "闪电池", normal: "常规池" }[b.kind] ||
+    "常规池";
+  const itemSummary = modelItems.map((x) => x.model + " " + x.usage).join(" / ");
+  const title = txt(baseTitle + " · " + itemSummary + " · " + expireLabel, 130),
     reuse = Array.isArray(b.reuse) ? b.reuse : [],
     codes = txt(b.codes, 120000)
       .split(/\r?\n/)
       .map((x) => x.trim())
       .filter(Boolean);
-  const k = reuse.length + codes.length;
+  const shares = bounded(Number(b.shares) || 1, 1, 100);
+  const k = reuse.length + codes.length * shares;
   if (
     !title ||
     !k ||
@@ -366,7 +493,7 @@ async function donate(e, s, b, profile, cfg, isAdmin = false) {
   const count = b.fixed
     ? bounded(b.fixed, k, 5000)
     : Math.min(5000, k * mult);
-  const direct = (!!profile?.trusted || isAdmin) && !!b.direct;
+  const direct = kind === "tea";
   const nowMs = Date.now();
   const rawWhen = b.when ? Number(b.when) : 0;
   if (rawWhen && (!Number.isFinite(rawWhen) || rawWhen > nowMs + 30 * 86400000))
@@ -384,6 +511,11 @@ async function donate(e, s, b, profile, cfg, isAdmin = false) {
       : null;
   const publicProfile = identity ? JSON.parse(identity) : null;
   const meta = {
+    baseTitle,
+    modelItems,
+    expireLabel,
+    shares,
+    rawKeyCount: codes.length,
     named: !!(
       publicProfile?.name ||
       (b.privacy === "named" && txt(b.alias, 24))
@@ -417,8 +549,19 @@ async function donate(e, s, b, profile, cfg, isAdmin = false) {
   if (codes.length && !info.baseUrl) fail(400, "请为新 Key 填写接口地址");
   if (!codes.length && Object.keys(info).length)
     fail(400, "库存保留原配置，请清空新 Key 的说明");
+  if (codes.length && !local) await verifyKeys(info.baseUrl, codes);
+  const expanded = [];
+  for (const c of codes) {
+    const packed = pack(c, info);
+    for (let si = 0; si < shares; si++) {
+      expanded.push({
+        packed,
+        salt: si === 0 ? "" : "share:" + si + ":" + nonce(8),
+      });
+    }
+  }
   const all = await Promise.all(
-    codes.map((c) => wrap(e, nonce(), uid, pack(c, info))),
+    expanded.map((x) => wrap(e, nonce(), uid, x.packed, x.salt)),
   );
   const parts = bounded(b.parts || 1, 1, Math.min(10, k));
   const ops = [];
@@ -485,7 +628,7 @@ async function donate(e, s, b, profile, cfg, isAdmin = false) {
       fail(409, "Key 重复、库存已用或场次有变，请刷新核对");
     throw err;
   }
-  return { msg: direct ? "已发布，按排期开放" : "已提交审核" };
+  return { msg: direct ? "已验证通过并直接放出" : "已存入鸡蛋留存处，等待管理员手动放出" };
 }
 export async function business(e, s, p, b, local, r) {
   const q = sql(e),
@@ -678,12 +821,38 @@ export async function business(e, s, p, b, local, r) {
       p.claimOnly ? "claim" : b.mine ? "mine" : "all",
       bounded(b.page || 0, 0, 10000) * 50,
     ).all();
-    const inventory = (
+    const invRows = (
       await q(
-        "select id from vault where donor=? and pool is null limit 500",
+        "select * from vault where donor=? and pool is null limit 500",
         uid,
       ).all()
-    ).results.map((x) => x.id);
+    ).results;
+    const maskInv = (k) =>
+      k.length <= 10 ? k.slice(0, 3) + "***" : k.slice(0, 6) + "..." + k.slice(-4);
+    const inventory = await Promise.all(
+      invRows.map(async (row) => {
+        try {
+          const { plain, info } = unpack(await unwrap(e, row));
+          return {
+            id: row.id,
+            masked: maskInv(plain),
+            baseUrl: info?.baseUrl || "",
+            models: info?.models || "",
+            validity: info?.validity || "",
+            instructions: info?.instructions || "",
+          };
+        } catch {
+          return {
+            id: row.id,
+            masked: "无法解析",
+            baseUrl: "",
+            models: "",
+            validity: "",
+            instructions: "",
+          };
+        }
+      }),
+    );
     const reviews = staff
       ? (
           await e.DB.prepare(
@@ -782,7 +951,7 @@ export async function business(e, s, p, b, local, r) {
       (key === "builders" &&
         p.admin &&
         val.length <= 600 &&
-        !/https?:|@|\d{12}/i.test(val)) ||
+        !/https?:|\d{12}/i.test(val)) ||
         (key === "cooldown" && p.admin && bounded(+val, 0, 1440)) ||
         (["visibility", "stop"].includes(key) && ["0", "1"].includes(val)) ||
         (key === "playlist" &&
@@ -793,6 +962,39 @@ export async function business(e, s, p, b, local, r) {
       q("insert or replace into settings values(?,?)", key, val),
       audit(q, uid, action, key),
     ]);
+  } else if (action === "delete_inventory") {
+    requireOk(p.admin || p.donor, "无权操作库存");
+    const ids = Array.isArray(b.ids)
+      ? b.ids.map((x) => txt(x, 100)).filter(Boolean).slice(0, 500)
+      : id
+        ? [id]
+        : [];
+    requireOk(ids.length > 0, "请选择要删除的库存");
+    const ops = ids.map((vid) =>
+      q("delete from vault where id=? and donor=? and pool is null", vid, uid),
+    );
+    ops.push(audit(q, uid, "delete_inventory", ids.length === 1 ? ids[0] : "batch:" + ids.length));
+    await e.DB.batch(ops);
+    return { msg: "已删除 " + ids.length + " 枚库存" };
+  } else if (action === "delete") {
+    requireOk(p.admin && id, "仅管理员可删除场次");
+    const exists = await q("select 1 from pools where id=?", id).first();
+    requireOk(exists, "场次不存在或已删除");
+    await e.DB.batch([
+      q("delete from likes where comment in (select id from comments where pool=?)", id),
+      q("delete from comments where pool=?", id),
+      q("delete from allocations where pool=?", id),
+      q("delete from reviews where pool=?", id),
+      q("delete from wins where pool=?", id),
+      q("delete from signals where pool=?", id),
+      q("delete from vault where pool=?", id),
+      q("delete from tickets where pool=?", id),
+      q("delete from notices where id like '%:'||?", id),
+      q("delete from events where target=? and kind<>'identity'", id),
+      q("delete from pools where id=?", id),
+      audit(q, uid, "delete", id),
+    ]);
+    return { msg: "场次已彻底删除" };
   } else if (action === "trust") {
     requireOk(p.admin && id);
     await e.DB.batch([
@@ -816,13 +1018,13 @@ export async function business(e, s, p, b, local, r) {
         .some((x) => x.trim() && !x.trim().startsWith("TEST-"))
     )
       fail(400, "验收只接受 TEST- 开头的测试码");
-    requireOk(p.donor);
+    requireOk(p.donor || p.admin, "需持有投蛋身份组或管理员权限");
     if (
       b.reuse &&
       (!Array.isArray(b.reuse) || b.reuse.some((x) => typeof x !== "string"))
     )
       fail(400, "库存格式错误");
-    return donate(e, s, b, profile, cfg, !!p.admin);
+    return donate(e, s, b, profile, cfg, !!p.admin, local);
   } else if (action === "join") {
     requireOk(p.member, "需持有能工智人身份组");
     const ip = r.headers.get("cf-connecting-ip") || uid;
@@ -937,7 +1139,7 @@ export async function business(e, s, p, b, local, r) {
       a.duration_preset === "slow" &&
       a.status === "review"
     ) {
-      requireOk(staff && a.donor !== uid, "不能自审");
+      requireOk(staff || a.donor === uid, "仅管理员或投蛋人可放出");
       const ops = [audit(q, uid, action, id)];
       await publishTea(
         e,
@@ -1005,7 +1207,7 @@ export async function business(e, s, p, b, local, r) {
         "已封盘",
       );
       if (action === "approve") {
-        requireOk(staff && uid !== a.donor && state === "review", "不能自审");
+        requireOk((staff || a.donor === uid) && state === "review", "仅管理员或投蛋人可手动放出留存场次");
         const dur = end - start;
         const reqWhen = b.when ? Number(b.when) : 0;
         if (reqWhen && (!Number.isFinite(reqWhen) || reqWhen > now + 30 * 86400000))

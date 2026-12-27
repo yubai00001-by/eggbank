@@ -1,3 +1,4 @@
+import { issueCaptcha, verifyCaptcha, consumeCaptchaToken } from "./captcha.js";
 import { garden, interact } from "./garden.js";
 import { business } from "./rounds.js";
 import { nonce, tag, seal, open, sign, verify } from "./crypto.js";
@@ -29,8 +30,8 @@ const set = (key, v, max, local) =>
   max +
   (local ? "" : "; Secure");
 
-const SESSION_TTL_MS = 28800 * 1000;
-const IDLE_TTL_MS = 7200 * 1000;
+const SESSION_TTL_MS = 432000 * 1000;
+const IDLE_TTL_MS = 432000 * 1000;
 const HUMAN_WINDOW_MS = 3600 * 1000;
 
 const PRIVILEGED_ACTIONS = new Set([
@@ -50,9 +51,12 @@ const PRIVILEGED_ACTIONS = new Set([
   "kick",
   "admin_data",
   "clear_notices",
+  "delete",
+  "delete_inventory",
   "hold",
   "release",
   "brand",
+          "del_comment",
   "profile",
 ]);
 
@@ -84,28 +88,8 @@ async function readJson(r) {
   return b;
 }
 
-async function verifyTurnstile(e, challenge, hostname, expectedAction, send) {
-  const tokenStr = typeof challenge === "string" ? challenge.trim() : "";
-  if (!tokenStr) return false;
-  try {
-    const res = await send(
-      "https://challenges.cloudflare.com/turnstile/v0/siteverify",
-      {
-        method: "POST",
-        redirect: "error",
-        signal: AbortSignal.timeout(5000),
-        body: new URLSearchParams({
-          secret: e.TURNSTILE_SECRET,
-          response: tokenStr,
-        }),
-      },
-    );
-    if (!res.ok) return false;
-    const v = await res.json();
-    return !!(v.success && v.hostname === hostname && v.action === expectedAction);
-  } catch {
-    return false;
-  }
+async function verifyTurnstile(e, challenge, subject) {
+  return consumeCaptchaToken(e, subject || "global", challenge);
 }
 
 async function needsSmartJoinVerify(e, s, r) {
@@ -157,7 +141,7 @@ export async function issue(e, id, roles, t, local = false) {
     fail(403, "请先在社区取得基础认证后投蛋，或获得「能工智人」后参加抽奖。");
   const sid = nonce(),
     now = Date.now(),
-    ttl = allowed ? 28800 : 600;
+    ttl = allowed ? 432000 : 600;
   const signed = await sign(e, sid);
   const ops = [];
   if (allowed)
@@ -343,8 +327,6 @@ export async function api(r, e, local = false, send = fetch) {
           "REQUIRED_GUILD_ID",
           "REQUIRED_ROLE_IDS",
           "DONOR_ROLE_IDS",
-          "TURNSTILE_SECRET",
-          "TURNSTILE_SITE_KEY",
           "RISK_HMAC_SECRET",
           "SESSION_SIGNING_SECRET",
           "SESSION_ENCRYPTION_SECRET",
@@ -379,16 +361,26 @@ export async function api(r, e, local = false, send = fetch) {
       }
       return reply(await garden(e));
     }
+    if (path === "captcha" && r.method === "GET") {
+      if (!local) await rate(e, r, "captcha");
+      const subject = r.headers.get("CF-Connecting-IP") || "dev";
+      return reply(issueCaptcha(subject));
+    }
+    if (path === "captcha/verify" && post) {
+      if (!local) await rate(e, r, "captcha_v");
+      const subject = r.headers.get("CF-Connecting-IP") || "dev";
+      return reply(await verifyCaptcha(e, subject, await readJson(r)));
+    }
     if (path === "config")
       return reply({
         local,
-        site: local ? "" : e.TURNSTILE_SITE_KEY,
+        site: local ? "" : "spirit",
         roundVerify: local ? [] : roundVerifyActions(e),
       });
     if (path === "boot" && r.method === "GET") {
       const config = {
         local,
-        site: local ? "" : e.TURNSTILE_SITE_KEY,
+        site: local ? "" : "spirit",
         roundVerify: local ? [] : roundVerifyActions(e),
       };
       let s = null;
@@ -489,7 +481,7 @@ export async function api(r, e, local = false, send = fetch) {
     if (path === "start" && post && !local) {
       await rate(e, r, "start");
       const { challenge } = await readJson(r);
-      if (!(await verifyTurnstile(e, challenge, u.hostname, "login", send)))
+      if (!(await verifyTurnstile(e, challenge, r.headers.get("CF-Connecting-IP") || "dev")))
         fail(403, "请重新完成人机验证");
       const state = nonce(),
         binding = nonce();
@@ -606,7 +598,7 @@ export async function api(r, e, local = false, send = fetch) {
               403,
             );
           }
-          if (!(await verifyTurnstile(e, b.challenge, u.hostname, "bank", send)))
+          if (!(await verifyTurnstile(e, b.challenge, r.headers.get("CF-Connecting-IP") || "dev")))
             fail(403, "请重新完成人机验证");
           if (action === "join") {
             await q(

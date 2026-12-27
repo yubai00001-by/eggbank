@@ -18,12 +18,13 @@ export function permissions(e, id, roles) {
       .map((x) => x.trim())
       .some((x) => x && input.includes(x));
   const donor = has(e.DONOR_ROLE_IDS, roles),
-    member = has(e.REQUIRED_ROLE_IDS, roles);
+    member = has(e.REQUIRED_ROLE_IDS, roles),
+    isAdmin = has(e.ADMIN_DISCORD_IDS, [id]);
   return {
     member,
-    donor,
-    admin: (member || donor) && has(e.ADMIN_DISCORD_IDS, [id]),
-    sponsor: (member || donor) && has(e.SPONSOR_DISCORD_IDS, [id]),
+    donor: donor || isAdmin,
+    admin: isAdmin,
+    sponsor: (member || donor || isAdmin) && has(e.SPONSOR_DISCORD_IDS, [id]),
   };
 }
 export const canJoin = (user, donor) => user.member && user.uid !== donor;
@@ -43,7 +44,7 @@ export async function alert(e, type, send = fetch) {
   return (
     await send(url, {
       method: "POST",
-      redirect: "error",
+      redirect: "manual",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         content: "激荡银行 · " + labels[type] + "，请到管理台核对。",
