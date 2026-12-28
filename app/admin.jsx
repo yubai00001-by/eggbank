@@ -21,6 +21,15 @@ const EVENT_LABELS = {
   appeal: "提交复核",
   release: "风控放行",
   clear_notices: "清理告警",
+  suggest_done: "处理反馈",
+  suggest_del: "删除反馈",
+};
+
+const SUGGEST_CAT_LABELS = {
+  bug: "Bug 反馈",
+  feature: "功能建议",
+  rule: "规则建议",
+  other: "其他",
 };
 
 const NOTICE_LABELS = {
@@ -94,6 +103,10 @@ export function AdminOverview({
           <b>{ov.unreadNotices ?? 0}</b>
           <span>未处理告警</span>
         </div>
+        <div className={"stat-box" + (ov.openSuggestions ? " warn" : "")}>
+          <b>{ov.openSuggestions ?? 0}</b>
+          <span>待处理反馈</span>
+        </div>
       </div>
 
       {notices.length > 0 && (
@@ -138,6 +151,133 @@ export function AdminOverview({
             ))}
           </div>
         </details>
+      )}
+    </article>
+  );
+}
+
+export function AdminSuggestions({
+  suggestions = [],
+  pendingKey,
+  run,
+  askConfirm,
+  onChanged,
+}) {
+  const [filter, setFilter] = useState("open");
+  const openCount = suggestions.filter((s) => s.status !== "done").length;
+  const doneCount = suggestions.length - openCount;
+  const visible =
+    filter === "all"
+      ? suggestions
+      : suggestions.filter((s) =>
+          filter === "open" ? s.status !== "done" : s.status === "done",
+        );
+
+  return (
+    <article>
+      <h2>成员意见反馈 · {suggestions.length}</h2>
+      <div className="filters">
+        {[
+          ["open", `待处理 (${openCount})`],
+          ["done", `已处理 (${doneCount})`],
+          ["all", `全部 (${suggestions.length})`],
+        ].map(([k, label]) => (
+          <button
+            type="button"
+            key={k}
+            className={filter === k ? "on" : "lite"}
+            onClick={() => setFilter(k)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {!visible.length ? (
+        <p className="muted">
+          {filter === "open"
+            ? "当前没有待处理的意见反馈。"
+            : "该筛选下暂无意见反馈。"}
+        </p>
+      ) : (
+        <div className="admin-list">
+          {visible.map((s) => {
+            const isDone = s.status === "done";
+            return (
+              <div key={s.id} className="admin-item">
+                <div className="row">
+                  <small>
+                    <b>{s.authorName}</b>（UID: {s.uid}）· {fmtShort(s.at)}
+                  </small>
+                  <div>
+                    <span className="chip badge-wait">
+                      {SUGGEST_CAT_LABELS[s.cat] || "其他"}
+                    </span>{" "}
+                    <span
+                      className={
+                        "chip " + (isDone ? "badge-done" : "badge-open")
+                      }
+                    >
+                      {isDone ? "已处理" : "待处理"}
+                    </span>
+                  </div>
+                </div>
+                <p style={{ margin: "6px 0", whiteSpace: "pre-wrap" }}>
+                  {s.body}
+                </p>
+                <div>
+                  <button
+                    type="button"
+                    className={isDone ? "lite" : "on"}
+                    style={{
+                      minHeight: 32,
+                      padding: "4px 10px",
+                      fontSize: 13,
+                    }}
+                    disabled={pendingKey === "suggest_done:" + s.id}
+                    onClick={async () => {
+                      const ok = await run(
+                        "suggest_done",
+                        { id: s.id, done: !isDone },
+                        "suggest_done:" + s.id,
+                      );
+                      if (ok) onChanged?.();
+                    }}
+                  >
+                    {isDone ? "重新打开" : "标记已处理"}
+                  </button>
+                  <button
+                    type="button"
+                    className="danger"
+                    style={{
+                      minHeight: 32,
+                      padding: "4px 10px",
+                      fontSize: 13,
+                    }}
+                    disabled={pendingKey === "suggest_del:" + s.id}
+                    onClick={() =>
+                      askConfirm({
+                        title: "删除这条反馈？",
+                        message: "删除后不可恢复。",
+                        confirmLabel: "确认删除",
+                        danger: true,
+                        onConfirm: async () => {
+                          const ok = await run(
+                            "suggest_del",
+                            { id: s.id },
+                            "suggest_del:" + s.id,
+                          );
+                          if (ok) onChanged?.();
+                        },
+                      })
+                    }
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       )}
     </article>
   );
@@ -359,7 +499,7 @@ export function AdminRulesForm({ rules, saving, onSave }) {
     dailyLimit: String(r?.dailyLimit ?? 2),
     cooldown: String(r?.cooldown ?? 60),
     shortFullAction: r?.shortFullAction === "draw" ? "draw" : "lock",
-    poolMutex: r?.poolMutex !== false,
+    poolMutex: r?.poolMutex === true,
     flashMin: String(r?.flashMin ?? 1),
     normalMin: String(r?.normalMin ?? 3),
     shortMult: String(r?.shortMult ?? 5),

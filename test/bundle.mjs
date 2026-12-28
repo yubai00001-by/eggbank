@@ -107,6 +107,60 @@ test("offline simulator supports shares, del_comment, delete_inventory and admin
   assert.ok(
     !(await act("list", { page: 0 })).rows.some((r) => r.id === pool.id),
   );
+  // Private member suggestions -> admin review / resolve / delete
+  await role("member");
+  await act("suggest", { cat: "feature", body: "希望音乐列表支持搜索" });
+  await role("admin");
+  const ad = await act("admin_data", {});
+  assert.equal(ad.overview.openSuggestions, 1);
+  assert.equal(ad.suggestions.length, 1);
+  const sgId = ad.suggestions[0].id;
+  await act("suggest_done", { id: sgId, done: true });
+  assert.equal((await act("admin_data", {})).overview.openSuggestions, 0);
+  await act("suggest_del", { id: sgId });
+  assert.equal((await act("admin_data", {})).suggestions.length, 0);
+
+  // Default poolMutex off + leave & re-join on both tea and short pools
+  assert.equal((await act("list", { page: 0 })).rules.poolMutex, false);
+  await role("donor");
+  await act("donate", {
+    title: "offline-tea",
+    kind: "tea",
+    codes: "TEST-OTEA",
+    baseUrl: "https://api.example.org/v1",
+    modelItems: [{ model: "4C", usage: "5次" }],
+    expireLabel: "长期有效",
+    parts: 1,
+    reuse: [],
+  });
+  await act("donate", {
+    title: "offline-flash",
+    kind: "flash",
+    codes: "TEST-OFLASH",
+    baseUrl: "https://api.example.org/v1",
+    modelItems: [{ model: "4C", usage: "5次" }],
+    expireLabel: "长期有效",
+    fixed: 1,
+    parts: 1,
+    reuse: [],
+  });
+  const oRows = (await act("list", { page: 0 })).rows;
+  const oTea = oRows.find((r) => r.title.startsWith("offline-tea"));
+  const oFlash = oRows.find((r) => r.title.startsWith("offline-flash"));
+  await act("approve", { id: oFlash.id });
+  await role("guest3");
+  await act("join", { id: oTea.id });
+  await act("join", { id: oFlash.id });
+  await act("leave", { id: oFlash.id });
+  await act("leave", { id: oTea.id });
+  await act("join", { id: oTea.id });
+  const afterLeave = (await act("list", { page: 0 })).rows;
+  assert.equal(afterLeave.find((r) => r.id === oFlash.id).current_count, 0);
+  assert.equal(afterLeave.find((r) => r.id === oTea.id).current_count, 1);
+  await role("admin");
+  await act("freeze", { id: oTea.id, reason: "test" });
+  await role("guest3");
+  await assert.rejects(act("leave", { id: oTea.id }));
 });
 test("legacy keys and invalid endpoints", () => {
   assert.deepEqual(unpack("TEST-X"), { plain: "TEST-X", info: {} });

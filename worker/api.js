@@ -55,6 +55,8 @@ const PRIVILEGED_ACTIONS = new Set([
   "hold",
   "release",
   "brand",
+  "suggest_done",
+  "suggest_del",
 ]);
 
 const ALLOWED_ROUND_VERIFY = new Set([
@@ -567,7 +569,8 @@ export async function api(r, e, local = false, send = fetch) {
         e.RISK_HMAC_SECRET,
         [s.uid, action, Math.floor(Date.now() / 60000)].join(":"),
       );
-      const limit = action === "donate" ? 6 : action === "join" ? 10 : 40;
+      const limit =
+        action === "donate" ? 6 : ["join", "leave"].includes(action) ? 10 : 40;
       if (
         !(await q(
           e,

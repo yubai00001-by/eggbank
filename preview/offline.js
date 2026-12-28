@@ -4,12 +4,13 @@ let who = "",
 const rounds = [],
   messages = [],
   inventory = [],
+  suggestions = [],
   auditLogs = [],
   settings = {
     cooldown: 60,
     daily_limit: 2,
     short_full_action: "lock",
-    pool_mutex: "1",
+    pool_mutex: "0",
     flash_min: 1,
     normal_min: 3,
     short_mult: 5,
@@ -21,7 +22,7 @@ function getRules() {
     cooldown: Number(settings.cooldown ?? 60),
     dailyLimit: Number(settings.daily_limit ?? 2),
     shortFullAction: settings.short_full_action === "draw" ? "draw" : "lock",
-    poolMutex: settings.pool_mutex !== "0",
+    poolMutex: settings.pool_mutex === "1",
     flashMin: Number(settings.flash_min ?? 1),
     normalMin: Number(settings.normal_min ?? 3),
     shortMult: Number(settings.short_mult ?? 5),
@@ -353,6 +354,7 @@ export async function simulate(path, b = {}) {
             ),
             warnings: 0,
             pending: 0,
+            openSuggestions: suggestions.filter((s) => s.status !== "done").length,
           }
         : null,
       rows: rounds
@@ -401,11 +403,15 @@ export async function simulate(path, b = {}) {
           (r) => ["open", "paused"].includes(r.status) && !r.frozen,
         ).length,
         unreadNotices: 0,
+        openSuggestions: suggestions.filter((s) => s.status !== "done").length,
       },
       users: demoUsers.filter(
         (u) => !qStr || u.uid.includes(qStr) || u.name.includes(qStr),
       ),
       logs: auditLogs.slice(0, 50),
+      suggestions: [...suggestions].sort(
+        (a, b) => Number(b.status !== "done") - Number(a.status !== "done") || b.at - a.at,
+      ),
       recentComments: messages
         .filter((v) => !v.hidden)
         .slice(-30)
@@ -423,6 +429,61 @@ export async function simulate(path, b = {}) {
         })),
       notices: [],
     };
+  }
+  if (act === "suggest") {
+    if (!who) fail("请先切换身份");
+    const cat = ["bug", "feature", "rule", "other"].includes(b.cat)
+      ? b.cat
+      : "other";
+    const body = String(b.body || "").trim();
+    if (body.length < 2 || body.length > 300)
+      fail("请填写 2–300 字的反馈内容");
+    const todayCount = suggestions.filter(
+      (s) => s.uid === who && day(s.at) === day(now()),
+    ).length;
+    if (todayCount >= 10) fail("今日反馈已达上限（每日最多 10 条），明天再来吧");
+    suggestions.unshift({
+      id: "sg" + ++id,
+      uid: who,
+      authorName: who,
+      status: "open",
+      cat,
+      body,
+      at: now(),
+    });
+    return ok("感谢反馈，已发送给管理员");
+  }
+  if (act === "suggest_done") {
+    if (who !== "admin") fail("仅管理员可处理意见反馈");
+    const item = suggestions.find((s) => s.id === b.id);
+    if (!item) fail("该反馈不存在或已被删除");
+    item.status = b.done === false ? "open" : "done";
+    auditLogs.unshift({
+      id: "e" + ++id,
+      actor: who,
+      actorName: who,
+      kind: "suggest_done",
+      target: item.id,
+      detail: item.status,
+      at: now(),
+    });
+    return ok(item.status === "done" ? "已标记为已处理" : "已重新打开该反馈");
+  }
+  if (act === "suggest_del") {
+    if (who !== "admin") fail("仅管理员可删除意见反馈");
+    const idx = suggestions.findIndex((s) => s.id === b.id);
+    if (idx < 0) fail("该反馈不存在或已被删除");
+    const [removed] = suggestions.splice(idx, 1);
+    auditLogs.unshift({
+      id: "e" + ++id,
+      actor: who,
+      actorName: who,
+      kind: "suggest_del",
+      target: removed.id,
+      detail: "",
+      at: now(),
+    });
+    return ok("反馈已删除");
   }
   if (act === "rules") {
     Object.assign(settings, {
@@ -628,6 +689,19 @@ export async function simulate(path, b = {}) {
       x.draw_at = now();
     settle();
     return ok(x.winners[who] ? "已开奖，点击领取 Key" : "已入队");
+  }
+  if (act === "leave") {
+    if (
+      !x ||
+      !(who in x.tickets) ||
+      !["open", "paused"].includes(x.status) ||
+      x.frozen ||
+      now() >= x.draw_at
+    )
+      fail("无法取消报名：场次已封盘、冻结或你未报名");
+    delete x.tickets[who];
+    delete x.answers[who];
+    return ok("已取消报名，名额已释放");
   }
   if (act === "claim" && x.winners[who]) {
     x.seen[who] = true;

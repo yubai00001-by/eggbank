@@ -330,6 +330,7 @@ test("public whitelist, registered participant, consent, pinned hearts, withdraw
   assert.equal((await garden(e, session("player"))).feed.length, 1);
 });
 test("shared tea, race, withdrawal, elapsed short ticket", async () => {
+  await q3("insert or replace into settings values('pool_mutex','1')").run();
   const a = await user("t1", ["base"], { donor: true }),
     b = await user("t2", ["base"], { donor: true }),
     admin = await user("ta", ["active"], { admin: true }),
@@ -400,6 +401,7 @@ test("shared tea, race, withdrawal, elapsed short ticket", async () => {
     prize.info.baseUrl,
     "https://example.org/" + prize.plain.slice(5),
   );
+  await q3("delete from settings where name='pool_mutex'").run();
 });
 test("admin console: live rules, draw_now, admin donate, kick, admin_data", async () => {
   const admin = await user("adm_boss", ["base", "active"], {
@@ -708,4 +710,119 @@ test("regressions: delete_inventory & delete pool after settle, setting cooldown
       { status: 400 },
     );
   }
+
+  // 8) Private member feedback (suggest / suggest_done / suggest_del) with 10/day limit
+  await assert.rejects(mem("suggest", { cat: "bug", body: "a" }), {
+    status: 400,
+  });
+  for (let i = 0; i < 10; i++) {
+    const r = await mem("suggest", {
+      cat: i === 0 ? "bug" : "feature",
+      body: "私密反馈内容 #" + (i + 1),
+    });
+    assert.match(r.msg, /管理员/);
+  }
+  await assert.rejects(
+    mem("suggest", { cat: "other", body: "第十一条应该被限流" }),
+    { status: 429 },
+  );
+  // Private: never leaks into public garden()
+  assert.ok(!JSON.stringify(await garden(e)).includes("私密反馈内容"));
+  const adminStats = (await admin("list")).stats;
+  assert.equal(adminStats.openSuggestions, 10);
+  const adSug = await admin("admin_data", {});
+  assert.equal(adSug.overview.openSuggestions, 10);
+  assert.equal(adSug.suggestions.length, 10);
+  assert.ok(!adSug.logs.some((l) => l.kind === "suggest"));
+  const firstSug = adSug.suggestions[0];
+  await assert.rejects(mem("suggest_done", { id: firstSug.id, done: true }), {
+    status: 403,
+  });
+  await assert.rejects(mem("suggest_del", { id: firstSug.id }), {
+    status: 403,
+  });
+  await admin("suggest_done", { id: firstSug.id, done: true });
+  assert.equal((await admin("admin_data", {})).overview.openSuggestions, 9);
+  await admin("suggest_done", { id: firstSug.id, done: false });
+  assert.equal((await admin("admin_data", {})).overview.openSuggestions, 10);
+  await admin("suggest_del", { id: firstSug.id });
+  assert.equal((await admin("admin_data", {})).suggestions.length, 9);
+
+  // 9) Default poolMutex is off (tea + short simultaneous join) and leave works for all unsealed pools
+  await q3("delete from settings where name='pool_mutex'").run();
+  await q3("insert or replace into settings values('short_full_action','lock')").run();
+  assert.equal((await admin("list")).rules.poolMutex, false);
+  const lv1 = await user("lv1", ["active"], { member: true });
+  const lv2 = await user("lv2", ["active"], { member: true });
+  await donorA("donate", {
+    title: "leave_lock",
+    kind: "flash",
+    codes: "TEST-LV-LOCK",
+    baseUrl: "https://api.example.com/v1",
+    modelItems: [{ model: "4C", usage: "5次" }],
+    expireLabel: "长期有效",
+    fixed: 1,
+    question: "暗号？",
+  });
+  const lockPool = (await donorA("list")).rows.find((r) =>
+    r.title.startsWith("leave_lock"),
+  );
+  await donorA("approve", { id: lockPool.id });
+  // Simultaneous join on active tea + flash succeeds with default poolMutex=false
+  await lv1("join", { id: mergedTea.id });
+  await lv1("join", { id: lockPool.id, answer: "芝麻开门" });
+  // Full-locked flash rejects lv2 until lv1 leaves
+  await assert.rejects(lv2("join", { id: lockPool.id, answer: "芝麻" }), {
+    status: 409,
+  });
+  const lvRes = await lv1("leave", { id: lockPool.id });
+  assert.match(lvRes.msg, /已取消报名/);
+  assert.equal(
+    await q3("select current_count from pools where id=?", lockPool.id).first(
+      "current_count",
+    ),
+    0,
+  );
+  assert.equal(
+    await q3(
+      "select count(*) n from events where kind='answer' and actor='lv1' and target=?",
+      lockPool.id,
+    ).first("n"),
+    0,
+  );
+  // Slot freed -> lv2 joins and settles cleanly (proves current_count integrity)
+  await lv2("join", { id: lockPool.id, answer: "新暗号" });
+  await admin("draw_now", { id: lockPool.id });
+  assert.ok(
+    (await lv2("list")).rows.find((r) => r.id === lockPool.id)?.prize,
+  );
+  // Cannot leave after settled or when not joined
+  await assert.rejects(lv2("leave", { id: lockPool.id }), { status: 409 });
+  await assert.rejects(lv1("leave", { id: lockPool.id }), { status: 409 });
+  // Leave + re-join on tea pool succeeds without signals PK conflict
+  await lv1("leave", { id: mergedTea.id });
+  assert.equal(
+    await q3("select current_count from pools where id=?", mergedTea.id).first(
+      "current_count",
+    ),
+    0,
+  );
+  await lv1("join", { id: mergedTea.id });
+  assert.equal(
+    await q3("select current_count from pools where id=?", mergedTea.id).first(
+      "current_count",
+    ),
+    1,
+  );
+  // Frozen pool blocks leave; restoring allows leave again
+  await admin("freeze", { id: mergedTea.id, reason: "check" });
+  await assert.rejects(lv1("leave", { id: mergedTea.id }), { status: 409 });
+  await admin("restore", { id: mergedTea.id });
+  await lv1("leave", { id: mergedTea.id });
+  assert.equal(
+    await q3("select current_count from pools where id=?", mergedTea.id).first(
+      "current_count",
+    ),
+    0,
+  );
 });

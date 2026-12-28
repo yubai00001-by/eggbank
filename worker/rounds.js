@@ -8,7 +8,7 @@ const cd =
 const dailyCap =
   "coalesce((select cast(value as integer) from settings where name='daily_limit'),2)";
 const mutexOn =
-  "coalesce((select value from settings where name='pool_mutex'),'1')='1'";
+  "coalesce((select value from settings where name='pool_mutex'),'0')='1'";
 const eligible = (uid, t) =>
   `not exists(select 1 from wins w where w.uid=${uid} and w.at>${t}-60000*${cd}) and (select count(*) from wins w where w.uid=${uid} and w.at>=((${t}+28800000)/86400000)*86400000-28800000)<${dailyCap}`;
 const RULE_KEYS = [
@@ -42,7 +42,7 @@ async function loadSettings(e) {
     cooldown: num("cooldown", 60, 0, 1440),
     dailyLimit: num("daily_limit", 2, 1, 20),
     shortFullAction: map.short_full_action === "draw" ? "draw" : "lock",
-    poolMutex: map.pool_mutex !== "0",
+    poolMutex: map.pool_mutex === "1",
     flashMin: num("flash_min", 1, 1, 60),
     normalMin: num("normal_min", 3, 1, 180),
     shortMult: num("short_mult", 5, 1, 20),
@@ -195,7 +195,7 @@ export async function join(e, s, id, net, agent, local = false, answer = "") {
       lot,
     ),
     q(
-      `insert into signals select uid,?,?,joined_at,pool from tickets where pool=? and uid=? and lot=?`,
+      `insert or replace into signals select uid,?,?,joined_at,pool from tickets where pool=? and uid=? and lot=?`,
       net,
       agent,
       id,
@@ -688,7 +688,7 @@ export async function business(e, s, p, b, local, r) {
     observe = !!p.admin;
   const cfg = await loadSettings(e);
   const cooldown = cfg.cooldown;
-  if (["list", "join", "claim"].includes(action))
+  if (["list", "join", "leave", "claim"].includes(action))
     await settleAll(e).catch((err) => {
       if (action === "join") throw err;
     });
@@ -696,14 +696,15 @@ export async function business(e, s, p, b, local, r) {
     requireOk(observe, "需要管理或观察权限");
     const search = txt(b.query, 40).toLowerCase();
     const nowMs = Date.now();
-    const [overview, usersRes, logsRes, commentsRes, noticesRes] =
+    const [overview, usersRes, logsRes, commentsRes, noticesRes, suggestionsRes] =
       await e.DB.batch([
         e.DB.prepare(
           `select
             (select count(distinct uid) from sessions where until>?1 and idle>?1) onlineSessions,
             (select count(*) from users) totalUsers,
             (select count(*) from pools where status in ('open','scheduled','paused') and json_extract(rules_json,'$.frozen') is null) openPools,
-            (select count(*) from notices where sent=0) unreadNotices`,
+            (select count(*) from notices where sent=0) unreadNotices,
+            (select count(*) from events where kind='suggest' and target='open') openSuggestions`,
         ).bind(nowMs),
         e.DB.prepare(
           `select u.uid, u.active, u.created_at,
@@ -721,7 +722,7 @@ export async function business(e, s, p, b, local, r) {
           `select e.id, e.actor, e.kind, e.target, e.detail, e.at, ev.detail actorIdentity
            from events e
            left join events ev on ev.id='identity:'||e.actor
-           where e.kind not in ('identity','answer')
+           where e.kind not in ('identity','answer','suggest')
            order by e.at desc limit 50`,
         ),
         e.DB.prepare(
@@ -735,6 +736,13 @@ export async function business(e, s, p, b, local, r) {
         ),
         e.DB.prepare(
           `select id, kind, retry, sent from notices order by sent asc, retry desc limit 20`,
+        ),
+        e.DB.prepare(
+          `select e.id, e.actor, e.target status, e.detail, e.at, ev.detail actorIdentity
+           from events e
+           left join events ev on ev.id='identity:'||e.actor
+           where e.kind='suggest'
+           order by (e.target='open') desc, e.at desc limit 50`,
         ),
       ]);
     const parseId = (raw) => {
@@ -790,11 +798,25 @@ export async function business(e, s, p, b, local, r) {
         at: c.at,
       };
     });
+    const suggestions = suggestionsRes.results.map((item) => {
+      const idObj = parseId(item.actorIdentity);
+      const payload = parseId(item.detail);
+      return {
+        id: item.id,
+        uid: item.actor,
+        authorName: idObj.name || item.actor,
+        status: item.status === "done" ? "done" : "open",
+        cat: payload.cat || "other",
+        body: payload.body || "",
+        at: item.at,
+      };
+    });
     return {
       overview: overview.results[0] || {},
       users,
       logs,
       recentComments,
+      suggestions,
       notices: noticesRes.results,
     };
   }
@@ -914,7 +936,7 @@ export async function business(e, s, p, b, local, r) {
       ? await e.DB.prepare(
           `select count(*) donated,count(case when v.pool is null then 1 end) returned,
  count(case when p.status='review' then 1 end) waiting,
- count(case when p.status<>'review' and v.winner is null then 1 end) queued,count(first_view) claimed,count(winner) awarded,(select count(*) from reviews where status<>'released') warnings,(select count(*) from notices where sent=0) pending,${cd} cooldown from vault v left join pools p on p.id=v.pool`,
+ count(case when p.status<>'review' and v.winner is null then 1 end) queued,count(first_view) claimed,count(winner) awarded,(select count(*) from reviews where status<>'released') warnings,(select count(*) from notices where sent=0) pending,(select count(*) from events where kind='suggest' and target='open') openSuggestions,${cd} cooldown from vault v left join pools p on p.id=v.pool`,
         ).first()
       : null;
     const history = await q(
@@ -947,6 +969,63 @@ export async function business(e, s, p, b, local, r) {
       },
       settings: cfg.raw,
     };
+  }
+  if (action === "suggest") {
+    requireOk(p.member || p.donor || p.admin, "请先取得社区身份");
+    const cat = ["bug", "feature", "rule", "other"].includes(b.cat)
+      ? b.cat
+      : "other";
+    const body = String(b.body || "")
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, " ")
+      .replace(/\r\n?/g, "\n")
+      .trim();
+    if (body.length < 2 || body.length > 300)
+      fail(400, "请填写 2–300 字的反馈内容");
+    const inserted = await q(
+      `insert into events(id,actor,kind,target,detail,at)
+       select ?,?,'suggest','open',?,${clock}
+       where (select count(*) from events where kind='suggest' and actor=? and at>=((${clock}+28800000)/86400000)*86400000-28800000)<10`,
+      nonce(),
+      uid,
+      JSON.stringify({ cat, body }),
+      uid,
+    ).run();
+    if (!inserted.meta.changes)
+      fail(429, "今日反馈已达上限（每日最多 10 条），明天再来吧");
+    return { msg: "感谢反馈，已发送给管理员" };
+  }
+  if (action === "suggest_done") {
+    requireOk(p.admin && id, "仅管理员可处理意见反馈");
+    const nextStatus = b.done === false ? "open" : "done";
+    await commit(
+      e,
+      [
+        q(
+          "update events set target=? where id=? and kind='suggest'",
+          nextStatus,
+          id,
+        ),
+        q(guard("changes()=1")),
+        audit(q, uid, "suggest_done", id, nextStatus),
+      ],
+      "该反馈不存在或已被删除",
+    );
+    return {
+      msg: nextStatus === "done" ? "已标记为已处理" : "已重新打开该反馈",
+    };
+  }
+  if (action === "suggest_del") {
+    requireOk(p.admin && id, "仅管理员可删除意见反馈");
+    await commit(
+      e,
+      [
+        q("delete from events where id=? and kind='suggest'", id),
+        q(guard("changes()=1")),
+        audit(q, uid, "suggest_del", id),
+      ],
+      "该反馈不存在或已被删除",
+    );
+    return { msg: "反馈已删除" };
   }
   if (action === "answers") {
     requireOk(
@@ -1086,6 +1165,32 @@ export async function business(e, s, p, b, local, r) {
         )?.[0] || "other"),
     );
     return join(e, s, id, net, agent, local, txt(b.answer, 200));
+  } else if (action === "leave") {
+    requireOk(id && (p.member || p.donor || p.admin), "没有操作权限");
+    await commit(
+      e,
+      [
+        q(
+          `delete from tickets where pool=?1 and uid=?2 and exists(select 1 from pools where id=?1 and status in ('open','scheduled','paused') and closed_at is null and json_extract(rules_json,'$.frozen') is null and draw_at>${clock})`,
+          id,
+          uid,
+        ),
+        q(guard("changes()=1")),
+        q(
+          "update pools set current_count=current_count-1 where id=?1 and current_count>0",
+          id,
+        ),
+        q(guard("changes()=1")),
+        q("delete from signals where pool=?1 and uid=?2", id, uid),
+        q(
+          "delete from events where kind='answer' and actor=?1 and target=?2",
+          uid,
+          id,
+        ),
+      ],
+      "无法取消报名：场次已封盘、冻结或你未报名",
+    );
+    return { msg: "已取消报名，名额已释放" };
   } else if (action === "claim") {
     const a = await q(
       `select * from vault v where v.id=? and winner=? and exists(select 1 from pools p where p.id=v.pool and status='settled')`,

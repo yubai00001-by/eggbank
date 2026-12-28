@@ -5,10 +5,11 @@ import Report from "./report.jsx";
 import { Farm, style } from "./farm.jsx";
 import { Wall, Feed, Thread, Brand } from "./community.jsx";
 import { useTurnstile } from "./turnstile.jsx";
-import { Countdown, ToastBanner, ActionModal } from "./modals.jsx";
+import { Countdown, ToastBanner, ActionModal, SuggestModal } from "./modals.jsx";
 import { EggRain } from "./egg-rain.jsx";
 import {
   AdminOverview,
+  AdminSuggestions,
   AdminComments,
   AdminMembersAndLogs,
   AdminRulesForm,
@@ -1064,6 +1065,7 @@ export default function Page() {
   const [page, setPage] = useState(0);
   const [prizeModal, setPrizeModal] = useState(null);
   const [modal, setModal] = useState(null);
+  const [suggestOpen, setSuggestOpen] = useState(false);
   const [pick, setPick] = useState([]);
   const [donateDraft, setDonateDraft] = useState(INITIAL_DRAFT);
   const [clockTick, setClockTick] = useState(0);
@@ -1100,7 +1102,9 @@ export default function Page() {
   }, []);
 
   // Lock body scroll whenever any modal / prize dialog / visible Turnstile overlay is open
-  const overlayOpen = Boolean(modal || prizeModal || turnstileVisible);
+  const overlayOpen = Boolean(
+    modal || prizeModal || suggestOpen || turnstileVisible,
+  );
   useEffect(() => {
     if (!overlayOpen) return;
     const prev = document.body.style.overflow;
@@ -1332,7 +1336,8 @@ export default function Page() {
         pendingRef.current ||
         verifying ||
         modal ||
-        prizeModal
+        prizeModal ||
+        suggestOpen
       )
         return false;
       if (me && (tab === "投蛋" || tab === "感谢墙")) return false;
@@ -1356,7 +1361,7 @@ export default function Page() {
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("focus", syncNow);
     };
-  }, [booting, bootError, me, page, mine, tab, modal, prizeModal, verifying, load]);
+  }, [booting, bootError, me, page, mine, tab, modal, prizeModal, suggestOpen, verifying, load]);
 
   // Single-shot guarded refresh using live viewStateRef; retries if mutation is busy
   const schedulePoolRefresh = useCallback(
@@ -1573,7 +1578,14 @@ export default function Page() {
       if (res.msg) showToast(res.msg, "ok");
 
       if (
-        ["settle_now", "clear_notices", "kick", "rules"].includes(action) &&
+        [
+          "settle_now",
+          "clear_notices",
+          "kick",
+          "rules",
+          "suggest_done",
+          "suggest_del",
+        ].includes(action) &&
         tab === "后台" &&
         (adminSub === "stats" || adminSub === "members")
       ) {
@@ -1637,7 +1649,7 @@ export default function Page() {
     cooldown: data.cooldown ?? 60,
     dailyLimit: 2,
     shortFullAction: "lock",
-    poolMutex: true,
+    poolMutex: false,
     flashMin: 1,
     normalMin: 3,
     shortMult: 5,
@@ -1746,6 +1758,12 @@ export default function Page() {
       <EggRain burstKey={eggBurst} />
       {turnstileModal}
       <ActionModal modal={modal} onClose={closeModal} />
+      <SuggestModal
+        open={suggestOpen}
+        submitting={pendingKey === "suggest"}
+        onClose={() => setSuggestOpen(false)}
+        onSubmit={(payload) => run("suggest", payload, "suggest")}
+      />
 
       <Farm config={g.config} booting={booting} />
 
@@ -1979,15 +1997,27 @@ export default function Page() {
                 </>
               )}
             </small>
-            <button
-              type="button"
-              className="lite"
-              style={{ margin: 0, minHeight: 32, padding: "4px 10px" }}
-              disabled={pendingKey === "logout"}
-              onClick={() => run("role", {}, "logout")}
-            >
-              退出
-            </button>
+            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              {!claimOnly && (
+                <button
+                  type="button"
+                  className="lite"
+                  style={{ margin: 0, minHeight: 32, padding: "4px 10px" }}
+                  onClick={() => setSuggestOpen(true)}
+                >
+                  意见反馈
+                </button>
+              )}
+              <button
+                type="button"
+                className="lite"
+                style={{ margin: 0, minHeight: 32, padding: "4px 10px" }}
+                disabled={pendingKey === "logout"}
+                onClick={() => run("role", {}, "logout")}
+              >
+                退出
+              </button>
+            </div>
           </div>
 
           {claimOnly ? (
@@ -2072,7 +2102,7 @@ export default function Page() {
                 ["pools", "场次管理"],
                 [
                   "stats",
-                  `总览与风控${data.reviews?.length ? ` (${data.reviews.length})` : ""}`,
+                  `总览与风控${(data.reviews?.length || 0) + (data.stats?.openSuggestions || 0) ? ` (${(data.reviews?.length || 0) + (data.stats?.openSuggestions || 0)})` : ""}`,
                 ],
                 ["members", "成员与日志"],
                 ["settings", "规则与站点"],
@@ -2182,6 +2212,13 @@ export default function Page() {
                   <p className="muted">当前没有待处理的风控复核记录。</p>
                 </article>
               )}
+              <AdminSuggestions
+                suggestions={adminData?.suggestions || []}
+                pendingKey={pendingKey}
+                run={run}
+                askConfirm={askConfirm}
+                onChanged={() => loadAdminData()}
+              />
               <AdminComments
                 comments={adminData?.recentComments || []}
                 pendingKey={pendingKey}
@@ -2380,7 +2417,7 @@ export default function Page() {
                       {rules.poolMutex
                         ? "本轮长短池二选一：报过闪电或常规池，即使未中也不能再报本轮茶叶蛋；参加茶叶蛋后，本轮不能报短池。"
                         : "当前已关闭长短池互斥，可自由同时报名短池与茶叶蛋。"}{" "}
-                      每人每日按北京时间最多中奖 {rules.dailyLimit} 次
+                      未封盘前可随时取消报名。每人每日按北京时间最多中奖 {rules.dailyLimit} 次
                       {rules.cooldown > 0
                         ? `，中奖冷却 ${rules.cooldown} 分钟（跨日有效）。`
                         : "，当前无冷却时间。"}
@@ -2429,6 +2466,14 @@ export default function Page() {
                   !x.frozen &&
                   x.status !== "withdrawn" &&
                   timerTarget > nowTs;
+
+                const canLeave =
+                  Boolean(x.joined) &&
+                  !x.own &&
+                  ["open", "scheduled", "paused"].includes(x.status) &&
+                  !x.closed_at &&
+                  !x.frozen &&
+                  x.draw_at > nowTs;
 
                 const change = (action, args, keyHint) =>
                   run(action, { id, ...args }, keyHint || action + ":" + id);
@@ -2547,7 +2592,10 @@ export default function Page() {
                     </small>
 
                     {Boolean(x.own || x.joined) && (
-                      <p>
+                      <div
+                        className="row"
+                        style={{ margin: "10px 0 8px", alignItems: "center" }}
+                      >
                         <b>
                           {x.own
                             ? "我的投蛋"
@@ -2557,9 +2605,33 @@ export default function Page() {
                                 : "🎉 恭喜中奖，请及时领取！"
                               : settled
                                 ? "本轮未中"
-                                : "✓ 已入队"}
+                                : x.status === "withdrawn"
+                                  ? "场次已撤回"
+                                  : "✓ 已入队"}
                         </b>
-                      </p>
+                        {canLeave && (
+                          <button
+                            type="button"
+                            className="lite"
+                            style={{ margin: 0 }}
+                            disabled={pendingKey === "leave:" + id}
+                            onClick={() =>
+                              askConfirm({
+                                title: "取消本场报名？",
+                                message:
+                                  "取消后将释放当前名额；封盘前如果还有空位仍可重新报名。",
+                                confirmLabel: "确认取消报名",
+                                onConfirm: () =>
+                                  change("leave", {}, "leave:" + id),
+                              })
+                            }
+                          >
+                            {pendingKey === "leave:" + id
+                              ? "取消中…"
+                              : "取消报名"}
+                          </button>
+                        )}
+                      </div>
                     )}
 
                     {state === "可报名" &&

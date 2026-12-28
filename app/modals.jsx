@@ -220,3 +220,110 @@ export function ActionModal({ modal, onClose }) {
     </div>
   );
 }
+
+const SUGGEST_CATS = [
+  ["bug", "Bug 反馈"],
+  ["feature", "功能建议"],
+  ["rule", "规则建议"],
+  ["other", "其他"],
+];
+
+export function SuggestModal({ open, submitting, onClose, onSubmit }) {
+  const [cat, setCat] = useState("bug");
+  const [body, setBody] = useState("");
+  const textareaRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return;
+    const id = requestAnimationFrame(() =>
+      textareaRef.current?.focus({ preventScroll: true }),
+    );
+    const onKey = (ev) => {
+      if (ev.key === "Escape") onCloseRef.current?.();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      cancelAnimationFrame(id);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  if (!open) return null;
+
+  const trimmed = body.trim();
+
+  return (
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      onClick={(ev) => {
+        if (ev.target === ev.currentTarget) onClose?.();
+      }}
+    >
+      <div className="modal-box">
+        <h3>意见反馈</h3>
+        <p className="modal-desc">
+          仅管理员可见，请勿填写 API Key 或隐私信息。
+        </p>
+        <form
+          onSubmit={async (ev) => {
+            ev.preventDefault();
+            if (trimmed.length < 2 || submitting) return;
+            const ok = await onSubmit({ cat, body: trimmed });
+            if (ok) {
+              setBody("");
+              setCat("bug");
+              onClose?.();
+            }
+          }}
+        >
+          <div className="filters" style={{ marginTop: 8 }}>
+            {SUGGEST_CATS.map(([k, label]) => (
+              <button
+                type="button"
+                key={k}
+                className={cat === k ? "on" : "lite"}
+                onClick={() => setCat(k)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <textarea
+            ref={textareaRef}
+            rows={4}
+            maxLength={300}
+            required
+            placeholder="遇到的问题、想要的功能或改进建议（2–300 字）…"
+            value={body}
+            onChange={(ev) => setBody(ev.target.value)}
+          />
+          <div className="row">
+            <span />
+            <small>{trimmed.length}/300</small>
+          </div>
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="lite"
+              disabled={submitting}
+              onClick={onClose}
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              className="on"
+              disabled={submitting || trimmed.length < 2}
+            >
+              {submitting ? "提交中…" : "提交反馈"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
