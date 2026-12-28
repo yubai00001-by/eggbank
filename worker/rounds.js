@@ -4,6 +4,7 @@ import { alert, pool as recommend } from "./policy.js";
 import { invalidateGardenCache } from "./garden.js";
 import {
   PRESET_BANK_MAX_LEN,
+  cleanPresetVar,
   normalizePresetBankText,
   parsePresetBank,
 } from "./preset-copy.js";
@@ -36,6 +37,7 @@ const RULE_KEYS = [
   "visibility",
   "stop",
   "playlist",
+  "winner_display",
   "daily_limit",
   "short_full_action",
   "pool_mutex",
@@ -1031,6 +1033,30 @@ async function businessInner(e, s, p, b, local, r) {
       uid,
     ).first();
     const banInfo = await getBanInfo(e, uid);
+    const settledIds = !p.claimOnly
+      ? results.filter((x) => x.status === "settled").map((x) => x.id)
+      : [];
+    const winnersByPool = new Map();
+    if (settledIds.length > 0) {
+      const winRows = (
+        await q(
+          `select v.pool, v.slot, v.winner, v.donor, v.first_view, v.feedback, ev.detail identity
+           from vault v
+           left join events ev on ev.id='identity:'||v.winner
+           where v.pool in (select value from json_each(?1)) and v.winner is not null
+           order by v.pool, v.slot`,
+          JSON.stringify(settledIds),
+        ).all()
+      ).results;
+      for (const w of winRows) {
+        let arr = winnersByPool.get(w.pool);
+        if (!arr) {
+          arr = [];
+          winnersByPool.set(w.pool, arr);
+        }
+        arr.push(w);
+      }
+    }
     return {
       rows: results.map(({ rules_json, authorIdentity, ...x }) => {
         const parsed = JSON.parse(rules_json);
@@ -1045,9 +1071,50 @@ async function businessInner(e, s, p, b, local, r) {
             authorNick = idObj.nick || undefined;
           } catch {}
         }
+        const isOwn = Boolean(x.own);
+        const rawWinners =
+          x.status === "settled" && !p.claimOnly
+            ? winnersByPool.get(x.id) || []
+            : [];
+        const winners = rawWinners.map((w) => {
+          let wName = "";
+          let wUsername = "";
+          let wAvatar = null;
+          if (w.identity) {
+            try {
+              const idObj = JSON.parse(w.identity);
+              wName = idObj.name || "";
+              wUsername = idObj.username || "";
+              wAvatar = idObj.avatar || null;
+            } catch {}
+          }
+          if (!wAvatar && w.winner) {
+            wAvatar = defaultDiscordAvatar(w.winner);
+          }
+          return {
+            slot: w.slot,
+            name: cleanPresetVar(wName, "社区成员").slice(0, 32),
+            avatar: wAvatar,
+            mine: w.winner === uid,
+            ...(isOwn || staff
+              ? {
+                  claimed: Boolean(w.first_view),
+                  feedback: w.feedback || null,
+                  myEgg: w.donor === uid,
+                }
+              : {}),
+            ...(staff
+              ? {
+                  uid: w.winner,
+                  username: wUsername || "",
+                }
+              : {}),
+          };
+        });
         return {
           ...x,
           ...(staff ? { authorName, authorUsername, authorNick } : {}),
+          ...(x.status === "settled" && !p.claimOnly ? { winners } : {}),
           ...parsed,
           roster: staff ? parsed.roster : undefined,
         };
@@ -1167,6 +1234,7 @@ async function businessInner(e, s, p, b, local, r) {
         (key === "cooldown" && bounded(+val, 0, 1440) >= 0) ||
         (["visibility", "stop", "preset_copy_enabled"].includes(key) &&
           ["0", "1"].includes(val)) ||
+        (key === "winner_display" && ["nest", "list"].includes(val)) ||
         (key === "preset_copy_bank" && val.length <= PRESET_BANK_MAX_LEN) ||
         (key === "playlist" &&
           val.length < 4000 &&
@@ -1187,6 +1255,11 @@ async function businessInner(e, s, p, b, local, r) {
       q("insert or replace into settings values(?,?)", key, val),
       audit(q, uid, action, key),
     ]);
+    if (key === "winner_display") {
+      return {
+        msg: val === "nest" ? "已开启鸡窝展示" : "已关闭鸡窝，使用常规列表",
+      };
+    }
     if (key === "preset_copy_enabled") {
       return {
         msg: val === "1" ? "留言嘴替已开启" : "留言嘴替已关闭",

@@ -458,6 +458,58 @@ button.danger{background:#c84333;color:#fff}
 .manage-bar button{margin:0;min-height:30px;padding:3px 10px;font-size:13px;box-shadow:none}
 .pool-card.settled-compact{padding:12px 16px;margin:10px 0}
 .pool-card.settled-compact h2{font-size:18px;margin:4px 0}
+.winner-av{border-radius:50%;object-fit:cover;flex-shrink:0;display:inline-block;background:#f3ebd3}
+.winner-av.pill-av{width:20px;height:20px}
+.winner-av-fb{display:inline-flex;align-items:center;justify-content:center;font-weight:800;line-height:1;user-select:none}
+.winner-more-link{all:unset;cursor:pointer;font-size:12.5px;font-weight:700;color:#216453;text-decoration:underline;text-underline-offset:2px}
+.sanzi-nest-wrap{--sanzi-drop:#3a241026;--sanzi-base:#4f2e11;--sanzi-hole-mid:#5b3717;--sanzi-hole-deep:#3c220c;--sanzi-hole-edge:#2a1606;--sanzi-s1:#5c3715;--sanzi-s2:#8b5620;--sanzi-s3:#c0832b;--sanzi-s4:#e8b648;--sanzi-s5:#fce38e;margin:8px 0 5px}
+.sanzi-nest-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:3px}
+.sanzi-nest-caption{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:#664723}
+.sanzi-nest-caption b{font-size:13px;color:#4f3112}
+.sanzi-nest-stage{position:relative;user-select:none;margin:2px 0 4px}
+.sanzi-svg{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}
+.sanzi-svg-back{z-index:1}
+.sanzi-svg-front{z-index:6}
+.sanzi-clutch{position:absolute;inset:0}
+.sanzi-chick{all:unset;box-sizing:border-box;position:absolute;display:flex;align-items:center;justify-content:center;transform:translate(-50%,-50%) rotate(var(--chick-tilt,0deg));transition:transform .16s cubic-bezier(.2,.9,.3,1.2);outline:none}
+.sanzi-chick.clickable{cursor:pointer}
+.sanzi-chick.is-active,.sanzi-chick:hover,.sanzi-chick:focus-visible{transform:translate(-50%,calc(-50% - 7px)) scale(1.12) rotate(0deg);z-index:8!important}
+.sanzi-chick .sanzi-av{width:100%;height:100%;border:2.2px solid #fffdf4;box-shadow:0 4px 5px #26140590}
+.sanzi-chick.is-mine .sanzi-av{border-color:#ffd463;box-shadow:0 0 0 2px #b8660c,0 4px 6px #26140599}
+.sanzi-chick.is-myegg .sanzi-av{border-color:#97f0cd;box-shadow:0 0 0 1.5px #1d5d47,0 4px 5px #26140590}
+.sanzi-dot{position:absolute;top:-3px;right:-2px;min-width:15px;height:15px;padding:0 3px;border-radius:999px;font-size:10px;font-weight:800;line-height:13px;text-align:center;color:#fff;border:1.4px solid #fffef7;pointer-events:none}
+.sanzi-dot.me,.sanzi-dot.ok{background:#216453}
+.sanzi-dot.bad{background:#c84333}
+.sanzi-pop{position:absolute;bottom:calc(100% + 5px);left:50%;transform:translateX(-50%) scale(.92);opacity:0;pointer-events:none;white-space:nowrap;padding:2px 8px;border-radius:999px;background:#24170be8;color:#fff7dc;border:1.2px solid #dca848;font-size:11.5px;font-weight:700;line-height:1.35;box-shadow:0 2px 5px #00000045;transition:opacity .12s,transform .12s}
+.sanzi-chick.is-active .sanzi-pop,.sanzi-chick:hover .sanzi-pop,.sanzi-chick:focus-visible .sanzi-pop{opacity:1;transform:translateX(-50%) scale(1)}
+.sanzi-deco-egg{position:absolute;border-radius:50% 50% 48% 48% / 60% 60% 42% 42%;border:1.8px solid #593616;box-shadow:inset -3px -4px 0 #00000018,inset 3px 3px 0 #ffffff85,0 3px 4px #24130485;pointer-events:none}
+.sanzi-deco-egg.cream{background:#fff6dc}
+.sanzi-deco-egg.tan{background:#e7ab6d}
+.sanzi-more-egg{all:unset;box-sizing:border-box;cursor:pointer;position:absolute;transform:translate(-50%,-50%);display:flex;align-items:center;justify-content:center;border-radius:50%;border:1.8px dashed #fff3c4;background:#593617e6;color:#ffe7a0;font-size:12px;font-weight:800;box-shadow:0 3px 5px #24130485}
+.sanzi-more-egg:hover{background:#73471f;z-index:8!important}
+.sanzi-roster{display:flex;align-items:center;gap:4px 6px;flex-wrap:wrap;margin-top:2px}
+.sanzi-name-tag{all:unset;box-sizing:border-box;display:inline-flex;align-items:center;gap:3px;padding:1px 7px;border-radius:999px;background:#f4ecd0;border:1.2px solid #d2c195;color:#4a3319;font-size:12px;font-weight:600;line-height:1.35}
+.sanzi-name-tag.clickable{cursor:pointer}
+.sanzi-name-tag.is-active,.sanzi-name-tag:hover{background:#ffe8a8;border-color:#b37924}
+.sanzi-name-tag.is-mine{background:#fff0be;border-color:#c9801c;font-weight:700}
+.sanzi-name-tag em{font-style:normal;color:#216453;font-size:11px}
+.sanzi-name-tag i{font-style:normal;font-weight:800;font-size:11px}
+.sanzi-name-tag i.ok{color:#216453}
+.sanzi-name-tag i.bad{color:#c84333}
+.winner-list-box{display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap;margin:7px 0 3px}
+.winner-list-lbl{font-size:12.5px;font-weight:700;color:#476658;white-space:nowrap}
+.winner-list-items{display:inline-flex;align-items:center;gap:5px 6px;flex-wrap:wrap}
+.winner-pill{all:unset;box-sizing:border-box;display:inline-flex;align-items:center;gap:5px;padding:2px 8px 2px 3px;border-radius:999px;border:1.4px solid #c5c2a5;background:#f6f2dc;color:#1f3b33;font-size:12.5px;font-weight:600;line-height:1.3}
+.winner-pill.clickable{cursor:pointer}
+.winner-pill.clickable:hover{border-color:#216453;background:#eef6e8}
+.winner-pill.is-mine{background:#fff2c6;border-color:#c9821e}
+.winner-pill.is-myegg{border-color:#2b755d}
+.winner-pill-name{max-width:108px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.winner-tag-me{font-style:normal;font-size:11px;font-weight:800;padding:0 5px;border-radius:999px;background:#216453;color:#fff}
+.winner-state{font-style:normal;font-size:11px;font-weight:800}
+.winner-state.ok{color:#216453}
+.winner-state.bad{color:#c84333}
+.winner-more-btn{all:unset;cursor:pointer;padding:2px 8px;border-radius:999px;border:1.3px dashed #8c9681;font-size:12px;font-weight:700;color:#355649}
 .letter-head{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
 .letter-actions{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
 .letter-actions button{margin:0;min-height:25px!important;padding:2px 8px!important;font-size:12px!important;border-radius:999px;box-shadow:none;border-width:1.2px}
@@ -557,6 +609,38 @@ html[data-theme="dark"] .toolbar-label{color:#9ab3a6}
 html[data-theme="dark"] .toolbar-clear{background:transparent;border:none;box-shadow:none;color:#9ab3a6}
 html[data-theme="dark"] .card-manage{border-top-color:#3b524a}
 html[data-theme="dark"] .card-manage>summary{color:#9ab3a6}
+.sanzi-chick:active{transform:translate(-50%,calc(-50% - 7px)) scale(1.12) rotate(0deg)}
+.sanzi-more-egg:active{transform:translate(-50%,-50%)}
+.sanzi-name-tag:active,.winner-more-link:active,.winner-pill:active,.winner-more-btn:active{transform:none}
+html[data-theme="dark"] .winner-av{background:#24322d}
+html[data-theme="dark"] .sanzi-chick,html[data-theme="dark"] .winner-more-link{background:transparent;border:none;box-shadow:none;color:inherit}
+html[data-theme="dark"] .sanzi-more-egg{background:#3a2410eb;border-color:#e4b969;color:#ffe6a3;box-shadow:0 3px 5px #00000090}
+html[data-theme="dark"] .sanzi-chick:hover,html[data-theme="dark"] .sanzi-more-egg:hover,html[data-theme="dark"] .sanzi-name-tag:hover,html[data-theme="dark"] .winner-more-link:hover,html[data-theme="dark"] .winner-pill:hover,html[data-theme="dark"] .winner-more-btn:hover{filter:none}
+html[data-theme="dark"] .sanzi-nest-wrap{--sanzi-drop:#00000066;--sanzi-base:#2c1908;--sanzi-hole-mid:#38200c;--sanzi-hole-deep:#221306;--sanzi-hole-edge:#160b03;--sanzi-s1:#3d240d;--sanzi-s2:#694018;--sanzi-s3:#9c6623;--sanzi-s4:#ca923a;--sanzi-s5:#ecc471}
+html[data-theme="dark"] .sanzi-nest-caption{color:#b6a483}
+html[data-theme="dark"] .sanzi-nest-caption b{color:#ebd09c}
+html[data-theme="dark"] .winner-more-link{color:#7cd9b6}
+html[data-theme="dark"] .sanzi-chick .sanzi-av{border-color:#e8d9b5;box-shadow:0 4px 6px #000000aa}
+html[data-theme="dark"] .sanzi-chick.is-mine .sanzi-av{border-color:#ffd466;box-shadow:0 0 0 2px #c57819,0 4px 6px #000000aa}
+html[data-theme="dark"] .sanzi-chick.is-myegg .sanzi-av{border-color:#78e3bc}
+html[data-theme="dark"] .sanzi-dot{border-color:#26180c}
+html[data-theme="dark"] .sanzi-deco-egg{border-color:#3a220c}
+html[data-theme="dark"] .sanzi-deco-egg.cream{background:#e7dcc0}
+html[data-theme="dark"] .sanzi-deco-egg.tan{background:#c58d52}
+html[data-theme="dark"] .sanzi-name-tag{background:#242e28;border-color:#3e5246;color:#e3e8db;box-shadow:none}
+html[data-theme="dark"] .sanzi-name-tag.is-active,html[data-theme="dark"] .sanzi-name-tag:hover{background:#3a2e18;border-color:#b88635;color:#ffe6ab}
+html[data-theme="dark"] .sanzi-name-tag.is-mine{background:#362b15;border-color:#c98d2b;color:#ffe4a0}
+html[data-theme="dark"] .sanzi-name-tag em,html[data-theme="dark"] .sanzi-name-tag i.ok{color:#6ee0b5}
+html[data-theme="dark"] .sanzi-name-tag i.bad{color:#ff8f82}
+html[data-theme="dark"] .winner-list-lbl{color:#9ab3a6}
+html[data-theme="dark"] .winner-pill{background:#23302c;border-color:#3d554d;color:#e5ede2;box-shadow:none}
+html[data-theme="dark"] .winner-pill.clickable:hover{background:#293c36;border-color:#52b492}
+html[data-theme="dark"] .winner-pill.is-mine{background:#382d16;border-color:#c98e2b}
+html[data-theme="dark"] .winner-pill.is-myegg{border-color:#4ca688}
+html[data-theme="dark"] .winner-tag-me{background:#2c7d66}
+html[data-theme="dark"] .winner-state.ok{color:#6ee0b5}
+html[data-theme="dark"] .winner-state.bad{color:#ff8f82}
+html[data-theme="dark"] .winner-more-btn{background:transparent;box-shadow:none;border-color:#4c685e;color:#9cc2b3}
 html[data-theme="dark"] input:not([type=checkbox]):not([type=range]),html[data-theme="dark"] textarea,html[data-theme="dark"] select{background:#141d1b;color:#edf2e6}
 html[data-theme="dark"] input[type=checkbox],html[data-theme="dark"] progress{accent-color:#4db891}
 html[data-theme="dark"] details,html[data-theme="dark"] .honor,html[data-theme="dark"] .spec-section,html[data-theme="dark"] .model-usage-row,html[data-theme="dark"] .inv-detail{border-color:#3b524a}

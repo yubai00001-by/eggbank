@@ -7,6 +7,7 @@ import { Wall, Feed, Thread, Brand, PrivacyForm } from "./community.jsx";
 import { useTurnstile } from "./turnstile.jsx";
 import { Countdown, ToastBanner, ActionModal, SuggestModal } from "./modals.jsx";
 import { EggRain } from "./egg-rain.jsx";
+import { WinnerShowcase } from "./winners.jsx";
 import {
   AdminOverview,
   AdminClusters,
@@ -15,6 +16,7 @@ import {
   AdminComments,
   AdminMembersAndLogs,
   AdminRulesForm,
+  AdminWinnerDisplay,
   AdminPresetCopy,
   fmtUserLabel,
 } from "./admin.jsx";
@@ -2061,6 +2063,14 @@ export default function Page() {
         const modelStr = Array.isArray(x.modelItems)
           ? x.modelItems.map((m) => `${m?.model || ""} ${m?.usage || ""}`).join(" ")
           : "";
+        const winnerStr = Array.isArray(x.winners)
+          ? x.winners
+              .map(
+                (w) =>
+                  `${w?.name || ""} ${w?.username ? "@" + w.username + " " + w.username : ""}`,
+              )
+              .join(" ")
+          : "";
         const hay = [
           x.title,
           x.baseTitle,
@@ -2073,6 +2083,7 @@ export default function Page() {
           x.note,
           x.expireLabel,
           modelStr,
+          winnerStr,
         ]
           .filter(Boolean)
           .join(" ")
@@ -2123,6 +2134,8 @@ export default function Page() {
   };
 
   const claimOnly = !!me?.claimOnly;
+  const winnerDisplay =
+    data.settings?.winner_display === "nest" ? "nest" : "list";
   const scopeSwitching = !claimOnly && loadedMine !== mine;
   const showPoolList =
     claimOnly ||
@@ -2161,6 +2174,7 @@ export default function Page() {
       {turnstileModal}
       <AdminInspectorModal
         stack={drawerStack}
+        winnerDisplay={winnerDisplay}
         paused={!!modal}
         onBack={popDrawer}
         onClose={closeDrawer}
@@ -2753,6 +2767,17 @@ export default function Page() {
                 saving={pendingKey === "rules"}
                 onSave={(payload) => run("rules", payload, "rules")}
               />
+              <AdminWinnerDisplay
+                mode={winnerDisplay}
+                saving={pendingKey === "setting:winner_display"}
+                onChange={(val) =>
+                  run(
+                    "setting",
+                    { name: "winner_display", value: val },
+                    "setting:winner_display",
+                  )
+                }
+              />
               <AdminPresetCopy
                 enabled={data.settings?.preset_copy_enabled === "1"}
                 bank={data.settings?.preset_copy_bank || ""}
@@ -2962,7 +2987,7 @@ export default function Page() {
                       <div className="toolbar-search">
                         <input
                           type="search"
-                          placeholder="搜标题 / 模型 / 蛋妈…"
+                          placeholder="搜标题 / 模型 / 蛋妈 / 中奖人…"
                           value={poolQuery}
                           onChange={(ev) => setPoolQuery(ev.target.value)}
                         />
@@ -3289,6 +3314,18 @@ export default function Page() {
                             : ""}
                         </small>
                       </>
+                    )}
+
+                    {!claimOnly && settled && (
+                      <WinnerShowcase
+                        winners={x.winners || []}
+                        mode={winnerDisplay}
+                        own={Boolean(x.own)}
+                        isTea={x.kind === "tea"}
+                        staff={Boolean(staff)}
+                        keyCount={x.key_count}
+                        onOpenUser={admin ? openUserDetail : null}
+                      />
                     )}
 
                     {state === "可报名" &&

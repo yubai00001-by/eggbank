@@ -1605,6 +1605,50 @@ export function AdminRulesForm({ rules, saving, onSave }) {
   );
 }
 
+export function AdminWinnerDisplay({
+  mode = "list",
+  saving = false,
+  onChange,
+}) {
+  const cur = mode === "nest" ? "nest" : "list";
+  const nestOn = cur === "nest";
+  return (
+    <article>
+      <div className="row">
+        <div>
+          <div className="tag-row">
+            <h2 style={{ margin: 0 }}>中奖鸡窝样式</h2>
+            <span className={"chip " + (nestOn ? "badge-open" : "badge-done")}>
+              {nestOn ? "已开启" : "已关闭 · 常规列表"}
+            </span>
+          </div>
+          <small className="muted">
+            默认关闭（显示常规列表），开启后已开奖场次的中奖头像躺在鸡窝里。
+          </small>
+        </div>
+        <div className="filters" style={{ margin: 0 }}>
+          {[
+            ["list", "常规列表"],
+            ["nest", "鸡窝"],
+          ].map(([val, label]) => (
+            <button
+              key={val}
+              type="button"
+              className={cur === val ? "on" : "lite"}
+              disabled={saving}
+              onClick={() => {
+                if (cur !== val) onChange?.(val);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+    </article>
+  );
+}
+
 export function AdminPresetCopy({
   enabled = false,
   bank = "",

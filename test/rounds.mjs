@@ -1773,3 +1773,181 @@ test("duplicate display names are disambiguated and searchable by @username, gui
   assert.equal(admCms.items[0].anon, true);
   assert.equal(admCms.items[0].authorUsername, "momo_first");
 });
+
+test("settled pool winners visibility for donors/members/admins, claimOnly isolation, and winner_display switch", async () => {
+  const admin = await user("wn_adm", ["active"], {
+    admin: true,
+    donor: true,
+    member: true,
+  });
+  const donorA = await user("wn_donor_a", ["base"], { donor: true });
+  const donorB = await user("wn_donor_b", ["base"], { donor: true });
+  const win1 = await user("200000000000000001", ["active"], { member: true });
+  const win2 = await user("200000000000000002", ["active"], { member: true });
+  const bystander = await user("200000000000000003", ["active"], {
+    member: true,
+  });
+
+  const now = Date.now();
+  await DB.batch([
+    q3(
+      "insert or replace into events values('identity:200000000000000001','200000000000000001','identity','',?,?)",
+      JSON.stringify({
+        name: "小鸡一号",
+        username: "chick_one",
+        avatar: null,
+      }),
+      now,
+    ),
+    q3(
+      "insert or replace into events values('identity:200000000000000002','200000000000000002','identity','',?,?)",
+      JSON.stringify({
+        name: "小鸡二号",
+        username: "chick_two",
+        avatar: null,
+      }),
+      now,
+    ),
+  ]);
+
+  // Clean active tea slate so donorA + donorB co-donate into one shared tea round
+  await q3(
+    "update pools set status='withdrawn' where duration_preset='slow' and status in ('open','scheduled','paused')",
+  ).run();
+  await donorA("donate", {
+    title: "wn_tea_a",
+    kind: "tea",
+    releaseMode: "now",
+    codes: "TEST-WN-A",
+    baseUrl: "https://api.wn.example/v1",
+    modelItems: [{ model: "4C", usage: "10次" }],
+    expireLabel: "长期有效",
+  });
+  await donorB("donate", {
+    title: "wn_tea_b",
+    kind: "tea",
+    releaseMode: "now",
+    codes: "TEST-WN-B",
+    baseUrl: "https://api.wn.example/v1",
+    modelItems: [{ model: "4N", usage: "20次" }],
+    expireLabel: "长期有效",
+  });
+  const teaPool = (await admin("list", { skipInventory: true })).rows.find(
+    (r) => r.kind === "tea" && r.status === "scheduled",
+  );
+  assert.ok(teaPool);
+  assert.equal(teaPool.winners, undefined); // Active unsettled pool never exposes winners
+
+  await win1("join", { id: teaPool.id });
+  await win2("join", { id: teaPool.id });
+  await admin("draw_now", { id: teaPool.id });
+
+  // win1 claims and marks "ok"; win2 hasn't claimed yet
+  const w1Row = (await win1("list", { skipInventory: true })).rows.find(
+    (r) => r.id === teaPool.id,
+  );
+  assert.ok(w1Row.prize);
+  await win1("claim", { id: w1Row.prize });
+  await win1("feedback", { id: w1Row.prize, value: "ok" });
+
+  // 1) Regular bystander member sees winner names, default avatars, and mine flag — NO uid/claimed/feedback leak
+  const byRow = (await bystander("list", { skipInventory: true })).rows.find(
+    (r) => r.id === teaPool.id,
+  );
+  assert.equal(byRow.winners.length, 2);
+  assert.deepEqual(
+    byRow.winners.map((w) => w.name).sort(),
+    ["小鸡一号", "小鸡二号"],
+  );
+  for (const w of byRow.winners) {
+    assert.match(w.avatar, /embed\/avatars/);
+    assert.equal(w.mine, false);
+    assert.equal("uid" in w, false);
+    assert.equal("username" in w, false);
+    assert.equal("claimed" in w, false);
+    assert.equal("feedback" in w, false);
+    assert.equal("myEgg" in w, false);
+  }
+  const w1Self = (await win1("list", { skipInventory: true })).rows
+    .find((r) => r.id === teaPool.id)
+    .winners.find((w) => w.name === "小鸡一号");
+  assert.equal(w1Self.mine, true);
+
+  // 2) Both co-donors (蛋妈 A & B) see all winners + claimed + feedback + myEgg ownership, still without raw uid
+  const daRow = (await donorA("list", { skipInventory: true })).rows.find(
+    (r) => r.id === teaPool.id,
+  );
+  const dbRow = (await donorB("list", { skipInventory: true })).rows.find(
+    (r) => r.id === teaPool.id,
+  );
+  assert.equal(daRow.own, 1);
+  assert.equal(dbRow.own, 1);
+  assert.equal(daRow.winners.length, 2);
+  assert.equal(daRow.winners.filter((w) => w.myEgg).length, 1);
+  assert.equal(dbRow.winners.filter((w) => w.myEgg).length, 1);
+  const daChick1 = daRow.winners.find((w) => w.name === "小鸡一号");
+  const daChick2 = daRow.winners.find((w) => w.name === "小鸡二号");
+  assert.equal(daChick1.claimed, true);
+  assert.equal(daChick1.feedback, "ok");
+  assert.equal(daChick2.claimed, false);
+  assert.equal(daChick2.feedback, null);
+  assert.equal("uid" in daChick1, false);
+
+  // 3) Admin sees uid + username for profile drill-down
+  const admRow = (await admin("list", { skipInventory: true })).rows.find(
+    (r) => r.id === teaPool.id,
+  );
+  const admChick1 = admRow.winners.find((w) => w.name === "小鸡一号");
+  assert.equal(admChick1.uid, "200000000000000001");
+  assert.equal(admChick1.username, "chick_one");
+
+  // 4) claimOnly user does NOT see other winners, and public guest garden() does NOT leak winner names
+  const sWin2 = await q3(
+    "select * from sessions where uid='200000000000000002'",
+  ).first();
+  const claimOnlyList = await business(
+    e,
+    sWin2,
+    { claimOnly: true },
+    { action: "list", skipInventory: true },
+    true,
+    new Request(origin),
+  );
+  const claimOnlyRow = claimOnlyList.rows.find((r) => r.id === teaPool.id);
+  assert.ok(claimOnlyRow.prize);
+  assert.equal(claimOnlyRow.winners, undefined);
+  const pubGarden = await garden(e);
+  assert.ok(!JSON.stringify(pubGarden).includes("小鸡一号"));
+
+  // 5) Admin winner_display two-version toggle (default OFF / unset -> enable "nest" -> disable "list")
+  assert.equal(
+    (await bystander("list", { skipInventory: true })).settings.winner_display,
+    undefined,
+  );
+  await assert.rejects(
+    bystander("setting", { name: "winner_display", value: "nest" }),
+    { status: 403 },
+  );
+  await assert.rejects(
+    admin("setting", { name: "winner_display", value: "grid" }),
+    { status: 403 },
+  );
+  const toNest = await admin("setting", {
+    name: "winner_display",
+    value: "nest",
+  });
+  assert.match(toNest.msg, /开启鸡窝/);
+  assert.equal(
+    (await bystander("list", { skipInventory: true })).settings.winner_display,
+    "nest",
+  );
+  const toList = await admin("setting", {
+    name: "winner_display",
+    value: "list",
+  });
+  assert.match(toList.msg, /常规列表/);
+  assert.equal(
+    (await bystander("list", { skipInventory: true })).settings.winner_display,
+    "list",
+  );
+});

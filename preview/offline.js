@@ -25,6 +25,7 @@ const rounds = [],
     short_mult: 5,
     tea_min: 300,
     tea_cap: 100,
+    winner_display: "list",
     preset_copy_enabled: "0",
     preset_copy_bank: "",
   };
@@ -317,7 +318,12 @@ function garden() {
       thanks: threads.filter((m) => m.pool === x.id && m.share && x.screen)
         .length,
     }));
-  const { preset_copy_enabled, preset_copy_bank, ...publicConfig } = settings;
+  const {
+    preset_copy_enabled,
+    preset_copy_bank,
+    winner_display: _wd,
+    ...publicConfig
+  } = settings;
   const presetCopyEnabled = preset_copy_enabled === "1";
   const presetCopies = presetCopyEnabled
     ? parsePresetBank(preset_copy_bank || "")
@@ -623,6 +629,7 @@ export async function simulate(path, b = {}) {
     );
 
     who = "admin";
+    settings.winner_display = "list";
     settings.preset_copy_enabled = "0";
     settings.preset_copy_bank = [
       "妲己可以眩晕我1.5秒，张良可以控制我2.2秒。东皇也可以控制我2.2秒，墨子大招能眩晕我3.3秒。弈星大招可以限制我四秒。老夫子大招能困住我五秒。可是%name的魅力却困了我一辈子",
@@ -786,25 +793,55 @@ export async function simulate(path, b = {}) {
             (!b.mine || owns(y) || who in y.tickets),
         )
         .slice(b.page * 50, b.page * 50 + 50)
-        .map((y) => ({
-          ...Object.fromEntries(
-            Object.entries(y).filter(
-              ([k]) => !["codes", "winners"].includes(k),
+        .map((y) => {
+          const isOwn = owns(y);
+          const isStaff = manager();
+          const winners =
+            y.status === "settled"
+              ? (y.awarded || []).map((a) => {
+                  const prof = demoProfile(a.winner);
+                  return {
+                    slot: a.slot,
+                    name: prof.name || a.winner,
+                    avatar: null,
+                    mine: a.winner === who,
+                    ...(isOwn || isStaff
+                      ? {
+                          claimed: !!y.seen[a.winner],
+                          feedback: y.feedbacks[a.winner] || null,
+                          myEgg: a.donor === who,
+                        }
+                      : {}),
+                    ...(isStaff
+                      ? {
+                          uid: a.winner,
+                          username: prof.username || "",
+                        }
+                      : {}),
+                  };
+                })
+              : undefined;
+          return {
+            ...Object.fromEntries(
+              Object.entries(y).filter(
+                ([k]) => !["codes", "winners", "awarded"].includes(k),
+              ),
             ),
-          ),
-          own: owns(y),
-          author: manager() ? y.author : undefined,
-          authorName: manager() ? demoProfile(y.author).name : undefined,
-          authorUsername: manager() ? demoProfile(y.author).username : undefined,
-          authorNick: manager() ? demoProfile(y.author).nick : undefined,
-          conflict: clash(y),
-          joined: who in y.tickets,
-          prize: y.winners[who] ? y.id : null,
-          claimed: !!y.seen[who],
-          feedback: y.feedbacks[who],
-          review: findReview(y.id, who)?.status || null,
-          current_count: Object.keys(y.tickets).length,
-        })),
+            ...(winners !== undefined ? { winners } : {}),
+            own: isOwn,
+            author: isStaff ? y.author : undefined,
+            authorName: isStaff ? demoProfile(y.author).name : undefined,
+            authorUsername: isStaff ? demoProfile(y.author).username : undefined,
+            authorNick: isStaff ? demoProfile(y.author).nick : undefined,
+            conflict: clash(y),
+            joined: who in y.tickets,
+            prize: y.winners[who] ? y.id : null,
+            claimed: !!y.seen[who],
+            feedback: y.feedbacks[who],
+            review: findReview(y.id, who)?.status || null,
+            current_count: Object.keys(y.tickets).length,
+          };
+        }),
     };
   }
   if (act === "admin_data") {
@@ -1604,7 +1641,7 @@ export async function simulate(path, b = {}) {
     return ok("演示模式：已记录强制下线操作");
   }
   if (act === "draw_now") {
-    if (!x || x.frozen || !["open", "paused"].includes(x.status))
+    if (!x || x.frozen || !["scheduled", "open", "paused"].includes(x.status))
       fail("当前场次不可提前开奖");
     x.draw_at = now();
     settle();
@@ -1924,6 +1961,12 @@ export async function simulate(path, b = {}) {
     if (!manager()) fail("仅管理员可修改站点设置");
     if (b.name === "playlist")
       fail("离线体验不连接外部音源，请在唱片机选择本地音频");
+    if (b.name === "winner_display") {
+      const next = b.value === "nest" ? "nest" : "list";
+      settings.winner_display = next;
+      logAudit("setting", b.name, next);
+      return ok(next === "nest" ? "已开启鸡窝展示" : "已关闭鸡窝，使用常规列表");
+    }
     if (b.name === "preset_copy_enabled") {
       const next = b.value === "1" ? "1" : "0";
       settings.preset_copy_enabled = next;

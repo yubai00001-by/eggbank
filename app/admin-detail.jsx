@@ -1,5 +1,6 @@
 "use client";
 import React, { useEffect, useState, useCallback } from "react";
+import { WinnerShowcase } from "./winners.jsx";
 
 const POOL_STATUS_LABELS = {
   review: "留存待放",
@@ -397,6 +398,7 @@ function PoolEditForm({ pool, pendingKey, run, onSaved }) {
 
 function PoolInspector({
   id,
+  winnerDisplay = "list",
   fetchRound,
   run,
   pendingKey,
@@ -443,6 +445,20 @@ function PoolInspector({
   const { pool, tickets = [], vault = [], unassignedCount = 0 } = detail;
   const invalidCount = vault.filter((v) => v.feedback === "invalid").length;
   const activeWinsCount = vault.filter((v) => v.winner && v.winActive).length;
+  const poolWinners =
+    pool.status === "settled"
+      ? vault
+          .filter((v) => v.winner)
+          .map((v) => ({
+            slot: v.slot,
+            uid: v.winner,
+            name: v.winnerName || v.winner,
+            username: v.winnerUsername || "",
+            avatar: v.winnerAvatar || null,
+            claimed: Boolean(v.firstView),
+            feedback: v.feedback || null,
+          }))
+      : [];
 
   const exportCsv = () => {
     const rows = vault.map((v) => [
@@ -535,6 +551,15 @@ function PoolInspector({
           <br />
           开放：{fmtFull(pool.opens_at)} · 开奖：{fmtFull(pool.closed_at || pool.draw_at)}
         </small>
+        {pool.status === "settled" && (
+          <WinnerShowcase
+            winners={poolWinners}
+            mode={winnerDisplay}
+            staff
+            keyCount={pool.key_count}
+            onOpenUser={onOpenUser}
+          />
+        )}
         <div className="filters" style={{ marginTop: 8, marginBottom: 0 }}>
           <button type="button" className="lite" onClick={load} disabled={loading}>
             {loading ? "刷新中…" : "刷新详情"}
@@ -1592,6 +1617,7 @@ function UserInspector({
 
 export function AdminInspectorModal({
   stack,
+  winnerDisplay = "list",
   paused = false,
   onBack,
   onClose,
@@ -1657,6 +1683,7 @@ export function AdminInspectorModal({
           <PoolInspector
             key={"pool:" + current.id}
             id={current.id}
+            winnerDisplay={winnerDisplay}
             fetchRound={fetchRound}
             run={run}
             pendingKey={pendingKey}
