@@ -2118,3 +2118,240 @@ test("reheat egg: regular member reheats without donor role, preserves original 
   const admUserMom = await admin("admin_user", { who: "rh_mom" });
   assert.equal(admUserMom.profile.donatedTotal, 1); // No double-count in donatedTotal!
 });
+
+test("audit regressions: 30d hold retention, anon reheat privacy, stats/ledger reheat reconciliation, delete unlock, multi-word models, draft withdraw privacy, edit guards, strict approve when, SSRF dot/localhost, tea auto-settle", async () => {
+  const admin = await user("au_adm", ["active"], {
+    admin: true,
+    donor: true,
+    member: true,
+  });
+  const mom = await user("au_mom", ["base"], { donor: true });
+  const m1 = await user("400000000000000001", ["active"], { member: true });
+  const m2 = await user("400000000000000002", ["active"], { member: true });
+  const now = Date.now();
+  await DB.batch([
+    q3(
+      "insert or replace into events values('identity:400000000000000001','400000000000000001','identity','',?,?)",
+      JSON.stringify({ name: "审计甲", username: "audit_a", avatar: null }),
+      now,
+    ),
+    q3(
+      "insert or replace into events values('identity:400000000000000002','400000000000000002','identity','',?,?)",
+      JSON.stringify({ name: "审计乙", username: "audit_b", avatar: null }),
+      now,
+    ),
+  ]);
+
+  // 1) tick() must NEVER delete active 'held' or 'appeal' reviews > 30 days old, only 'released'
+  const oldAt = now - 40 * 86400000;
+  await DB.batch([
+    q3(
+      "insert or replace into pools(id,donor,title,status,opens_at,draw_at,key_count,max_participants,full_action,duration_preset) values('au_rev_p','au_mom','rev','settled',?,?,1,1,'lock','flash')",
+      oldAt - 60000,
+      oldAt,
+    ),
+    q3("insert or replace into reviews values('400000000000000001','au_rev_p','held','永久暂缓',?)", oldAt),
+    q3("insert or replace into reviews values('400000000000000002','au_rev_p','appeal','申诉中',?)", oldAt),
+    q3("insert or replace into reviews values('au_adm','au_rev_p','released','已放行',?)", oldAt),
+  ]);
+  await tick(e);
+  const surv = (
+    await q3("select uid, status from reviews where pool='au_rev_p'").all()
+  ).results;
+  assert.equal(surv.length, 2);
+  assert.ok(surv.some((r) => r.status === "held"));
+  assert.ok(surv.some((r) => r.status === "appeal"));
+
+  // 2) Draft withdraw & unopened hideUntilOpen withdraw must NOT leak into public list()
+  await mom("donate", {
+    title: "au_secret_draft",
+    kind: "flash",
+    releaseMode: "hold",
+    codes: "TEST-AU-DRAFT",
+    baseUrl: "https://api.au.example/v1",
+    modelItems: [{ model: "3.1 Pro", usage: "20次" }],
+    expireLabel: "长期有效",
+  });
+  const draftRow = (await mom("list", { skipInventory: true })).rows.find((r) =>
+    r.title.startsWith("au_secret_draft"),
+  );
+  // approve rejects past/invalid when instead of publishing immediately
+  await assert.rejects(
+    mom("approve", { id: draftRow.id, when: Date.now() - 1000 }),
+    { status: 400 },
+  );
+  await assert.rejects(
+    mom("approve", { id: draftRow.id, when: "not-a-timestamp" }),
+    { status: 400 },
+  );
+  await mom("withdraw", { id: draftRow.id });
+  assert.equal(
+    (await m1("list", { skipInventory: true })).rows.some(
+      (r) => r.id === draftRow.id,
+    ),
+    false,
+  );
+
+  // 3) Unopened anon reheat: privacy redaction, Report stats reconciliation, ledger unclaimed/winner filter, delete unlock
+  const statsBefore = (await admin("list", { skipInventory: true })).stats;
+  await mom("donate", {
+    title: "au_reheat_src",
+    kind: "flash",
+    releaseMode: "now",
+    codes: "TEST-AU-RH-1",
+    baseUrl: "https://api.au.example/v1",
+    modelItems: [{ model: "3.1 Pro", usage: "20次" }],
+    expireLabel: "长期有效",
+    privacy: "anon",
+  });
+  const pSrc = (await mom("list", { skipInventory: true })).rows.find((r) =>
+    r.title.startsWith("au_reheat_src"),
+  );
+  // adminEditPool on anonymous pool without changing alias keeps named=false
+  await admin("admin_edit_pool", {
+    id: pSrc.id,
+    alias: "暖心蛋妈妈",
+    note: "仅改说明",
+  });
+  assert.equal((await admin("admin_pool", { id: pSrc.id })).pool.named, false);
+
+  await m1("join", { id: pSrc.id });
+  // adminEditPool rejects lowering maxParticipants to current_count on active full_action='draw' pool even if fullAction omitted
+  await q3("update pools set full_action='draw' where id=?", pSrc.id).run();
+  await assert.rejects(
+    admin("admin_edit_pool", { id: pSrc.id, maxParticipants: 1 }),
+    { status: 400 },
+  );
+  await admin("draw_now", { id: pSrc.id });
+  const m1Src = (await m1("list", { skipInventory: true })).rows.find(
+    (r) => r.id === pSrc.id,
+  );
+  assert.ok(m1Src.prize);
+
+  // m1 reheats UNOPENED and ANONYMOUSLY
+  const rh = await m1("reheat", {
+    id: m1Src.prize,
+    kind: "flash",
+    note: "没拆封回锅",
+    anon: true,
+  });
+  // Non-admin list must NOT expose fromPool, and original donor must NOT see reheated=true on anonymous reheater!
+  const m2RhRow = (await m2("list", { skipInventory: true })).rows.find(
+    (r) => r.id === rh.poolId,
+  );
+  assert.equal("fromPool" in m2RhRow && m2RhRow.fromPool !== undefined, false);
+  const momSrcAfter = (await mom("list", { skipInventory: true })).rows.find(
+    (r) => r.id === pSrc.id,
+  );
+  assert.equal(momSrcAfter.winners[0].reheated, false);
+  // Admin STILL sees reheated=true
+  const admSrcAfter = (await admin("list", { skipInventory: true })).rows.find(
+    (r) => r.id === pSrc.id,
+  );
+  assert.equal(admSrcAfter.winners[0].reheated, true);
+
+  // Report stats must NOT double-count or leave stuck unclaimed count!
+  const statsDuringRh = (await admin("list", { skipInventory: true })).stats;
+  assert.equal(statsDuringRh.donated, statsBefore.donated + 1);
+  assert.equal(statsDuringRh.queued, statsBefore.queued + 1);
+  assert.equal(statsDuringRh.awarded, statsBefore.awarded);
+
+  // Ledger: side='winner' excludes un-awarded rows; status='unclaimed' excludes superseded reheated row
+  const ledWin = await admin("admin_ledger", {
+    side: "winner",
+    query: "au_reheat_src",
+  });
+  assert.ok(ledWin.items.every((it) => Boolean(it.winner)));
+  const ledUnclaimed = await admin("admin_ledger", {
+    status: "unclaimed",
+    query: "au_reheat_src",
+  });
+  assert.equal(
+    ledUnclaimed.items.some((it) => it.pool === pSrc.id && it.winner === "400000000000000001"),
+    false,
+  );
+
+  // Deleting UNSETTLED reheated pool unlocks v1 for m1 cleanly!
+  await admin("delete", { id: rh.poolId });
+  const claimUnlocked = await m1("claim", { id: m1Src.prize });
+  assert.equal(claimUnlocked.plain, "TEST-AU-RH-1");
+
+  // 4) Tea-pool reheat preserves multi-word model names ("3.1 Pro", "3.8 Flash") & immediate tea donate auto-settles expired prior tea
+  await q3(
+    "update pools set status='withdrawn' where duration_preset='slow' and status in ('open','scheduled','paused','closed')",
+  ).run();
+  await mom("donate", {
+    title: "au_tea_1",
+    kind: "tea",
+    releaseMode: "now",
+    codes: "TEST-AU-TEA-1",
+    baseUrl: "https://api.au.example/v1",
+    modelItems: [
+      { model: "3.1 Pro", usage: "20次" },
+      { model: "3.8 Flash", usage: "50次" },
+    ],
+    expireLabel: "7天",
+  });
+  const tea1 = (await admin("list", { skipInventory: true })).rows.find(
+    (r) => r.kind === "tea" && r.status === "scheduled",
+  );
+  await m2("join", { id: tea1.id });
+  // Expire tea1 WITHOUT manually settling first, then immediately donate tea2 -> must auto-settle tea1 and succeed!
+  await q3(
+    "update pools set opens_at=?, draw_at=? where id=?",
+    now - 18001000,
+    now - 500,
+    tea1.id,
+  ).run();
+  await mom("donate", {
+    title: "au_tea_2",
+    kind: "tea",
+    releaseMode: "now",
+    codes: "TEST-AU-TEA-2",
+    baseUrl: "https://api.au.example/v1",
+    modelItems: [{ model: "4C", usage: "10次" }],
+    expireLabel: "7天",
+  });
+  assert.equal(
+    await q3("select status from pools where id=?", tea1.id).first("status"),
+    "settled",
+  );
+  const m2TeaPrize = (await m2("list", { skipInventory: true })).rows.find(
+    (r) => r.id === tea1.id,
+  ).prize;
+  const rhTea = await m2("reheat", { id: m2TeaPrize, kind: "flash" });
+  const rhTeaPool = (await admin("admin_pool", { id: rhTea.poolId })).pool;
+  assert.deepEqual(rhTeaPool.modelItems, [
+    { model: "3.1 Pro", usage: "20次" },
+    { model: "3.8 Flash", usage: "50次" },
+  ]);
+
+  // 5) verifyKeys SSRF blocks trailing-dot localhost, *.localhost, and trailing-dot self-origin
+  const sMom = await q3("select * from sessions where uid='au_mom'").first();
+  for (const badUrl of [
+    "https://localhost./v1",
+    "https://sub.localhost/v1",
+    "https://bank.invalid./v1",
+    "https://svc.local./v1",
+  ]) {
+    await assert.rejects(
+      business(
+        e,
+        sMom,
+        { donor: true },
+        {
+          action: "donate",
+          title: "ssrf2",
+          kind: "flash",
+          codes: "sk-ssrf2",
+          baseUrl: badUrl,
+          modelItems: [{ model: "4C", usage: "1次" }],
+          expireLabel: "7天",
+        },
+        false,
+        new Request(origin),
+      ),
+      { status: 400 },
+    );
+  }
+});

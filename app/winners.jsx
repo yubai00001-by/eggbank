@@ -1,5 +1,5 @@
 "use client";
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useId } from "react";
 
 const COLLAPSE_LIMIT = 18;
 
@@ -53,11 +53,13 @@ function WinnerAvatar({ src, uid, name, slot, size = 34, className = "" }) {
           if (!triedDefault && uid && /^\d+$/.test(String(uid))) {
             try {
               const idx = Number((BigInt(uid) >> 22n) % 6n);
+              const fallbackUrl =
+                "https://cdn.discordapp.com/embed/avatars/" + idx + ".png";
               setTriedDefault(true);
-              setImgSrc(
-                "https://cdn.discordapp.com/embed/avatars/" + idx + ".png",
-              );
-              return;
+              if (fallbackUrl !== imgSrc) {
+                setImgSrc(fallbackUrl);
+                return;
+              }
             } catch {}
           }
           setImgSrc("");
@@ -419,6 +421,7 @@ function buildSanziNestLayout(count, hasMoreTile, seedKey) {
     ryOutTop,
     ryOutBot,
     avSize,
+    numRows,
     slots,
     eggs,
     outerBowlPath,
@@ -466,10 +469,10 @@ function SanziNestView({
     [shown.length, hasMoreTile, seedKey],
   );
 
-  const gradId = useMemo(
-    () => "nh-" + (hashStr(seedKey) % 1000000),
-    [seedKey],
-  );
+  const uidGrad = useId();
+  const gradId = "nh-" + uidGrad.replace(/[^a-zA-Z0-9_-]/g, "");
+  const frontZ = geo.numRows + 2;
+  const activeZ = geo.numRows + 4;
 
   const renderDecoEgg = (egg, idx) => (
     <span
@@ -514,6 +517,8 @@ function SanziNestView({
         style={{
           width: `min(100%, ${geo.stageW}px)`,
           aspectRatio: `${geo.stageW} / ${geo.stageH}`,
+          "--sanzi-front-z": frontZ,
+          "--sanzi-active-z": activeZ,
         }}
       >
         {/* Layer 1: Ground shadow, woven 360° 馓子 rim, deep shadowed hollow & crisp floor hay */}
@@ -583,7 +588,7 @@ function SanziNestView({
               width: ((geo.avSize / geo.stageW) * 100).toFixed(2) + "%",
               height: ((geo.avSize / geo.stageH) * 100).toFixed(2) + "%",
               "--chick-tilt": `${pos.tilt}deg`,
-              zIndex: isActive ? 8 : 2 + pos.row,
+              zIndex: isActive ? activeZ : 2 + pos.row,
             };
             const inner = (
               <>

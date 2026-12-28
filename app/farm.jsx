@@ -469,11 +469,11 @@ button.danger{background:#c84333;color:#fff}
 .sanzi-nest-stage{position:relative;user-select:none;margin:2px 0 4px}
 .sanzi-svg{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}
 .sanzi-svg-back{z-index:1}
-.sanzi-svg-front{z-index:6}
+.sanzi-svg-front{z-index:var(--sanzi-front-z,6)}
 .sanzi-clutch{position:absolute;inset:0}
 .sanzi-chick{all:unset;box-sizing:border-box;position:absolute;display:flex;align-items:center;justify-content:center;transform:translate(-50%,-50%) rotate(var(--chick-tilt,0deg));transition:transform .16s cubic-bezier(.2,.9,.3,1.2);outline:none}
 .sanzi-chick.clickable{cursor:pointer}
-.sanzi-chick.is-active,.sanzi-chick:hover,.sanzi-chick:focus-visible{transform:translate(-50%,calc(-50% - 7px)) scale(1.12) rotate(0deg);z-index:8!important}
+.sanzi-chick.is-active,.sanzi-chick:hover,.sanzi-chick:focus-visible{transform:translate(-50%,calc(-50% - 7px)) scale(1.12) rotate(0deg);z-index:var(--sanzi-active-z,8)!important}
 .sanzi-chick .sanzi-av{width:100%;height:100%;border:2.2px solid #fffdf4;box-shadow:0 4px 5px #26140590}
 .sanzi-chick.is-mine .sanzi-av{border-color:#ffd463;box-shadow:0 0 0 2px #b8660c,0 4px 6px #26140599}
 .sanzi-chick.is-myegg .sanzi-av{border-color:#97f0cd;box-shadow:0 0 0 1.5px #1d5d47,0 4px 5px #26140590}
@@ -486,7 +486,7 @@ button.danger{background:#c84333;color:#fff}
 .sanzi-deco-egg.cream{background:#fff6dc}
 .sanzi-deco-egg.tan{background:#e7ab6d}
 .sanzi-more-egg{all:unset;box-sizing:border-box;cursor:pointer;position:absolute;transform:translate(-50%,-50%);display:flex;align-items:center;justify-content:center;border-radius:50%;border:1.8px dashed #fff3c4;background:#593617e6;color:#ffe7a0;font-size:12px;font-weight:800;box-shadow:0 3px 5px #24130485}
-.sanzi-more-egg:hover{background:#73471f;z-index:8!important}
+.sanzi-more-egg:hover{background:#73471f;z-index:var(--sanzi-active-z,8)!important}
 .sanzi-roster{display:flex;align-items:center;gap:4px 6px;flex-wrap:wrap;margin-top:2px}
 .sanzi-name-tag{all:unset;box-sizing:border-box;display:inline-flex;align-items:center;gap:3px;padding:1px 7px;border-radius:999px;background:#f4ecd0;border:1.2px solid #d2c195;color:#4a3319;font-size:12px;font-weight:600;line-height:1.35}
 .sanzi-name-tag.clickable{cursor:pointer}

@@ -460,6 +460,8 @@ export async function adminLedger(e, b) {
     if (side === "winner") push("v.winner = ?", who);
     else if (side === "donor") push("v.donor = ?", who);
     else push("(v.donor = ? or v.winner = ?)", who, who);
+  } else if (side === "winner") {
+    push("v.winner is not null");
   }
   if (query) {
     const like = "%" + query + "%";
@@ -501,7 +503,9 @@ export async function adminLedger(e, b) {
     }
   }
   if (status === "unclaimed")
-    push("v.winner is not null and v.first_view is null");
+    push(
+      "v.winner is not null and v.first_view is null and not exists(select 1 from events evRh where evRh.id='reheat:'||v.id)",
+    );
   else if (status === "claimed")
     push("v.winner is not null and v.first_view is not null");
   else if (status === "invalid") push("v.feedback = 'invalid'");
@@ -527,6 +531,7 @@ export async function adminLedger(e, b) {
         r.status reviewStatus, r.reason reviewReason,
         evD.detail donorIdentity, evW.detail winnerIdentity,
         (select detail from events where id='reheat:'||v.id) reheatDetail,
+        (select p2.id from pools p2 where p2.id=(select json_extract(detail,'$.toPool') from events where id='reheat:'||v.id)) reheatToPoolId,
         exists(select 1 from wins w where w.pool=v.pool and w.uid=v.winner) winActive
        ${baseFrom} ${where}
        order by coalesce(v.first_view, p.closed_at, p.draw_at, 0) desc, v.rowid desc
@@ -567,9 +572,7 @@ export async function adminLedger(e, b) {
         drawAt: row.draw_at || null,
         winActive: !!row.winActive,
         reheated: Boolean(row.reheatDetail),
-        reheatToPool: row.reheatDetail
-          ? parseJson(row.reheatDetail, {}).toPool || null
-          : null,
+        reheatToPool: row.reheatToPoolId || null,
         isReheatPool: Boolean(row.poolReheated),
         ...desc,
       };
@@ -592,10 +595,16 @@ export async function adminPool(e, id) {
   if (!pool) fail(404, "场次不存在或已删除");
   const meta = parseJson(pool.rules_json, {});
 
-  const [ticketsRes, vaultRes, answersRes, signalsRes, unassignedRow] =
-    await Promise.all([
-      e.DB.prepare(
-        `select t.uid, t.joined_at,
+  const [
+    ticketsRes,
+    vaultRes,
+    answersRes,
+    signalsRes,
+    unassignedRow,
+    fromPoolRow,
+  ] = await Promise.all([
+    e.DB.prepare(
+      `select t.uid, t.joined_at,
           r.status reviewStatus, r.reason reviewReason,
           ban.id banned,
           exists(select 1 from vault v where v.pool=t.pool and v.winner=t.uid) won
@@ -605,35 +614,41 @@ export async function adminPool(e, id) {
          where t.pool=?
          order by t.joined_at asc
          limit 500`,
-      )
-        .bind(id)
-        .all(),
-      e.DB.prepare(
-        `select v.*, r.status reviewStatus, r.reason reviewReason,
+    )
+      .bind(id)
+      .all(),
+    e.DB.prepare(
+      `select v.*, r.status reviewStatus, r.reason reviewReason,
           (select detail from events where id='reheat:'||v.id) reheatDetail,
+          (select p2.id from pools p2 where p2.id=(select json_extract(detail,'$.toPool') from events where id='reheat:'||v.id)) reheatToPoolId,
           exists(select 1 from wins w where w.pool=v.pool and w.uid=v.winner) winActive
          from vault v
          left join reviews r on r.pool=v.pool and r.uid=v.winner
          where v.pool=?
          order by v.slot asc
          limit 500`,
-      )
-        .bind(id)
-        .all(),
-      e.DB.prepare(
-        "select actor, detail from events where target=? and kind='answer' order by at desc limit 500",
-      )
-        .bind(id)
-        .all(),
-      e.DB.prepare("select uid, net, agent from signals where pool=?")
-        .bind(id)
-        .all(),
-      e.DB.prepare(
-        "select count(*) n from allocations where pool=? and winner is null",
-      )
-        .bind(id)
-        .first(),
-    ]);
+    )
+      .bind(id)
+      .all(),
+    e.DB.prepare(
+      "select actor, detail from events where target=? and kind='answer' order by at desc limit 500",
+    )
+      .bind(id)
+      .all(),
+    e.DB.prepare("select uid, net, agent from signals where pool=?")
+      .bind(id)
+      .all(),
+    e.DB.prepare(
+      "select count(*) n from allocations where pool=? and winner is null",
+    )
+      .bind(id)
+      .first(),
+    meta.fromPool
+      ? e.DB.prepare("select id from pools where id=?")
+          .bind(meta.fromPool)
+          .first()
+      : Promise.resolve(null),
+  ]);
 
   const answerMap = new Map();
   for (const a of answersRes.results) {
@@ -721,9 +736,7 @@ export async function adminPool(e, id) {
         reviewReason: v.reviewReason || "",
         winActive: !!v.winActive,
         reheated: Boolean(v.reheatDetail),
-        reheatToPool: v.reheatDetail
-          ? parseJson(v.reheatDetail, {}).toPool || null
-          : null,
+        reheatToPool: v.reheatToPoolId || null,
         ...desc,
       };
     }),
@@ -756,6 +769,7 @@ export async function adminPool(e, id) {
       full_action: pool.full_action,
       duration_preset: pool.duration_preset,
       ...meta,
+      fromPool: fromPoolRow?.id || null,
       roster,
       canKick,
     },
@@ -826,9 +840,9 @@ export async function adminEditPool(e, uid, b) {
   }
   if (b.alias !== undefined && !isTea) {
     const al = txt(b.alias, 24);
-    if (al) {
+    if (al && al !== (m.alias || "")) {
       m.alias = al;
-      m.named = true;
+      if (!["暖心蛋妈妈", "社区赠蛋"].includes(al)) m.named = true;
       changes.push("alias");
     }
   }
@@ -871,13 +885,13 @@ export async function adminEditPool(e, uid, b) {
     }
     if (b.fullAction !== undefined) {
       const fa = b.fullAction === "draw" ? "draw" : "lock";
-      if (fa === "draw" && a.current_count >= nextMax && a.status !== "review")
-        fail(400, "当前人数已满，请先调高人数上限或直接点「立即开奖」");
       if (fa !== nextFull) {
         nextFull = fa;
         changes.push("full:" + fa);
       }
     }
+    if (nextFull === "draw" && a.current_count >= nextMax && a.status !== "review")
+      fail(400, "当前人数已满，请先调高人数上限或直接点「立即开奖」");
     if (b.opensAt !== undefined && b.opensAt !== null && b.opensAt !== "") {
       const ov = Number(b.opensAt);
       if (!Number.isFinite(ov) || ov <= 0) fail(400, "开放时间格式无效");
@@ -903,11 +917,13 @@ export async function adminEditPool(e, uid, b) {
     }
   }
 
+  const enforceDrawRoom =
+    isEditableActive && nextFull === "draw" && a.status !== "review";
   await commit(
     e,
     [
       q(
-        `update pools set title=?,opens_at=?,draw_at=?,max_participants=?,full_action=?,rules_json=? where id=? and status=? and rules_json=?`,
+        `update pools set title=?,opens_at=?,draw_at=?,max_participants=?,full_action=?,rules_json=? where id=? and status=? and rules_json=? and current_count<=? and (? or current_count<?)`,
         nextTitle,
         nextOpens,
         nextDraw,
@@ -917,6 +933,9 @@ export async function adminEditPool(e, uid, b) {
         id,
         a.status,
         a.rules_json,
+        nextMax,
+        +!enforceDrawRoom,
+        nextMax,
       ),
       q(guard("changes()=1")),
       audit(q, uid, "edit_pool", id, changes.join(",") || "save"),

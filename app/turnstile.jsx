@@ -46,6 +46,7 @@ function SpiritCaptchaModal({ onSuccess, onCancel }) {
   const dragXRef = useRef(0);
   const dragStartRef = useRef(null);
   const submittingRef = useRef(false);
+  const loadSeqRef = useRef(0);
   const timersRef = useRef(new Set());
   const mountedRef = useRef(true);
 
@@ -69,6 +70,9 @@ function SpiritCaptchaModal({ onSuccess, onCancel }) {
   }, []);
 
   const loadChallenge = useCallback(async (errHint) => {
+    const seq = ++loadSeqRef.current;
+    dragStartRef.current = null;
+    setDragging(false);
     setLoading(true);
     dragXRef.current = 0;
     setDragX(0);
@@ -85,14 +89,20 @@ function SpiritCaptchaModal({ onSuccess, onCancel }) {
         credentials: "same-origin",
       });
       const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       if (!res.ok) throw new Error(data.error || "加载拼图失败");
       setChallenge(data);
     } catch (err) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setChallenge(null);
       setStatusState("error");
       setStatusMsg(err?.message || "加载拼图失败，请重试");
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        submittingRef.current = false;
+        setSubmitting(false);
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -127,17 +137,32 @@ function SpiritCaptchaModal({ onSuccess, onCancel }) {
 
     const finalX = dragXRef.current;
     const durationMs = Math.max(1, Math.round(performance.now() - start.startMs));
-    const trail = start.trail;
+    const trail = start.trail.slice();
     if (finalX < 8) {
       dragXRef.current = 0;
       setDragX(0);
       return;
+    }
+    const lastPt = trail[trail.length - 1];
+    if (
+      !lastPt ||
+      Math.abs(lastPt.x - finalX) >= 0.5 ||
+      durationMs > lastPt.t
+    ) {
+      const endPt = {
+        x: finalX,
+        y: start.lastY ?? (lastPt ? lastPt.y : 0),
+        t: Math.max(durationMs, lastPt ? lastPt.t : 0),
+      };
+      if (trail.length >= 360) trail[trail.length - 1] = endPt;
+      else trail.push(endPt);
     }
 
     submittingRef.current = true;
     setSubmitting(true);
     setStatusState("idle");
     setStatusMsg("正在核验轨迹…");
+    let keepLocked = false;
     try {
       const automation = detectAutomation();
       const proof = computeProof(
@@ -167,19 +192,29 @@ function SpiritCaptchaModal({ onSuccess, onCancel }) {
       const data = await res.json().catch(() => ({}));
       if (!mountedRef.current) return;
       if (res.ok && data.verified && data.pass_token) {
+        keepLocked = true;
         setStatusState("ok");
         setStatusMsg("验证通过！");
         scheduleTimer(() => onSuccess(data.pass_token), 220);
       } else {
+        keepLocked = true;
         const msg = data.message || data.error || "未对准，请重试";
+        setStatusState("error");
+        setStatusMsg(msg);
         scheduleTimer(() => loadChallenge(msg), 320);
       }
     } catch {
       if (!mountedRef.current) return;
-      scheduleTimer(() => loadChallenge("网络波动，请重试"), 320);
+      keepLocked = true;
+      const msg = "网络波动，请重试";
+      setStatusState("error");
+      setStatusMsg(msg);
+      scheduleTimer(() => loadChallenge(msg), 320);
     } finally {
-      submittingRef.current = false;
-      if (mountedRef.current) setSubmitting(false);
+      if (!keepLocked) {
+        submittingRef.current = false;
+        if (mountedRef.current) setSubmitting(false);
+      }
     }
   }, [challenge, loadChallenge, onSuccess, scheduleTimer]);
 
@@ -188,11 +223,13 @@ function SpiritCaptchaModal({ onSuccess, onCancel }) {
     ev.preventDefault();
     ev.currentTarget.setPointerCapture?.(ev.pointerId);
     const now = performance.now();
+    const y0 = Math.round(ev.clientY);
     dragStartRef.current = {
       clientX: ev.clientX,
       startMs: now,
+      lastY: y0,
       trusted: ev.isTrusted !== false,
-      trail: [{ x: 0, y: Math.round(ev.clientY), t: 0 }],
+      trail: [{ x: 0, y: y0, t: 0 }],
     };
     setDragging(true);
     setStatusState("idle");
@@ -205,14 +242,22 @@ function SpiritCaptchaModal({ onSuccess, onCancel }) {
     const dxVisual = ev.clientX - start.clientX;
     const ratio = Math.max(0, Math.min(1, dxVisual / maxVisualTrack));
     const natX = Math.round(ratio * maxNatX * 10) / 10;
+    const curY = Math.round(ev.clientY);
+    const t = Math.round(performance.now() - start.startMs);
     dragXRef.current = natX;
+    start.lastY = curY;
     setDragX(natX);
-    if (start.trail.length < 360) {
-      start.trail.push({
-        x: natX,
-        y: Math.round(ev.clientY),
-        t: Math.round(performance.now() - start.startMs),
-      });
+    const prev = start.trail[start.trail.length - 1];
+    if (!prev || t - prev.t >= 12 || Math.abs(natX - prev.x) >= 1.5) {
+      if (start.trail.length >= 358) {
+        const compacted = [start.trail[0]];
+        for (let i = 2; i < start.trail.length - 1; i += 2) {
+          compacted.push(start.trail[i]);
+        }
+        compacted.push(start.trail[start.trail.length - 1]);
+        start.trail = compacted;
+      }
+      start.trail.push({ x: natX, y: curY, t: Math.max(t, prev ? prev.t : 0) });
     }
   };
 

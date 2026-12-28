@@ -148,14 +148,11 @@ export async function issueCaptcha(e, subject) {
     .bind(now)
     .run();
 
-  // Pick 3 well-separated horizontal slot positions within [68, WIDTH - PIECE_SIZE - 12]
-  const minX = 68;
-  const maxX = WIDTH - PIECE_SIZE - 12; // 254
-  const span = Math.floor((maxX - minX) / 3); // ~62
+  // Pick 3 non-overlapping horizontal slot positions (each PIECE_SIZE=54, min gap >= 56px)
   const xs = shuffle([
-    randInt(minX, minX + Math.max(4, span - 14)),
-    randInt(minX + span + 4, minX + 2 * span - 12),
-    randInt(minX + 2 * span + 4, maxX),
+    randInt(64, 92),
+    randInt(148, 174),
+    randInt(230, 256),
   ]);
   const sigilIds = shuffle([0, 1, 2, 3, 4]).slice(0, 3);
   const slots = xs.map((x, i) => ({

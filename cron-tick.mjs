@@ -95,7 +95,7 @@ export async function triggerHttpCron(
   return data;
 }
 
-async function runOfflineDirectD1(cfg, d1Persist, d1Id) {
+async function runOfflineDirectD1(cfg, d1Persist, d1Id, mode = "auto") {
   const [{ Miniflare }, { tick, settleAll }] = await Promise.all([
     import("miniflare"),
     import("./worker/rounds.js"),
@@ -111,7 +111,12 @@ async function runOfflineDirectD1(cfg, d1Persist, d1Id) {
     const DB = await mf.getD1Database("DB");
     const e = { ...cfg, DB };
     const now = Date.now();
-    const runCleanup = new Date(now).getUTCMinutes() % 10 === 0;
+    const runCleanup =
+      mode === "cleanup"
+        ? true
+        : mode === "settle"
+          ? false
+          : new Date(now).getUTCMinutes() % 10 === 0;
     if (runCleanup) {
       let ok = true;
       try {
@@ -177,7 +182,7 @@ if (isMain) {
       cfg.BANK_D1_PERSIST || "/opt/xxnm-bank/data/v3/d1";
     const d1Id =
       cfg.BANK_D1_ID || "00000000-0000-4000-8000-000000000000";
-    await runOfflineDirectD1(cfg, d1Persist, d1Id);
+    await runOfflineDirectD1(cfg, d1Persist, d1Id, mode);
   } else {
     try {
       const now = Date.now();

@@ -118,12 +118,16 @@ function parseModelItemsText(raw) {
     .filter(Boolean)
     .slice(0, 6)
     .map((part) => {
-      const m = part.match(/^(\S+)(?:\s+(.+))?$/);
-      return m
-        ? { model: m[1].slice(0, 24), usage: (m[2] || "").trim().slice(0, 24) }
-        : null;
+      const idx = part.lastIndexOf(" ");
+      if (idx > 0) {
+        return {
+          model: part.slice(0, idx).trim().slice(0, 24),
+          usage: part.slice(idx + 1).trim().slice(0, 24),
+        };
+      }
+      return { model: part.slice(0, 24), usage: "" };
     })
-    .filter(Boolean);
+    .filter((x) => x && x.model);
 }
 
 function PoolEditForm({ pool, pendingKey, run, onSaved }) {
@@ -137,6 +141,7 @@ function PoolEditForm({ pool, pendingKey, run, onSaved }) {
   const [modelsText, setModelsText] = useState(
     formatModelItemsText(pool.modelItems),
   );
+  const [modelsTouched, setModelsTouched] = useState(false);
   const [expireLabel, setExpireLabel] = useState(pool.expireLabel || "");
   const [note, setNote] = useState(pool.note || "");
   const [alias, setAlias] = useState(pool.alias || "");
@@ -158,6 +163,7 @@ function PoolEditForm({ pool, pendingKey, run, onSaved }) {
   useEffect(() => {
     setBaseTitle(pool.baseTitle || pool.title || "");
     setModelsText(formatModelItemsText(pool.modelItems));
+    setModelsTouched(false);
     setExpireLabel(pool.expireLabel || "");
     setNote(pool.note || "");
     setAlias(pool.alias || "");
@@ -193,7 +199,9 @@ function PoolEditForm({ pool, pendingKey, run, onSaved }) {
         const payload = {
           id: pool.id,
           baseTitle,
-          modelItems: parseModelItemsText(modelsText),
+          ...(modelsTouched
+            ? { modelItems: parseModelItemsText(modelsText) }
+            : {}),
           expireLabel,
           note,
         };
@@ -237,7 +245,10 @@ function PoolEditForm({ pool, pendingKey, run, onSaved }) {
             value={modelsText}
             maxLength={120}
             placeholder="选填，例如：4C 10次, 4N 20次"
-            onChange={(ev) => setModelsText(ev.target.value)}
+            onChange={(ev) => {
+              setModelsText(ev.target.value);
+              setModelsTouched(true);
+            }}
           />
         </label>
         <label>
@@ -457,6 +468,7 @@ function PoolInspector({
             username: v.winnerUsername || "",
             avatar: v.winnerAvatar || null,
             claimed: Boolean(v.firstView),
+            reheated: Boolean(v.reheated),
             feedback: v.feedback || null,
           }))
       : [];
@@ -851,7 +863,7 @@ function PoolInspector({
                 )}
                 {v.winner && (
                   <div className="filters" style={{ marginTop: 6, marginBottom: 0 }}>
-                    {v.review !== "held" && (
+                    {v.review !== "held" && !v.reheated && (
                       <button
                         type="button"
                         className="danger"

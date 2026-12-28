@@ -811,7 +811,7 @@ function DonateForm({
                 type="datetime-local"
                 className="compact-dt"
                 required
-                value={draft.expireCustom || toLocalInputValue(next1600Date(0))}
+                value={draft.expireCustom || ""}
                 onClick={(ev) => {
                   try {
                     ev.currentTarget.showPicker?.();
@@ -1416,6 +1416,9 @@ export default function Page() {
             triggeredRef.current.clear();
             setMe(null);
             setPrizeModal(null);
+            setDrawerStack([]);
+            setSuggestOpen(false);
+            setModal(null);
             showToast(e.message || "会话已过期，请重新登录", "err");
             try {
               const g = await call("garden");
@@ -1725,6 +1728,9 @@ export default function Page() {
           sessionStorage.setItem("bank-tab", "后台");
         } catch {}
         setFilter("all");
+        setKindFilter("all");
+        setModelFilter("");
+        setPoolQuery("");
         setPrizeModal(null);
         await load(u, 0, false, false);
         loadAdminData();
@@ -1745,6 +1751,9 @@ export default function Page() {
           sessionStorage.removeItem("bank-tab");
         } catch {}
         setFilter("all");
+        setKindFilter("all");
+        setModelFilter("");
+        setPoolQuery("");
         setPrizeModal(null);
         await load(u, 0, false, false);
         showToast("测试池已开放，点「报名排队」即可体验开奖", "ok");
@@ -1887,6 +1896,9 @@ export default function Page() {
         } catch {}
         setPage(0);
         setFilter("all");
+        setKindFilter("all");
+        setModelFilter("");
+        setPoolQuery("");
         await load(me, 0, true, false);
         navRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
       } else {
@@ -1907,6 +1919,9 @@ export default function Page() {
           triggeredRef.current.clear();
           setMe(null);
           setPrizeModal(null);
+          setDrawerStack([]);
+          setSuggestOpen(false);
+          setModal(null);
           showToast(e.message || "会话已过期，请重新登录", "err");
           await load(null, 0, false, true);
         } else {
@@ -2574,7 +2589,10 @@ export default function Page() {
                   type="button"
                   key={k}
                   className={adminSub === k ? "on" : "lite"}
-                  onClick={() => setAdminSub(k)}
+                  onClick={() => {
+                    if (k === "ledger") setLedgerInitStatus("all");
+                    setAdminSub(k);
+                  }}
                 >
                   {label}
                 </button>
@@ -2606,7 +2624,11 @@ export default function Page() {
                 loading={adminLoading}
                 admin={admin}
                 pendingKey={pendingKey}
-                onRefresh={() => loadAdminData()}
+                onRefresh={() => {
+                  loadAdminData();
+                  load(me, page, mine, true);
+                  setAdminRefreshTick((n) => n + 1);
+                }}
                 run={run}
                 askConfirm={askConfirm}
                 onJumpLedger={(st) => {
@@ -2753,6 +2775,7 @@ export default function Page() {
             <AdminMembersAndLogs
               adminData={adminData}
               initialFilter={memberInitFilter}
+              initialQuery={memberSearchRef.current.query}
               refreshTick={adminRefreshTick}
               loading={adminLoading}
               admin={admin}
@@ -3148,11 +3171,12 @@ export default function Page() {
                   ? x.autoTeaAt
                   : waiting
                     ? x.opens_at
-                    : x.draw_at;
+                    : x.closed_at || x.draw_at;
                 const showTimer =
                   (!pending || scheduledTea) &&
                   !settled &&
                   !x.frozen &&
+                  x.status !== "closed" &&
                   x.status !== "withdrawn" &&
                   timerTarget > nowTs;
                 const compactSettled =
@@ -3534,11 +3558,13 @@ export default function Page() {
                                     ))}
                                   </div>
                                 )}
-                                {x.feedback !== "invalid" && (
-                                  <button
-                                    type="button"
-                                    className="lite btn-sm"
-                                    disabled={pendingKey === "reheat:" + x.prize}
+                                {!claimOnly &&
+                                  !data.banned &&
+                                  x.feedback !== "invalid" && (
+                                    <button
+                                      type="button"
+                                      className="lite btn-sm"
+                                      disabled={pendingKey === "reheat:" + x.prize}
                                     onClick={() =>
                                       askReheat({
                                         claimed: Boolean(x.claimed),

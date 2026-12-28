@@ -759,16 +759,17 @@ export async function simulate(path, b = {}) {
         ? {
             donated:
               inventory.length +
-              rounds.reduce(
-                (n, y) =>
-                  n +
-                  (y.status === "withdrawn"
-                    ? 0
-                    : y.status === "settled"
-                      ? Object.keys(y.winners).length
-                      : y.key_count),
-                0,
-              ),
+              rounds.reduce((n, y) => {
+                if (y.status === "withdrawn") return n;
+                if (y.status === "settled") {
+                  return (
+                    n +
+                    Object.keys(y.winners).filter((u) => !y.reheatedMap?.[u])
+                      .length
+                  );
+                }
+                return n + y.key_count;
+              }, 0),
             returned: inventory.length,
             waiting: rounds.reduce(
               (n, y) => n + (y.status === "review" ? y.key_count : 0),
@@ -783,11 +784,18 @@ export async function simulate(path, b = {}) {
               0,
             ),
             awarded: rounds.reduce(
-              (n, y) => n + Object.keys(y.winners).length,
+              (n, y) =>
+                n +
+                Object.keys(y.winners).filter((u) => !y.reheatedMap?.[u])
+                  .length,
               0,
             ),
             claimed: rounds.reduce(
-              (n, y) => n + Object.keys(y.seen).length,
+              (n, y) =>
+                n +
+                Object.keys(y.seen).filter(
+                  (u) => y.seen[u] && !y.reheatedMap?.[u],
+                ).length,
               0,
             ),
             warnings: reviews.filter((r) => r.status !== "released").length,
@@ -799,6 +807,7 @@ export async function simulate(path, b = {}) {
         .filter(
           (y) =>
             ((y.status !== "review" &&
+              !y.neverOpened &&
               (!y.hideUntilOpen || y.opens_at <= now())) ||
               manager() ||
               owns(y)) &&
@@ -812,6 +821,7 @@ export async function simulate(path, b = {}) {
           const isOwn = owns(y);
           const isStaff = manager();
           const reheatedMap = y.reheatedMap || {};
+          const reheatedAnon = y.reheatedAnon || {};
           const winners =
             y.status === "settled"
               ? (y.awarded || []).map((a) => {
@@ -824,7 +834,10 @@ export async function simulate(path, b = {}) {
                     ...(isOwn || isStaff
                       ? {
                           claimed: !!y.seen[a.winner],
-                          reheated: !!reheatedMap[a.winner],
+                          reheated: Boolean(
+                            reheatedMap[a.winner] &&
+                              (isStaff || !reheatedAnon[a.winner]),
+                          ),
                           feedback: y.feedbacks[a.winner] || null,
                           myEgg: a.donor === who,
                         }
@@ -843,10 +856,18 @@ export async function simulate(path, b = {}) {
             ...Object.fromEntries(
               Object.entries(y).filter(
                 ([k]) =>
-                  !["codes", "winners", "awarded", "reheatedMap"].includes(k),
+                  ![
+                    "codes",
+                    "winners",
+                    "awarded",
+                    "reheatedMap",
+                    "reheatedAnon",
+                    "reheatedTo",
+                  ].includes(k),
               ),
             ),
             ...(winners !== undefined ? { winners } : {}),
+            fromPool: isStaff ? y.fromPool : undefined,
             reheatedBy: isStaff ? y.reheatedBy : undefined,
             ...(myReheat ? { myReheat: true } : {}),
             own: isOwn,
@@ -887,8 +908,15 @@ export async function simulate(path, b = {}) {
           donatedKeys:
             inventory.filter((v) => v.donor === u && !v.reheated).length +
             rounds
-              .filter((r) => !r.reheated)
-              .reduce((n, r) => n + r.owners.filter((o) => o === u).length, 0),
+              .filter((r) => !r.reheated && r.status !== "withdrawn")
+              .reduce(
+                (n, r) =>
+                  n +
+                  (r.status === "settled"
+                    ? (r.awarded || []).filter((a) => a.donor === u).length
+                    : r.owners.filter((o) => o === u).length),
+                0,
+              ),
           inventoryCount: inventory.filter((v) => v.donor === u).length,
           flagged: reviews.some((rv) => rv.uid === u && rv.status !== "released"),
           createdAt: now(),
@@ -1007,7 +1035,11 @@ export async function simulate(path, b = {}) {
             drawAt: r.draw_at || null,
             winActive: !clearedWins.has(r.id + ":" + a.winner),
             reheated: Boolean(r.reheatedMap?.[a.winner]),
-            reheatToPool: r.reheatedTo?.[a.winner] || null,
+            reheatToPool:
+              r.reheatedTo?.[a.winner] &&
+              rounds.some((p2) => p2.id === r.reheatedTo[a.winner])
+                ? r.reheatedTo[a.winner]
+                : null,
             isReheatPool: Boolean(r.reheated),
             ...describeCode(a.code),
           });
@@ -1083,6 +1115,8 @@ export async function simulate(path, b = {}) {
         if (side === "donor" && it.donor !== targetWho) return false;
         if (side === "all" && it.donor !== targetWho && it.winner !== targetWho)
           return false;
+      } else if (side === "winner" && !it.winner) {
+        return false;
       }
       if (qStr) {
         const poolHit = [it.poolTitle, it.pool].some((v) =>
@@ -1097,7 +1131,8 @@ export async function simulate(path, b = {}) {
                 (it.winner && matchUserSearch(it.winner, qStr));
         if (!poolHit && !userHit) return false;
       }
-      if (st === "unclaimed" && !(it.winner && !it.firstView)) return false;
+      if (st === "unclaimed" && !(it.winner && !it.firstView && !it.reheated))
+        return false;
       if (st === "claimed" && !(it.winner && it.firstView)) return false;
       if (st === "invalid" && it.feedback !== "invalid") return false;
       if (st === "held" && !["held", "appeal", "watch"].includes(it.review))
@@ -1142,6 +1177,10 @@ export async function simulate(path, b = {}) {
         ...Object.fromEntries(
           Object.entries(x).filter(([k]) => !["codes", "winners"].includes(k)),
         ),
+        fromPool:
+          x.fromPool && rounds.some((p0) => p0.id === x.fromPool)
+            ? x.fromPool
+            : null,
         donor: x.author,
         donorName: demoProfile(x.author).name,
         donorUsername: demoProfile(x.author).username,
@@ -1213,9 +1252,12 @@ export async function simulate(path, b = {}) {
     }
     if (b.note !== undefined) x.note = String(b.note || "").trim().slice(0, 200);
     if (!isTea) {
-      if (b.alias !== undefined && String(b.alias).trim()) {
-        x.alias = String(b.alias).trim().slice(0, 24);
-        x.named = true;
+      if (b.alias !== undefined) {
+        const al = String(b.alias || "").trim().slice(0, 24);
+        if (al && al !== (x.alias || "")) {
+          x.alias = al;
+          if (!["暖心蛋妈妈", "社区赠蛋"].includes(al)) x.named = true;
+        }
       }
       if (b.comments !== undefined) {
         x.comments = !!b.comments;
@@ -1239,9 +1281,9 @@ export async function simulate(path, b = {}) {
       let nextFull = x.full_action;
       if (b.fullAction !== undefined) {
         nextFull = b.fullAction === "draw" ? "draw" : "lock";
-        if (nextFull === "draw" && curCount >= nextMax && x.status !== "review")
-          fail("当前人数已满，请先调高人数上限或直接点「立即开奖」");
       }
+      if (nextFull === "draw" && curCount >= nextMax && x.status !== "review")
+        fail("当前人数已满，请先调高人数上限或直接点「立即开奖」");
       let nextOpens = b.opensAt ? Number(b.opensAt) : x.opens_at;
       let nextDraw = b.drawAt ? Number(b.drawAt) : x.draw_at;
       if (nextOpens !== x.opens_at || nextDraw !== x.draw_at) {
@@ -1311,8 +1353,15 @@ export async function simulate(path, b = {}) {
         donatedTotal:
           inventory.filter((v) => v.donor === u && !v.reheated).length +
           rounds
-            .filter((r) => !r.reheated)
-            .reduce((n, r) => n + r.owners.filter((o) => o === u).length, 0),
+            .filter((r) => !r.reheated && r.status !== "withdrawn")
+            .reduce(
+              (n, r) =>
+                n +
+                (r.status === "settled"
+                  ? (r.awarded || []).filter((a) => a.donor === u).length
+                  : r.owners.filter((o) => o === u).length),
+              0,
+            ),
         inventoryCount: inventory.filter((v) => v.donor === u).length,
       },
       participations: rounds
@@ -1866,6 +1915,7 @@ export async function simulate(path, b = {}) {
     if (rv && ["held", "appeal"].includes(rv.status))
       fail("当前奖品处于风控暂缓状态，暂不可回锅");
     x.reheatedMap ??= {};
+    x.reheatedAnon ??= {};
     x.reheatedTo ??= {};
     if (x.reheatedMap[who]) fail("这枚蛋已经回锅过了");
     const awardedEntry = (x.awarded || []).find((a) => a.winner === who);
@@ -1904,6 +1954,7 @@ export async function simulate(path, b = {}) {
         : x.alias || "暖心蛋妈妈";
     const newId = "r" + ++id;
     x.reheatedMap[who] = true;
+    x.reheatedAnon[who] = anon;
     x.reheatedTo[who] = newId;
     rounds.unshift({
       id: newId,
@@ -1994,7 +2045,9 @@ export async function simulate(path, b = {}) {
     delete x.answers[who];
     return ok("已取消报名，名额已释放");
   }
-  if (act === "claim" && x.winners[who]) {
+  if (act === "claim") {
+    if (!x || x.status !== "settled" || !x.winners[who])
+      fail("无领取权限");
     if (x.reheatedMap?.[who]) fail("这枚蛋已回锅放回奖池，无法再次查看");
     const rv = findReview(x.id, who);
     if (rv && ["held", "appeal"].includes(rv.status))
@@ -2003,8 +2056,26 @@ export async function simulate(path, b = {}) {
     return { ...unpack(x.winners[who]), msg: "演示码仅在当前页面有效" };
   }
   if (act === "feedback") {
-    if (!x.seen[who] || x.reheatedMap?.[who]) fail("请先领取或该奖品已回锅");
+    if (!x || !x.seen[who] || x.reheatedMap?.[who])
+      fail("请先领取或该奖品已回锅");
+    if (!["ok", "invalid"].includes(b.value)) fail("无效反馈");
     x.feedbacks[who] = b.value;
+    if (b.value === "invalid") {
+      const rv = findReview(x.id, who);
+      if (!rv) {
+        reviews.unshift({
+          uid: who,
+          pool: x.id,
+          status: "watch",
+          reason: "反馈失效",
+          at: now(),
+        });
+      } else if (rv.status === "released") {
+        rv.status = "watch";
+        rv.reason = "反馈失效";
+        rv.at = now();
+      }
+    }
   } else if (act === "comment") {
     if (bans[who]) fail("账号已被管理员限制参与，如有疑问请联系管理员");
     if (
@@ -2050,9 +2121,27 @@ export async function simulate(path, b = {}) {
   } else if (act === "delete") {
     if (who !== "admin") fail("仅管理员可删除场次");
     if (!x) fail("场次不存在或已删除");
+    if (x.reheated && x.fromPool) {
+      const src = rounds.find((r) => r.id === x.fromPool);
+      if (src?.reheatedTo) {
+        for (const [wUid, toId] of Object.entries(src.reheatedTo)) {
+          if (toId === x.id) {
+            delete src.reheatedTo[wUid];
+            if (x.status !== "settled") {
+              delete src.reheatedMap?.[wUid];
+              delete src.reheatedAnon?.[wUid];
+            }
+          }
+        }
+      }
+    }
     rounds.splice(rounds.indexOf(x), 1);
     for (let i = messages.length - 1; i >= 0; i--)
       if (messages[i].pool === x.id) messages.splice(i, 1);
+    for (let i = reviews.length - 1; i >= 0; i--)
+      if (reviews[i].pool === x.id) reviews.splice(i, 1);
+    for (let i = demoSignals.length - 1; i >= 0; i--)
+      if (demoSignals[i].pool === x.id) demoSignals.splice(i, 1);
     auditLogs.unshift({
       id: "e" + ++id,
       actor: who,
@@ -2131,13 +2220,19 @@ export async function simulate(path, b = {}) {
   else if (act === "approve") {
     if (!x || !(who === "admin" || owns(x)))
       fail("仅管理员或投蛋人可放出");
-    const reqWhen = b.when ? Number(b.when) : 0;
     const curNow = now();
-    if (reqWhen && (!Number.isFinite(reqWhen) || reqWhen > curNow + 30 * 86400000))
-      fail("排期时间无效，仅支持 30 天内");
+    const hasWhen =
+      b.when !== undefined && b.when !== null && b.when !== "" && b.when !== 0;
+    const reqWhen = hasWhen ? Number(b.when) : 0;
+    if (hasWhen) {
+      if (!Number.isFinite(reqWhen) || reqWhen <= curNow)
+        fail("定时放出时间需晚于当前时间");
+      if (reqWhen > curNow + 30 * 86400000)
+        fail("排期时间无效，仅支持 30 天内");
+    }
     if (x.kind === "tea") {
       if (x.status !== "review") fail("该场次已放出");
-      if (reqWhen > curNow) {
+      if (hasWhen) {
         x.opens_at = reqWhen;
         x.draw_at = reqWhen + getRules().teaMin * 60000;
         x.autoTeaAt = reqWhen;
@@ -2157,14 +2252,14 @@ export async function simulate(path, b = {}) {
     if (x.status !== "review" && !unopened)
       fail("场次已开放，无法重新排期");
     const d = x.draw_at - x.opens_at;
-    x.opens_at = reqWhen > curNow ? reqWhen : curNow;
+    x.opens_at = hasWhen ? reqWhen : curNow;
     x.draw_at = x.opens_at + d;
-    x.hideUntilOpen =
-      reqWhen > curNow
-        ? b.hideUntilOpen !== undefined
-          ? Boolean(b.hideUntilOpen)
-          : Boolean(x.hideUntilOpen)
-        : false;
+    x.neverOpened = false;
+    x.hideUntilOpen = hasWhen
+      ? b.hideUntilOpen !== undefined
+        ? Boolean(b.hideUntilOpen)
+        : Boolean(x.hideUntilOpen)
+      : false;
     x.status = "scheduled";
     logAudit(x.opens_at > curNow ? "schedule" : "approve", x.id);
     return ok(
@@ -2215,6 +2310,12 @@ export async function simulate(path, b = {}) {
         return ok("已退回我的库存");
       }
     }
+    if (
+      x.status === "review" ||
+      (x.status === "scheduled" && x.hideUntilOpen && now() < x.opens_at)
+    ) {
+      x.neverOpened = true;
+    }
     x.frozen = false;
     x.status = "withdrawn";
     inventory.push(
@@ -2222,6 +2323,7 @@ export async function simulate(path, b = {}) {
         id: "i" + ++id,
         donor: x.owners[i],
         code,
+        reheated: Boolean(x.reheated),
       })),
     );
   } else fail("该操作需在服务端验收");

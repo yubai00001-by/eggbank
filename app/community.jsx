@@ -1040,10 +1040,10 @@ export function Player() {
     activeRowRef = useRef(null),
     badRef = useRef(0),
     tokenRef = useRef(0),
-    prefsReadyRef = useRef(false),
     seekingRef = useRef(false),
     switchingRef = useRef(false),
     blobUrlsRef = useRef([]);
+  const [prefsLoaded, setPrefsLoaded] = useState(false);
 
   const userPausedRef = useRef(userPaused);
   userPausedRef.current = userPaused;
@@ -1116,7 +1116,7 @@ export function Player() {
     setUserPaused(initPaused);
     setMode(initMode);
     setIndex(initIdx);
-    prefsReadyRef.current = true;
+    setPrefsLoaded(true);
     let previous = "";
     function change(ev) {
       const value = ev.detail || "";
@@ -1151,7 +1151,7 @@ export function Player() {
       audioRef.current.volume = muted ? 0 : vol;
       audioRef.current.muted = muted;
     }
-    if (!prefsReadyRef.current) return;
+    if (!prefsLoaded) return;
     try {
       localStorage.setItem(
         "bank-player",
@@ -1159,13 +1159,13 @@ export function Player() {
           vol,
           muted,
           paused: userPaused,
-          index: safeIdx,
+          index: list.length ? safeIdx : index,
           mode,
           repeat: mode === "one",
         }),
       );
     } catch {}
-  }, [vol, muted, userPaused, safeIdx, mode]);
+  }, [vol, muted, userPaused, index, safeIdx, list.length, mode, prefsLoaded]);
 
   function pickNextIndex(fromIdx, step = 1) {
     if (!list.length) return 0;

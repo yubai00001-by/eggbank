@@ -70,3 +70,17 @@ test("malformed captcha trail returns verified=false instead of throwing", async
     assert.equal(res.verified, false);
   }
 });
+
+test("issued captcha carved slots never overlap horizontally", async () => {
+  const D = await import("../worker/captcha.js?isolate=d");
+  for (let i = 0; i < 40; i++) {
+    const issued = await D.issueCaptcha(e, "203.0.113.11");
+    const svg = decodeURIComponent(issued.bg_url.split(",")[1]);
+    const xs = [...svg.matchAll(/transform="translate\((\d+),(\d+)\)/g)]
+      .map((m) => Number(m[1]))
+      .sort((a, b) => a - b);
+    assert.equal(xs.length, 3);
+    assert.ok(xs[1] - xs[0] >= issued.piece_size, `overlap 0-1: ${xs}`);
+    assert.ok(xs[2] - xs[1] >= issued.piece_size, `overlap 1-2: ${xs}`);
+  }
+});

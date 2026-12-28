@@ -24,7 +24,7 @@ import {
   adminComments,
 } from "./admin.js";
 const clock = "cast(unixepoch('subsec')*1000 as integer)";
-const due = `select id from pools where status in ('open','scheduled','closed','paused') and json_extract(rules_json,'$.frozen') is null and coalesce(closed_at,draw_at)<${clock} order by coalesce(closed_at,draw_at),id limit 1`;
+const due = `select id from pools where status in ('open','scheduled','closed','paused') and json_extract(rules_json,'$.frozen') is null and coalesce(closed_at,draw_at)<=${clock} order by coalesce(closed_at,draw_at),id limit 1`;
 const cd =
   "coalesce((select cast(value as integer) from settings where name='cooldown'),60)";
 const dailyCap =
@@ -156,7 +156,7 @@ async function loadAdminStats(e, cooldown) {
     .prepare(
       `select count(*) donated,count(case when v.pool is null then 1 end) returned,
  count(case when p.status='review' then 1 end) waiting,
- count(case when p.status<>'review' and v.winner is null then 1 end) queued,count(first_view) claimed,count(winner) awarded,(select count(*) from reviews where status<>'released') warnings,(select count(*) from notices where sent=0) pending,(select count(*) from events where kind='suggest' and target='open') openSuggestions from vault v left join pools p on p.id=v.pool`,
+ count(case when p.status<>'review' and v.winner is null then 1 end) queued,count(first_view) claimed,count(winner) awarded,(select count(*) from reviews where status<>'released') warnings,(select count(*) from notices where sent=0) pending,(select count(*) from events where kind='suggest' and target='open') openSuggestions from vault v left join pools p on p.id=v.pool where not exists(select 1 from events ev where ev.id='reheat:'||v.id)`,
     )
     .first();
   if (db && typeof db === "object" && raw) {
@@ -182,7 +182,16 @@ async function releaseDueTea(e) {
       : 300;
   try {
     const ops = [];
-    await publishTea(e, ops, row.id, row.donor, row.key_count, meta, teaMin);
+    await publishTea(
+      e,
+      ops,
+      row.id,
+      row.donor,
+      row.key_count,
+      meta,
+      teaMin,
+      false,
+    );
     await e.DB.batch(ops);
     return true;
   } catch (err) {
@@ -202,13 +211,19 @@ async function releaseDueTea(e) {
 }
 async function runSettleLoop(e, max) {
   let settledAny = false;
+  let drained = false;
   for (let i = 0; i < max; i++) {
-    if (!(await settle(e))) break;
+    if (!(await settle(e))) {
+      drained = true;
+      break;
+    }
     settledAny = true;
   }
-  for (let i = 0; i < max; i++) {
-    if (!(await releaseDueTea(e))) break;
-    settledAny = true;
+  if (drained) {
+    for (let i = 0; i < max; i++) {
+      if (!(await releaseDueTea(e))) break;
+      settledAny = true;
+    }
   }
   if (settledAny) {
     invalidateAdminCache(e);
@@ -218,13 +233,28 @@ async function runSettleLoop(e, max) {
 export async function settleAll(e, max = 10) {
   const key = e?.DB;
   if (!key || typeof key !== "object") return runSettleLoop(e, max);
-  const active = settleInflight.get(key);
-  if (active) return active;
-  const task = runSettleLoop(e, max).finally(() => {
-    if (settleInflight.get(key) === task) settleInflight.delete(key);
+  const existing = settleInflight.get(key);
+  if (existing) {
+    if (!existing.tail) {
+      existing.tail = existing.head
+        .catch(() => {})
+        .then(() => runSettleLoop(e, max))
+        .finally(() => {
+          if (settleInflight.get(key) === existing) {
+            settleInflight.delete(key);
+          }
+        });
+    }
+    return existing.tail;
+  }
+  const entry = { head: null, tail: null };
+  entry.head = runSettleLoop(e, max).finally(() => {
+    if (!entry.tail && settleInflight.get(key) === entry) {
+      settleInflight.delete(key);
+    }
   });
-  settleInflight.set(key, task);
-  return task;
+  settleInflight.set(key, entry);
+  return entry.head;
 }
 async function commit(e, ops, conflictMsg = "状态已变化，请刷新后重试") {
   try {
@@ -253,7 +283,7 @@ export async function tick(e) {
   }
   await e.DB.batch([
     q(`delete from signals where at<${clock}-604800000`),
-    q(`delete from reviews where at<${clock}-2592000000`),
+    q(`delete from reviews where status='released' and at<${clock}-2592000000`),
     q(
       `delete from events where kind in ('release','appeal','hold') and at<${clock}-2592000000`,
     ),
@@ -384,11 +414,29 @@ const present = (roster) => ({
   question: "",
   note: "随机分配不同接口的 Key，每人最多一枚",
 });
-async function publishTea(e, ops, id, donor, n, meta, teaMin = 300) {
-  const q = sql(e),
-    target = await e.DB.prepare(
-      "select * from pools where " + activeTea + " limit 1",
-    ).first();
+async function publishTea(
+  e,
+  ops,
+  id,
+  donor,
+  n,
+  meta,
+  teaMin = 300,
+  allowSettle = true,
+) {
+  const q = sql(e);
+  let target = await e.DB.prepare(
+    "select * from pools where " + activeTea + " limit 1",
+  ).first();
+  if (target && allowSettle) {
+    const tm = JSON.parse(target.rules_json || "{}");
+    if (!tm.frozen && (target.status === "closed" || target.draw_at <= Date.now())) {
+      await settleAll(e).catch(() => {});
+      target = await e.DB.prepare(
+        "select * from pools where " + activeTea + " limit 1",
+      ).first();
+    }
+  }
   const entry = { uid: donor, alias: meta.alias, n };
   if (!target) {
     const rules = { ...meta, ...present([entry]) };
@@ -479,10 +527,13 @@ async function verifyKeys(e, baseUrl, codes) {
     parsedUrl.password
   )
     fail(400, "接口地址必须为 HTTPS 且不能包含凭据");
-  const host = parsedUrl.hostname.toLowerCase();
+  const host = parsedUrl.hostname.toLowerCase().replace(/\.+$/, "");
   let selfHost = "";
   try {
-    if (e?.APP_ORIGIN) selfHost = new URL(e.APP_ORIGIN).hostname.toLowerCase();
+    if (e?.APP_ORIGIN)
+      selfHost = new URL(e.APP_ORIGIN).hostname
+        .toLowerCase()
+        .replace(/\.+$/, "");
   } catch {}
   const isBlockedIpv6 =
     host.startsWith("[") &&
@@ -492,6 +543,7 @@ async function verifyKeys(e, baseUrl, codes) {
       /^\[fe[89ab][0-9a-f]:/.test(host));
   if (
     host === "localhost" ||
+    host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
     (selfHost && host === selfHost) ||
@@ -736,6 +788,7 @@ async function donate(e, s, b, cfg, local = false) {
   if (codes.length && !info.baseUrl) fail(400, "请为新 Key 填写接口地址");
   if (!codes.length && Object.keys(info).length)
     fail(400, "库存保留原配置，请清空新 Key 的说明");
+  if (direct && kind === "tea") await settleAll(e).catch(() => {});
   const verify = codes.length && !local ? await verifyKeys(e, info.baseUrl, codes) : null;
   const expanded = [];
   for (const c of codes) {
@@ -839,13 +892,14 @@ function parseInfoModels(modelsStr) {
     .filter(Boolean)
     .slice(0, 6)
     .map((part) => {
-      const m = part.match(/^(\S+)(?:\s+(.+))?$/);
-      return m
-        ? {
-            model: txt(m[1], 24),
-            usage: txt(m[2] || "", 24),
-          }
-        : null;
+      const idx = part.lastIndexOf(" ");
+      if (idx > 0) {
+        return {
+          model: txt(part.slice(0, idx), 24),
+          usage: txt(part.slice(idx + 1), 24),
+        };
+      }
+      return { model: txt(part, 24), usage: "" };
     })
     .filter((x) => x && x.model);
 }
@@ -1072,7 +1126,18 @@ async function businessInner(e, s, p, b, local, r) {
     observe = !!p.admin;
   const cfg = await loadSettings(e, !!p.admin);
   const cooldown = cfg.cooldown;
-  if (["list", "join", "leave", "claim", "admin_pool", "admin_ledger", "admin_user"].includes(action))
+  if (
+    [
+      "list",
+      "join",
+      "leave",
+      "claim",
+      "admin_data",
+      "admin_pool",
+      "admin_ledger",
+      "admin_user",
+    ].includes(action)
+  )
     await settleAll(e).catch((err) => {
       if (action === "join") throw err;
     });
@@ -1185,7 +1250,7 @@ async function businessInner(e, s, p, b, local, r) {
  (select exists(select 1 from events where id='reheat:'||v.id) from vault v where v.pool=p.id and v.winner=?1) prizeReheated,
  (select feedback from vault where pool=p.id and winner=?1) feedback,
  (select status from reviews where pool=p.id and uid=?1) review
- from pools p where json_extract(rules_json,'$.merged') is null and ((status<>'review' and (coalesce(json_extract(rules_json,'$.hideUntilOpen'),0)=0 or opens_at<=${clock})) or donor=?1 or ?2)
+ from pools p where json_extract(rules_json,'$.merged') is null and ((status<>'review' and coalesce(json_extract(rules_json,'$.neverOpened'),0)=0 and (coalesce(json_extract(rules_json,'$.hideUntilOpen'),0)=0 or opens_at<=${clock})) or donor=?1 or ?2)
  and (?3='all' or (?3='mine' and (donor=?1 or coalesce(json_extract(p.rules_json,'$.reheatedBy'),'')=?1 or exists(select 1 from json_each(p.rules_json,'$.roster') where value->>'$.uid'=?1) or exists(select 1 from tickets where pool=p.id and uid=?1))) or (?3='claim' and exists(select 1 from vault where pool=p.id and winner=?1)))
  order by case when status in ('open','scheduled') and opens_at<=${clock} then 0 when status in ('open','scheduled','paused','closed') then 1 when status='review' then 2 else 3 end, case when status in ('open','scheduled') and opens_at>${clock} then opens_at when status in ('open','scheduled','paused','closed') then draw_at else -coalesce(closed_at,draw_at) end limit 50 offset ?4`,
       uid,
@@ -1263,7 +1328,7 @@ async function businessInner(e, s, p, b, local, r) {
       const winRows = (
         await q(
           `select v.pool, v.slot, v.winner, v.donor, v.first_view, v.feedback,
-             ev.detail identity, (evR.id is not null) reheated
+             ev.detail identity, evR.detail reheatDetail
            from vault v
            left join events ev on ev.id='identity:'||v.winner
            left join events evR on evR.id='reheat:'||v.id
@@ -1315,6 +1380,12 @@ async function businessInner(e, s, p, b, local, r) {
           if (!wAvatar && w.winner) {
             wAvatar = defaultDiscordAvatar(w.winner);
           }
+          let reheatAnon = false;
+          if (w.reheatDetail) {
+            try {
+              reheatAnon = Boolean(JSON.parse(w.reheatDetail)?.anon);
+            } catch {}
+          }
           return {
             slot: w.slot,
             name: cleanPresetVar(wName, "社区成员").slice(0, 32),
@@ -1323,7 +1394,7 @@ async function businessInner(e, s, p, b, local, r) {
             ...(isOwn || staff
               ? {
                   claimed: Boolean(w.first_view),
-                  reheated: Boolean(w.reheated),
+                  reheated: Boolean(w.reheatDetail && (staff || !reheatAnon)),
                   feedback: w.feedback || null,
                   myEgg: w.donor === uid,
                 }
@@ -1344,6 +1415,7 @@ async function businessInner(e, s, p, b, local, r) {
           ...(staff ? { authorName, authorUsername, authorNick } : {}),
           ...(x.status === "settled" && !p.claimOnly ? { winners } : {}),
           ...parsed,
+          fromPool: staff ? parsed.fromPool : undefined,
           reheatedBy: staff ? parsed.reheatedBy : undefined,
           fromAsset: staff ? parsed.fromAsset : undefined,
           roster: staff ? parsed.roster : undefined,
@@ -1537,9 +1609,16 @@ async function businessInner(e, s, p, b, local, r) {
     return { msg: "已删除 " + removed + " 枚库存" };
   } else if (action === "delete") {
     requireOk(p.admin && id, "仅管理员可删除场次");
-    const exists = await q("select 1 from pools where id=?", id).first();
-    requireOk(exists, "场次不存在或已删除");
-    await e.DB.batch([
+    const targetPool = await q(
+      "select id, status, rules_json from pools where id=?",
+      id,
+    ).first();
+    requireOk(targetPool, "场次不存在或已删除");
+    let targetMeta = {};
+    try {
+      targetMeta = JSON.parse(targetPool.rules_json || "{}");
+    } catch {}
+    const delOps = [
       q("delete from likes where comment in (select id from comments where pool=?)", id),
       q("delete from comments where pool=?", id),
       q(
@@ -1559,9 +1638,26 @@ async function businessInner(e, s, p, b, local, r) {
         id,
       ),
       q("delete from events where target=? and kind<>'identity'", id),
-      q("delete from pools where id=?", id),
-      audit(q, uid, "delete", id),
-    ]);
+    ];
+    if (targetMeta.reheated) {
+      if (targetPool.status !== "settled") {
+        delOps.push(
+          q(
+            "delete from events where kind='reheat' and json_extract(detail,'$.toPool')=?",
+            id,
+          ),
+        );
+      } else {
+        delOps.push(
+          q(
+            "update events set detail=json_remove(detail,'$.toPool') where kind='reheat' and json_extract(detail,'$.toPool')=?",
+            id,
+          ),
+        );
+      }
+    }
+    delOps.push(q("delete from pools where id=?", id), audit(q, uid, "delete", id));
+    await e.DB.batch(delOps);
     return { msg: "场次已彻底删除" };
   } else if (action === "donate") {
     if (
@@ -1754,16 +1850,22 @@ async function businessInner(e, s, p, b, local, r) {
     ) {
       requireOk(staff || a.donor === uid, "仅管理员或投蛋人可放出");
       const nowTea = Date.now();
-      const reqWhen = b.when ? Number(b.when) : 0;
-      if (
-        reqWhen &&
-        (!Number.isFinite(reqWhen) || reqWhen > nowTea + 30 * 86400000)
-      )
-        fail(400, "排期时间无效，仅支持 30 天内");
+      const hasWhen =
+        b.when !== undefined &&
+        b.when !== null &&
+        b.when !== "" &&
+        b.when !== 0;
+      const reqWhen = hasWhen ? Number(b.when) : 0;
+      if (hasWhen) {
+        if (!Number.isFinite(reqWhen) || reqWhen <= nowTea)
+          fail(400, "定时放出时间需晚于当前时间");
+        if (reqWhen > nowTea + 30 * 86400000)
+          fail(400, "排期时间无效，仅支持 30 天内");
+      }
       const mTea = JSON.parse(a.rules_json);
       delete mTea.autoTeaAt;
       delete mTea.autoTeaNote;
-      if (reqWhen > nowTea) {
+      if (hasWhen) {
         mTea.autoTeaAt = reqWhen;
         await commit(
           e,
@@ -1897,16 +1999,26 @@ async function businessInner(e, s, p, b, local, r) {
           "仅管理员或投蛋人可放出或调整未开放场次",
         );
         const dur = end - start;
-        const reqWhen = b.when ? Number(b.when) : 0;
-        if (reqWhen && (!Number.isFinite(reqWhen) || reqWhen > now + 30 * 86400000))
-          fail(400, "排期时间无效，仅支持 30 天内");
-        start = reqWhen > now ? reqWhen : now;
+        const hasWhen =
+          b.when !== undefined &&
+          b.when !== null &&
+          b.when !== "" &&
+          b.when !== 0;
+        const reqWhen = hasWhen ? Number(b.when) : 0;
+        if (hasWhen) {
+          if (!Number.isFinite(reqWhen) || reqWhen <= now)
+            fail(400, "定时放出时间需晚于当前时间");
+          if (reqWhen > now + 30 * 86400000)
+            fail(400, "排期时间无效，仅支持 30 天内");
+        }
+        start = hasWhen ? reqWhen : now;
         end = start + dur;
         requireOk(!m.expiry || end < m.expiry, "超过刷新时间，需重新投蛋");
-        if (reqWhen > now && b.hideUntilOpen !== undefined) {
+        delete m.neverOpened;
+        if (hasWhen && b.hideUntilOpen !== undefined) {
           if (b.hideUntilOpen) m.hideUntilOpen = true;
           else delete m.hideUntilOpen;
-        } else if (reqWhen <= now) {
+        } else if (!hasWhen) {
           delete m.hideUntilOpen;
         }
         state = "scheduled";
@@ -1914,8 +2026,15 @@ async function businessInner(e, s, p, b, local, r) {
       else if (action === "pause" && ["scheduled", "open"].includes(state))
         state = "paused";
       else if (action === "resume" && state === "paused") state = "scheduled";
-      else if (action === "withdraw") state = "withdrawn";
-      else fail(400, "场次状态已变化");
+      else if (action === "withdraw") {
+        if (
+          a.status === "review" ||
+          (a.status === "scheduled" && m.hideUntilOpen && now < a.opens_at)
+        ) {
+          m.neverOpened = 1;
+        }
+        state = "withdrawn";
+      } else fail(400, "场次状态已变化");
     }
     const ops = [
       q(

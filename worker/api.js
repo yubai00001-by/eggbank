@@ -181,10 +181,10 @@ async function needsSmartJoinVerify(e, s, r) {
     s.until - (SESSION_TTL_MS - HUMAN_WINDOW_MS),
   );
   if (now > validUntil) return true;
-  // Require Turnstile if user has an unresolved watch/held review
+  // Require Turnstile if user has an unresolved watch/held/appeal review
   const flagged = await q(
     e,
-    "SELECT 1 FROM reviews WHERE uid=? AND status IN ('watch','held') LIMIT 1",
+    "SELECT 1 FROM reviews WHERE uid=? AND status<>'released' LIMIT 1",
     s.uid,
   ).first();
   if (flagged) return true;

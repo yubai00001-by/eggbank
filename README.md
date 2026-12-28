@@ -97,7 +97,7 @@
 npm ci
 npm run init      # 自动生成本地 .dev.vars 并应用本地 D1 全部迁移 (0000–0009)
 npm run dev       # 启动本地开发服务 http://127.0.0.1:5173/（启用本地隔离身份切换栏）
-npm test          # 运行 Miniflare + D1 全套自动化测试（29 项）
+npm test          # 运行 Miniflare + D1 全套自动化测试（31 项）
 npm run demo      # 重新打包单文件离线演示页 Bank-Demo.html
 npm run build     # 执行 Vinext 生产构建
 node smoke.mjs    # 启动开发服做 HTTP 冒烟校验

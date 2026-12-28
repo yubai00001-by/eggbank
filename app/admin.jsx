@@ -629,7 +629,7 @@ export function AdminLedger({
 
               {x.winner && x.pool && (
                 <div className="filters" style={{ marginTop: 6, marginBottom: 0 }}>
-                  {x.review !== "held" && (
+                  {x.review !== "held" && !x.reheated && (
                     <button
                       type="button"
                       className="danger"
@@ -1142,6 +1142,7 @@ export function AdminComments({
 export function AdminMembersAndLogs({
   adminData,
   initialFilter = "all",
+  initialQuery = "",
   refreshTick = 0,
   loading,
   admin,
@@ -1153,7 +1154,7 @@ export function AdminMembersAndLogs({
   onMutated,
   onOpenUser,
 }) {
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery || "");
   const [userFilter, setUserFilter] = useState(initialFilter);
   const [logKind, setLogKind] = useState("all");
   const [logQuery, setLogQuery] = useState("");
@@ -1168,6 +1169,10 @@ export function AdminMembersAndLogs({
   useEffect(() => {
     setUserFilter(initialFilter || "all");
   }, [initialFilter]);
+
+  useEffect(() => {
+    setQuery(initialQuery || "");
+  }, [initialQuery]);
 
   const loadLogs = useCallback(
     async (k = logKind, q = appliedLogQuery, p = logPage) => {
