@@ -3,7 +3,7 @@ export default function Report({ data, offline }) {
   const { stats: s, settings, cooldown } = data;
   if (!s) return null;
   const buckets = [
-    ["待审核", s.waiting],
+    ["鸡蛋留存处（待放出）", s.waiting],
     ["奖池中，等待开奖", s.queued],
     ["已中奖，尚未领取", s.awarded - s.claimed],
     ["中奖者已领取", s.claimed],

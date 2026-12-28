@@ -3,7 +3,7 @@ import React, { useEffect, useState, useRef, useCallback, useMemo } from "react"
 import Prize from "./Prize.jsx";
 import Report from "./report.jsx";
 import { Farm, style } from "./farm.jsx";
-import { Wall, Feed, Thread, Brand } from "./community.jsx";
+import { Wall, Feed, Thread, Brand, PrivacyForm } from "./community.jsx";
 import { useTurnstile } from "./turnstile.jsx";
 import { Countdown, ToastBanner, ActionModal, SuggestModal } from "./modals.jsx";
 import { EggRain } from "./egg-rain.jsx";
@@ -1060,6 +1060,9 @@ export default function Page() {
   const [adminData, setAdminData] = useState(null);
   const [adminLoading, setAdminLoading] = useState(false);
   const [filter, setFilter] = useState("all");
+  const [kindFilter, setKindFilter] = useState("all");
+  const [modelFilter, setModelFilter] = useState("");
+  const [poolQuery, setPoolQuery] = useState("");
   const [toast, setToast] = useState(null);
   const [eggBurst, setEggBurst] = useState(0);
   const prevPoolStatusRef = useRef(new Map());
@@ -1099,7 +1102,7 @@ export default function Page() {
 
   const mine = tab === "我的";
   const local = !!cfg.local;
-  viewStateRef.current = { me, page, mine };
+  viewStateRef.current = { me, page, mine, tab };
 
   const { requestToken, turnstileModal, verifying, turnstileVisible } =
     useTurnstile(local ? "" : cfg.site);
@@ -1174,8 +1177,9 @@ export default function Page() {
 
   // Prune stale inventory selections when inventory shrinks
   useEffect(() => {
+    if (!Array.isArray(data.inventory)) return;
     const valid = new Set(
-      (data.inventory || []).map((x) => (typeof x === "string" ? x : x.id)),
+      data.inventory.map((x) => (typeof x === "string" ? x : x.id)),
     );
     setPick((prev) => {
       const next = prev.filter((id) => valid.has(id));
@@ -1202,7 +1206,14 @@ export default function Page() {
   }, []);
 
   const load = useCallback(
-    async (user = me, currentPage = page, isMine = mine, quiet = false, passive = false) => {
+    async (
+      user = me,
+      currentPage = page,
+      isMine = mine,
+      quiet = false,
+      passive = false,
+      wantInventory = undefined,
+    ) => {
       const now = performance.now();
       if (passive && (busyRef.current || now - lastLoadRef.current < 800)) return;
       lastLoadRef.current = now;
@@ -1215,10 +1226,15 @@ export default function Page() {
           if (v === verRef.current) setData({ rows: [], garden: g });
           return;
         }
+        const needInventory =
+          wantInventory !== undefined
+            ? Boolean(wantInventory)
+            : !passive && viewStateRef.current.tab === "投蛋";
         const a = await call("round", {
           action: "list",
           mine: isMine,
           page: currentPage,
+          skipInventory: !needInventory,
         });
         if (v === verRef.current) {
           // Keep the visible page and its rows together until navigation succeeds.
@@ -1231,7 +1247,11 @@ export default function Page() {
           setLoadedMine(isMine);
           offsetRef.current = a.now - Date.now();
           setOffset(offsetRef.current);
-          setData(a);
+          setData((prev) =>
+            a.inventory === undefined && prev?.inventory !== undefined
+              ? { ...a, inventory: prev.inventory }
+              : a,
+          );
         }
       } catch (e) {
         if (v === verRef.current) {
@@ -1274,8 +1294,14 @@ export default function Page() {
       if (["大厅", "我的", "感谢墙", "投蛋", "后台"].includes(t)) savedTab = t;
     } catch {}
     const wantMine = savedTab === "我的";
+    const wantInv = savedTab === "投蛋";
+    const bootQs = new URLSearchParams();
+    if (wantMine) bootQs.set("mine", "1");
+    if (wantInv) bootQs.set("inv", "1");
     try {
-      const boot = await call("boot" + (wantMine ? "?mine=1" : ""));
+      const boot = await call(
+        "boot" + (bootQs.size ? "?" + bootQs.toString() : ""),
+      );
       const c = boot.config || {};
       const u = boot.me || null;
       const d = boot.data || { rows: [] };
@@ -1408,27 +1434,29 @@ export default function Page() {
     };
   }, [booting, bootError, me, page, mine, tab, modal, prizeModal, suggestOpen, verifying, load]);
 
-  // Single-shot guarded refresh using live viewStateRef; retries if mutation is busy
+  // Single-shot guarded refresh using live viewStateRef; randomized jitter avoids 00:00 thundering herd
   const schedulePoolRefresh = useCallback(
     (key) => {
       if (triggeredRef.current.has(key)) return;
       setClockTick((c) => c + 1);
       triggeredRef.current.add(key);
+      const jitterMs = 800 + Math.floor(Math.random() * 2401);
       const timerId = setTimeout(() => {
         refreshTimersRef.current.delete(timerId);
         const cur = viewStateRef.current;
         if (!cur.me || document.hidden) return;
         if (pendingRef.current) {
           triggeredRef.current.delete(key);
+          const retryJitter = 1200 + Math.floor(Math.random() * 1601);
           const retryId = setTimeout(() => {
             refreshTimersRef.current.delete(retryId);
             schedulePoolRefresh(key);
-          }, 2000);
+          }, retryJitter);
           refreshTimersRef.current.add(retryId);
           return;
         }
         load(cur.me, cur.page, cur.mine, true, true);
-      }, 1500);
+      }, jitterMs);
       refreshTimersRef.current.add(timerId);
     },
     [load],
@@ -1487,10 +1515,15 @@ export default function Page() {
     setPrizeModal(null);
     if (nextTab === "大厅" || nextTab === "我的" || nextTab === "后台") {
       setFilter("all");
+      setKindFilter("all");
+      setModelFilter("");
+      setPoolQuery("");
       if (loadedMineRef.current !== nextMine || page !== 0 || busyRef.current) {
         setPage(0);
         load(me, 0, nextMine, false);
       }
+    } else if (nextTab === "投蛋") {
+      load(me, page, mine, true, false, true);
     }
   }
 
@@ -1580,6 +1613,9 @@ export default function Page() {
         setDonateDraft(INITIAL_DRAFT);
         setTab("大厅");
         setFilter("all");
+        setKindFilter("all");
+        setModelFilter("");
+        setPoolQuery("");
         setPage(0);
         setRole("");
         try {
@@ -1692,7 +1728,13 @@ export default function Page() {
         navRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
       } else {
         const cur = viewStateRef.current;
-        if (cur.me === me) await load(cur.me, cur.page, cur.mine, true);
+        const needInv =
+          cur.tab === "投蛋" ||
+          ["delete_inventory", "withdraw", "void", "admin_del_inv"].includes(
+            action,
+          );
+        if (cur.me === me)
+          await load(cur.me, cur.page, cur.mine, true, false, needInv);
       }
       return true;
     } catch (e) {
@@ -1781,9 +1823,27 @@ export default function Page() {
   }, [data.rows, offset, clockTick]);
 
   const filterCounts = useMemo(() => {
-    const c = { all: 0, joinable: 0, active: 0, review: 0, settled: 0 };
+    const c = {
+      all: 0,
+      joinable: 0,
+      active: 0,
+      review: 0,
+      settled: 0,
+      other: 0,
+      won: 0,
+      own: 0,
+      flash: 0,
+      normal: 0,
+      tea: 0,
+    };
     for (const item of categorizedRows) {
+      const x = item.row;
       c.all++;
+      if (x.prize) c.won++;
+      if (x.own) c.own++;
+      if (x.kind === "flash") c.flash++;
+      else if (x.kind === "tea") c.tea++;
+      else c.normal++;
       if (item.meta.group === "joinable") {
         c.joinable++;
         c.active++;
@@ -1793,19 +1853,119 @@ export default function Page() {
         c.review++;
       } else if (item.meta.group === "settled") {
         c.settled++;
+      } else {
+        c.other++;
       }
     }
     return c;
   }, [categorizedRows]);
 
+  const popularModels = useMemo(() => {
+    const counts = new Map();
+    for (const { row: x } of categorizedRows) {
+      const list = Array.isArray(x.modelItems)
+        ? x.modelItems.map((m) => m?.model)
+        : Array.isArray(x.modelTags)
+          ? x.modelTags
+          : [];
+      for (const raw of list) {
+        const m = String(raw || "").trim();
+        if (m) counts.set(m, (counts.get(m) || 0) + 1);
+      }
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 12)
+      .map(([m, n]) => [m, n]);
+  }, [categorizedRows]);
+
   const visibleRows = useMemo(() => {
-    if (filter === "all") return categorizedRows;
-    if (filter === "active")
-      return categorizedRows.filter(
-        (i) => i.meta.group === "joinable" || i.meta.group === "active",
+    const q = poolQuery.trim().toLowerCase();
+    const list = categorizedRows.filter(({ row: x, meta }) => {
+      if (filter === "active") {
+        if (meta.group !== "joinable" && meta.group !== "active") return false;
+      } else if (filter === "won") {
+        if (!x.prize) return false;
+      } else if (filter === "own") {
+        if (!x.own) return false;
+      } else if (filter !== "all" && meta.group !== filter) {
+        return false;
+      }
+      if (kindFilter !== "all" && (x.kind || "normal") !== kindFilter)
+        return false;
+      if (modelFilter) {
+        const models = Array.isArray(x.modelItems)
+          ? x.modelItems.map((m) => m?.model)
+          : Array.isArray(x.modelTags)
+            ? x.modelTags
+            : [];
+        if (
+          !models.includes(modelFilter) &&
+          !String(x.title || "").includes(modelFilter)
+        )
+          return false;
+      }
+      if (q) {
+        const modelStr = Array.isArray(x.modelItems)
+          ? x.modelItems.map((m) => `${m?.model || ""} ${m?.usage || ""}`).join(" ")
+          : "";
+        const hay = [
+          x.title,
+          x.baseTitle,
+          x.alias,
+          x.authorName,
+          x.author,
+          x.note,
+          x.expireLabel,
+          modelStr,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    // Natural display order:
+    // 1)可报名 (soonest draw_at first so 1-min flash pools aren't buried under 5h tea pool)
+    // 2)其他进行中 (unopened/full/paused/closing, soonest draw_at first)
+    // 3)留存待放 (newest first)
+    // 4)冻结/已撤回/已开奖 (most recently closed/drawn first)
+    const rankOf = (group) =>
+      group === "joinable"
+        ? 0
+        : group === "active"
+          ? 1
+          : group === "review"
+            ? 2
+            : group === "other"
+              ? 3
+              : 4;
+    return [...list].sort((a, b) => {
+      const ra = rankOf(a.meta.group);
+      const rb = rankOf(b.meta.group);
+      if (ra !== rb) return ra - rb;
+      if (ra <= 1) {
+        return (a.row.draw_at || 0) - (b.row.draw_at || 0);
+      }
+      return (
+        (b.row.closed_at || b.row.draw_at || 0) -
+        (a.row.closed_at || a.row.draw_at || 0)
       );
-    return categorizedRows.filter((i) => i.meta.group === filter);
-  }, [categorizedRows, filter]);
+    });
+  }, [categorizedRows, filter, kindFilter, modelFilter, poolQuery]);
+
+  const hasExtraFilter =
+    kindFilter !== "all" ||
+    Boolean(modelFilter) ||
+    Boolean(poolQuery.trim());
+  const resetPoolFilters = () => {
+    setFilter("all");
+    setKindFilter("all");
+    setModelFilter("");
+    setPoolQuery("");
+  };
 
   const claimOnly = !!me?.claimOnly;
   const scopeSwitching = !claimOnly && loadedMine !== mine;
@@ -1905,19 +2065,19 @@ export default function Page() {
               <div className="row">
                 <b>离线演示 · 未联网</b>
                 <div className="tag-row">
+                  {me && (
+                    <button
+                      type="button"
+                      className="on btn-sm"
+                      disabled={!!pendingKey}
+                      onClick={() => run("seed_admin")}
+                    >
+                      {pendingKey === "seed_admin" ? "生成中…" : "一键后台数据"}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="on"
-                    disabled={!!pendingKey}
-                    onClick={() => run("seed_admin")}
-                  >
-                    {pendingKey === "seed_admin"
-                      ? "生成中…"
-                      : "一键体验后台（生成全套数据）"}
-                  </button>
-                  <button
-                    type="button"
-                    className="lite"
+                    className="lite btn-sm"
                     onClick={() =>
                       askConfirm({
                         title: "重置离线演示？",
@@ -1934,18 +2094,30 @@ export default function Page() {
               </div>
               {!me && (
                 <>
-                  <button
-                    type="button"
-                    className="quick"
-                    disabled={!!pendingKey}
-                    onClick={() => run("quick")}
-                  >
-                    {pendingKey === "quick"
-                      ? "正在创建…"
-                      : "一键体验 · 创建单人测试池（成员视角）"}
-                  </button>
+                  <div className="demo-grid">
+                    <button
+                      type="button"
+                      className="quick"
+                      disabled={!!pendingKey}
+                      onClick={() => run("quick")}
+                    >
+                      {pendingKey === "quick"
+                        ? "正在创建…"
+                        : "一键体验 · 成员抽奖视角"}
+                    </button>
+                    <button
+                      type="button"
+                      className="on"
+                      disabled={!!pendingKey}
+                      onClick={() => run("seed_admin")}
+                    >
+                      {pendingKey === "seed_admin"
+                        ? "生成中…"
+                        : "一键体验 · 管理员后台（含测试数据）"}
+                    </button>
+                  </div>
                   <small>
-                    单人离线演示，关闭即清空；点上方「一键体验后台」可直接生成已开奖/进行中/留存/茶叶蛋/同网聚类/反馈数据并进入管理员后台。
+                    单人离线演示，关闭即清空；点右侧按钮可直接生成全套场次、台账、同网聚类与反馈数据并进入后台。
                   </small>
                 </>
               )}
@@ -1956,7 +2128,9 @@ export default function Page() {
             <b>
               隔离验收 · {me ? ROLE_NAMES[role] || "已登录" : "请选择身份"}
             </b>
-            <p>先选投蛋妈妈投蛋，再切管理员审核，最后用成员 A 报名。</p>
+            <p>
+              选「投蛋妈妈」投蛋并在留存处手动放出（茶叶蛋自动开轮），切「成员」报名或取消报名，切「管理员」体验全链路台账与画像。
+            </p>
             <div className="mini">
               {Object.entries(ROLE_NAMES).map(([k, n]) => (
                 <button
@@ -2541,11 +2715,11 @@ export default function Page() {
                         ? "我的投蛋与报名"
                         : "奖池大厅"}
                 </h2>
-                <div>
+                <div className="tag-row">
                   {tab === "后台" && staff && (
                     <button
                       type="button"
-                      className="lite"
+                      className="lite btn-sm"
                       disabled={pendingKey === "settle_now"}
                       onClick={() => run("settle_now", {}, "settle_now")}
                     >
@@ -2554,7 +2728,7 @@ export default function Page() {
                   )}
                   <button
                     type="button"
-                    className="lite"
+                    className="lite btn-sm"
                     disabled={listLoading}
                     onClick={() => load(me, page, mine, false)}
                   >
@@ -2565,25 +2739,129 @@ export default function Page() {
 
               {!claimOnly && (
                 <>
-                  <div className="filters">
-                    {[
-                      ["all", `全部 (${filterCounts.all})`],
-                      ["joinable", `可报名 (${filterCounts.joinable})`],
-                      ["active", `进行中 (${filterCounts.active})`],
-                      ...(tab === "后台" || filterCounts.review > 0
-                        ? [["review", `鸡蛋留存处 (${filterCounts.review})`]]
-                        : []),
-                      ["settled", `已开奖 (${filterCounts.settled})`],
-                    ].map(([k, label]) => (
-                      <button
-                        type="button"
-                        key={k}
-                        className={filter === k ? "on" : "lite"}
-                        onClick={() => setFilter(k)}
-                      >
-                        {label}
-                      </button>
-                    ))}
+                  <div className="pool-toolbar">
+                    <div className="toolbar-row">
+                      <div className="filters">
+                        {(mine
+                          ? [
+                              ["all", `全部 (${filterCounts.all})`],
+                              ["active", `进行中 (${filterCounts.active})`],
+                              ...(filterCounts.won > 0
+                                ? [["won", `已中奖 (${filterCounts.won})`]]
+                                : []),
+                              ...(filterCounts.own > 0
+                                ? [["own", `我的投蛋 (${filterCounts.own})`]]
+                                : []),
+                              ...(filterCounts.review > 0
+                                ? [["review", `留存 (${filterCounts.review})`]]
+                                : []),
+                              ["settled", `已开奖 (${filterCounts.settled})`],
+                            ]
+                          : [
+                              ["all", `全部 (${filterCounts.all})`],
+                              ["joinable", `可报名 (${filterCounts.joinable})`],
+                              ["active", `进行中 (${filterCounts.active})`],
+                              ...(tab === "后台" || filterCounts.review > 0
+                                ? [["review", `留存处 (${filterCounts.review})`]]
+                                : []),
+                              ...(tab === "后台" && filterCounts.other > 0
+                                ? [["other", `冻结/已撤 (${filterCounts.other})`]]
+                                : []),
+                              ["settled", `已开奖 (${filterCounts.settled})`],
+                            ]
+                        ).map(([k, label]) => (
+                          <button
+                            type="button"
+                            key={k}
+                            className={filter === k ? "on" : "lite"}
+                            onClick={() => setFilter(k)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="toolbar-search">
+                        <input
+                          type="search"
+                          placeholder="搜标题 / 模型 / 蛋妈…"
+                          value={poolQuery}
+                          onChange={(ev) => setPoolQuery(ev.target.value)}
+                        />
+                        {poolQuery && (
+                          <button
+                            type="button"
+                            className="toolbar-clear"
+                            aria-label="清空搜索"
+                            onClick={() => setPoolQuery("")}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="toolbar-row">
+                      <div className="filters">
+                        <span className="toolbar-label">池型</span>
+                        {[
+                          ["all", "全部"],
+                          ["flash", `⚡ 闪电 (${filterCounts.flash})`],
+                          ["normal", `🥚 常规 (${filterCounts.normal})`],
+                          ["tea", `🍵 茶叶蛋 (${filterCounts.tea})`],
+                        ].map(([k, label]) => (
+                          <button
+                            type="button"
+                            key={k}
+                            className={kindFilter === k ? "on" : "lite"}
+                            onClick={() => setKindFilter(k)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      {(hasExtraFilter || filter !== "all") && (
+                        <div className="tag-row">
+                          <small className="muted">
+                            显示 {visibleRows.length}/{categorizedRows.length} 场
+                          </small>
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={resetPoolFilters}
+                          >
+                            重置筛选
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {popularModels.length > 0 && (
+                      <div className="toolbar-row toolbar-models">
+                        <div className="filters">
+                          <span className="toolbar-label">模型</span>
+                          <button
+                            type="button"
+                            className={!modelFilter ? "on" : "lite"}
+                            onClick={() => setModelFilter("")}
+                          >
+                            全部
+                          </button>
+                          {popularModels.map(([m, n]) => (
+                            <button
+                              type="button"
+                              key={"mdl:" + m}
+                              className={modelFilter === m ? "on" : "lite"}
+                              onClick={() =>
+                                setModelFilter((cur) => (cur === m ? "" : m))
+                              }
+                            >
+                              {m} ({n})
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <details className="rule-tip">
@@ -2618,8 +2896,19 @@ export default function Page() {
                     <article>
                       {listLoading
                         ? "正在加载场次…"
-                        : filter !== "all"
-                          ? "当前筛选下暂无场次，可切换上方「全部」查看。"
+                        : filter !== "all" || hasExtraFilter
+                          ? (
+                              <>
+                                当前筛选条件下暂无场次。{" "}
+                                <button
+                                  type="button"
+                                  className="lite btn-sm"
+                                  onClick={resetPoolFilters}
+                                >
+                                  清空筛选条件
+                                </button>
+                              </>
+                            )
                           : me.donor || admin
                             ? "暂无场次，点击上方「投蛋」发起第一场。"
                             : "暂无场次，等蛋妈妈发布后再来看看。"}
@@ -2641,6 +2930,8 @@ export default function Page() {
                   !x.frozen &&
                   x.status !== "withdrawn" &&
                   timerTarget > nowTs;
+                const compactSettled =
+                  settled && !x.prize && tab !== "后台";
 
                 const canLeave =
                   Boolean(x.joined) &&
@@ -2650,24 +2941,59 @@ export default function Page() {
                   !x.frozen &&
                   x.draw_at > nowTs;
 
+                const canManageActive =
+                  Boolean((x.own && !shared) || staff) &&
+                  !settled &&
+                  x.status !== "withdrawn" &&
+                  !x.frozen;
+                const showPrivacyInline =
+                  !claimOnly &&
+                  Boolean(x.own) &&
+                  x.kind !== "tea" &&
+                  !["review", "withdrawn"].includes(x.status) &&
+                  x.opens_at <= nowTs;
+                const showAdminDelete = Boolean(admin && tab === "后台");
+                const hasManageDrawer =
+                  canManageActive || showPrivacyInline || showAdminDelete;
+
                 const change = (action, args, keyHint) =>
                   run(action, { id, ...args }, keyHint || action + ":" + id);
 
                 const cardClass =
                   "pool-card" +
-                  (x.prize ? " won" : state === "可报名" ? " open" : "");
+                  (x.prize ? " won" : state === "可报名" ? " open" : "") +
+                  (compactSettled ? " settled-compact" : "");
+
+                const keySummaryText =
+                  x.shares > 1 && x.rawKeyCount > 0
+                    ? x.rawKeyCount * x.shares === x.key_count
+                      ? `${x.rawKeyCount} 枚 Key × ${x.shares} 人`
+                      : `${x.key_count} 份 Key（含 ${x.rawKeyCount} 枚 × ${x.shares} 人）`
+                    : `${x.key_count} 枚 Key`;
 
                 return (
                   <article key={id} className={cardClass}>
                     <div className="row">
-                      <span className={"chip " + meta.badge}>
-                        {POOL_KINDS[x.kind]} · {state}
-                      </span>
+                      <div className="tag-row">
+                        <span className={"chip " + meta.badge}>
+                          {POOL_KINDS[x.kind]} · {state}
+                        </span>
+                        {admin && tab === "后台" && x.author && (
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={() => openUserDetail(x.author)}
+                            title="查看真实发蛋人画像"
+                          >
+                            真实：{x.authorName || x.author}
+                          </button>
+                        )}
+                      </div>
                       <small>
                         {x.avatar && (
                           <img
-                            width="24"
-                            height="24"
+                            width="22"
+                            height="22"
                             alt=""
                             src={x.avatar}
                             referrerPolicy="no-referrer"
@@ -2684,18 +3010,6 @@ export default function Page() {
                         🥚 {x.alias}
                       </small>
                     </div>
-                    {admin && tab === "后台" && x.author && (
-                      <div className="tag-row" style={{ marginTop: 4 }}>
-                        <small>真实蛋妈：</small>
-                        <button
-                          type="button"
-                          className="link-btn"
-                          onClick={() => openUserDetail(x.author)}
-                        >
-                          {x.authorName || x.author} ({x.author})
-                        </button>
-                      </div>
-                    )}
 
                     <h2>
                       <PoolTitleBadge
@@ -2707,7 +3021,7 @@ export default function Page() {
                         expireLabel={x.expireLabel}
                       />
                     </h2>
-                    {x.note && <p>{x.note}</p>}
+                    {x.note && <p style={{ fontSize: 14.5 }}>{x.note}</p>}
 
                     {Boolean(x.comments) &&
                     g.threads?.some((v) => v.pool === x.id) ? (
@@ -2717,467 +3031,496 @@ export default function Page() {
                       </small>
                     ) : null}
 
-                    {Boolean(x.own && x.question) && (
-                      <button
-                        type="button"
-                        className="lite"
-                        disabled={pendingKey === "answers:" + id}
-                        onClick={() =>
-                          change("answers", { _title: x.title }, "answers:" + id)
-                        }
-                      >
-                        {pendingKey === "answers:" + id
-                          ? "加载中…"
-                          : "查看最近回答"}
-                      </button>
-                    )}
+                    {compactSettled ? (
+                      <small style={{ display: "block", marginTop: 4 }}>
+                        {keySummaryText} · {x.current_count}/{x.max_participants} 人参与 ·{" "}
+                        {fmtTime(x.closed_at || x.draw_at)} 已开奖
+                        {x.own
+                          ? " · 我的投蛋"
+                          : x.joined
+                            ? " · 本轮未中"
+                            : ""}
+                      </small>
+                    ) : (
+                      <>
+                        <div className="row" style={{ marginTop: 6 }}>
+                          <b>
+                            {keySummaryText} · {x.current_count}/{x.max_participants} 人
+                          </b>
+                          {showTimer && (
+                            <Countdown
+                              target={timerTarget}
+                              offset={offset}
+                              prefix={waiting ? "距开放 " : ""}
+                              onExpire={() =>
+                                schedulePoolRefresh(
+                                  id + ":" + timerTarget + ":" + x.status,
+                                )
+                              }
+                            />
+                          )}
+                        </div>
 
-                    <div className="row">
-                      <b>
-                        {x.shares > 1 && x.rawKeyCount > 0
-                          ? x.rawKeyCount * x.shares === x.key_count
-                            ? `${x.rawKeyCount} 枚 Key，每枚 Key ${x.shares} 人使用`
-                            : `${x.key_count} 份 Key（含 ${x.rawKeyCount} 枚 × ${x.shares} 人）`
-                          : `${x.key_count} 枚 Key`}
-                        {" · "}
-                        {x.current_count}/{x.max_participants} 人
-                      </b>
-                      {showTimer && (
-                        <Countdown
-                          target={timerTarget}
-                          offset={offset}
-                          prefix={waiting ? "距开放 " : ""}
-                          onExpire={() =>
-                            schedulePoolRefresh(
-                              id + ":" + timerTarget + ":" + x.status,
-                            )
-                          }
+                        <progress
+                          value={x.current_count}
+                          max={x.max_participants}
                         />
-                      )}
-                    </div>
-
-                    <progress
-                      value={x.current_count}
-                      max={x.max_participants}
-                    />
-                    <p>
-                      剩 {Math.max(0, x.max_participants - x.current_count)} 位
-                      {" · "}
-                      {x.units}
-                      {" · "}
-                      {x.full_action === "draw" ? "满员即开" : "满员锁车"}
-                    </p>
-                    <small style={{ display: "block", margin: "4px 0 10px" }}>
-                      {fmtTime(x.opens_at)} 开放 ·{" "}
-                      {fmtTime(x.closed_at || x.draw_at)}{" "}
-                      {settled ? "开奖" : "预计开奖"}
-                      {!settled && x.current_count > 0
-                        ? " · 当前中奖率约 " +
-                          Math.min(
-                            100,
-                            (100 * x.key_count) / x.current_count,
-                          ).toFixed(1) +
-                          "%"
-                        : ""}
-                    </small>
-
-                    {Boolean(x.own || x.joined) && (
-                      <div
-                        className="row"
-                        style={{ margin: "10px 0 8px", alignItems: "center" }}
-                      >
-                        <b>
-                          {x.own
-                            ? "我的投蛋"
-                            : x.prize
-                              ? x.claimed
-                                ? "🎉 已中奖（已领取）"
-                                : "🎉 恭喜中奖，请及时领取！"
-                              : settled
-                                ? "本轮未中"
-                                : x.status === "withdrawn"
-                                  ? "场次已撤回"
-                                  : "✓ 已入队"}
-                        </b>
-                        {canLeave && (
-                          <button
-                            type="button"
-                            className="lite"
-                            style={{ margin: 0 }}
-                            disabled={pendingKey === "leave:" + id}
-                            onClick={() =>
-                              askConfirm({
-                                title: "取消本场报名？",
-                                message:
-                                  "取消后将释放当前名额；封盘前如果还有空位仍可重新报名。",
-                                confirmLabel: "确认取消报名",
-                                onConfirm: () =>
-                                  change("leave", {}, "leave:" + id),
-                              })
-                            }
-                          >
-                            {pendingKey === "leave:" + id
-                              ? "取消中…"
-                              : "取消报名"}
-                          </button>
-                        )}
-                      </div>
+                        <small style={{ display: "block", margin: "2px 0 4px" }}>
+                          剩 {Math.max(0, x.max_participants - x.current_count)} 位 ·{" "}
+                          {x.units} ·{" "}
+                          {x.full_action === "draw" ? "满员即开" : "满员锁车"} ·{" "}
+                          {fmtTime(x.opens_at)} 开放 ·{" "}
+                          {fmtTime(x.closed_at || x.draw_at)}{" "}
+                          {settled ? "开奖" : "预计开奖"}
+                          {!settled && x.current_count > 0
+                            ? " · 中奖率约 " +
+                              Math.min(
+                                100,
+                                (100 * x.key_count) / x.current_count,
+                              ).toFixed(1) +
+                              "%"
+                            : ""}
+                        </small>
+                      </>
                     )}
 
                     {state === "可报名" &&
                       !x.own &&
                       !x.joined &&
                       !!x.conflict && (
-                        <p className="muted">
+                        <small className="muted" style={{ display: "block", marginTop: 6 }}>
                           本轮已选择另一类奖池，请等下一轮再报名。
-                        </p>
+                        </small>
                       )}
 
-                    {state === "可报名" &&
-                      !x.own &&
-                      !x.joined &&
-                      !x.conflict && (
-                        <div style={{ margin: "10px 0 8px" }}>
-                        <button
-                          type="button"
-                          className="on"
-                          disabled={
-                            pendingKey === "join:" + id ||
-                            data.banned ||
-                            data.settings?.stop === "1" ||
-                            !me.member ||
-                            inCooldown ||
-                            (history.today || 0) >= rules.dailyLimit
-                          }
-                          onClick={() => {
-                            if (x.question) {
-                              askInput({
-                                title: "报名回答",
-                                message: x.question,
-                                placeholder: "请填写你的回答",
-                                maxLength: 200,
-                                required: true,
-                                confirmLabel: "提交并报名",
-                                onConfirm: (answer) =>
-                                  change("join", { answer }, "join:" + id),
-                              });
-                            } else {
-                              change("join", { answer: "" }, "join:" + id);
-                            }
-                          }}
-                        >
-                          {pendingKey === "join:" + id
-                            ? "报名中…"
-                            : data.banned
-                              ? "已被限制参与"
-                              : !me.member
-                                ? "需能工智人身份组"
-                                : inCooldown
-                                  ? "冷却中"
-                                  : (history.today || 0) >= rules.dailyLimit
-                                    ? "今日已满额"
-                                    : "报名排队"}
-                        </button>
-                        </div>
-                      )}
-
-                    {Boolean(x.prize) &&
-                      (["held", "appeal"].includes(x.review) ? (
-                        <button
-                          type="button"
-                          disabled={
-                            x.review === "appeal" ||
-                            pendingKey === "appeal:" + id
-                          }
-                          onClick={() =>
-                            askInput({
-                              title: "申请复核",
-                              message:
-                                "若因共享网络或校园网触发暂缓，可说明情况供管理员复核。",
-                              inputType: "textarea",
-                              placeholder: "选填说明",
-                              maxLength: 200,
-                              confirmLabel: "提交复核",
-                              onConfirm: (reason) =>
-                                change("appeal", { reason }, "appeal:" + id),
-                            })
-                          }
-                        >
-                          {x.review === "appeal"
-                            ? "复核中"
-                            : "暂缓领取 · 申请复核"}
-                        </button>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            className={x.claimed ? "lite" : "on"}
-                            disabled={pendingKey === "claim:" + x.prize}
-                            onClick={() =>
-                              run("claim", { id: x.prize }, "claim:" + x.prize)
-                            }
-                          >
-                            {pendingKey === "claim:" + x.prize
-                              ? "读取中…"
-                              : x.claimed
-                                ? "查看 Key"
-                                : "🎁 领取 Key"}
-                          </button>
-                          {!!x.claimed &&
-                            ["ok", "invalid"].map((v) => (
+                    {(!compactSettled || admin || (x.own && x.question)) && (
+                      <div className="card-actions">
+                        <div className="card-actions-left">
+                          {state === "可报名" &&
+                            !x.own &&
+                            !x.joined &&
+                            !x.conflict && (
                               <button
                                 type="button"
-                                className={x.feedback === v ? "on" : "lite"}
-                                key={v}
+                                className="on"
                                 disabled={
-                                  pendingKey === "feedback:" + x.prize + v
+                                  pendingKey === "join:" + id ||
+                                  data.banned ||
+                                  data.settings?.stop === "1" ||
+                                  !me.member ||
+                                  inCooldown ||
+                                  (history.today || 0) >= rules.dailyLimit
+                                }
+                                onClick={() => {
+                                  if (x.question) {
+                                    askInput({
+                                      title: "报名回答",
+                                      message: x.question,
+                                      placeholder: "请填写你的回答",
+                                      maxLength: 200,
+                                      required: true,
+                                      confirmLabel: "提交并报名",
+                                      onConfirm: (answer) =>
+                                        change("join", { answer }, "join:" + id),
+                                    });
+                                  } else {
+                                    change("join", { answer: "" }, "join:" + id);
+                                  }
+                                }}
+                              >
+                                {pendingKey === "join:" + id
+                                  ? "报名中…"
+                                  : data.banned
+                                    ? "已被限制参与"
+                                    : !me.member
+                                      ? "需能工智人身份组"
+                                      : inCooldown
+                                        ? "冷却中"
+                                        : (history.today || 0) >= rules.dailyLimit
+                                          ? "今日已满额"
+                                          : "报名排队"}
+                              </button>
+                            )}
+
+                          {Boolean(x.own || x.joined) && !compactSettled && (
+                            <>
+                              <b>
+                                {x.own
+                                  ? "我的投蛋"
+                                  : x.prize
+                                    ? x.claimed
+                                      ? "🎉 已中奖（已领）"
+                                      : "🎉 恭喜中奖"
+                                    : settled
+                                      ? "本轮未中"
+                                      : x.status === "withdrawn"
+                                        ? "场次已撤回"
+                                        : "✓ 已入队"}
+                              </b>
+                              {canLeave && (
+                                <button
+                                  type="button"
+                                  className="lite btn-sm"
+                                  disabled={pendingKey === "leave:" + id}
+                                  onClick={() =>
+                                    askConfirm({
+                                      title: "取消本场报名？",
+                                      message:
+                                        "取消后将释放当前名额；封盘前如果还有空位仍可重新报名。",
+                                      confirmLabel: "确认取消报名",
+                                      onConfirm: () =>
+                                        change("leave", {}, "leave:" + id),
+                                    })
+                                  }
+                                >
+                                  {pendingKey === "leave:" + id
+                                    ? "取消中…"
+                                    : "取消报名"}
+                                </button>
+                              )}
+                            </>
+                          )}
+
+                          {Boolean(x.prize) &&
+                            (["held", "appeal"].includes(x.review) ? (
+                              <button
+                                type="button"
+                                className="btn-sm"
+                                disabled={
+                                  x.review === "appeal" ||
+                                  pendingKey === "appeal:" + id
                                 }
                                 onClick={() =>
-                                  run(
-                                    "feedback",
-                                    { id: x.prize, value: v },
-                                    "feedback:" + x.prize + v,
-                                  )
+                                  askInput({
+                                    title: "申请复核",
+                                    message:
+                                      "若因共享网络或校园网触发暂缓，可说明情况供管理员复核。",
+                                    inputType: "textarea",
+                                    placeholder: "选填说明",
+                                    maxLength: 200,
+                                    confirmLabel: "提交复核",
+                                    onConfirm: (reason) =>
+                                      change("appeal", { reason }, "appeal:" + id),
+                                  })
                                 }
                               >
-                                {x.feedback === v ? "✓ " : ""}
-                                {v === "ok" ? "可用" : "失效"}
+                                {x.review === "appeal"
+                                  ? "复核中"
+                                  : "暂缓领取 · 申请复核"}
                               </button>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  className={x.claimed ? "lite btn-sm" : "on"}
+                                  disabled={pendingKey === "claim:" + x.prize}
+                                  onClick={() =>
+                                    run("claim", { id: x.prize }, "claim:" + x.prize)
+                                  }
+                                >
+                                  {pendingKey === "claim:" + x.prize
+                                    ? "读取中…"
+                                    : x.claimed
+                                      ? "查看 Key"
+                                      : "🎁 领取 Key"}
+                                </button>
+                                {!!x.claimed && (
+                                  <div className="filters" style={{ margin: 0 }}>
+                                    {["ok", "invalid"].map((v) => (
+                                      <button
+                                        type="button"
+                                        className={x.feedback === v ? "on" : "lite"}
+                                        key={v}
+                                        disabled={
+                                          pendingKey === "feedback:" + x.prize + v
+                                        }
+                                        onClick={() =>
+                                          run(
+                                            "feedback",
+                                            { id: x.prize, value: v },
+                                            "feedback:" + x.prize + v,
+                                          )
+                                        }
+                                      >
+                                        {x.feedback === v ? "✓ " : ""}
+                                        {v === "ok" ? "可用" : "失效"}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </>
                             ))}
-                        </>
-                      ))}
 
-                    {(staff || Boolean(x.own)) && pending && (
-                      <>
-                        <button
-                          type="button"
-                          className="on"
-                          disabled={pendingKey === "approve:" + id}
-                          onClick={() => change("approve", {}, "approve:" + id)}
-                        >
-                          {pendingKey === "approve:" + id
-                            ? "放出中…"
-                            : "手动放出"}
-                        </button>
-                        {admin && x.kind !== "tea" && (
-                          <button
-                            type="button"
-                            className="lite"
-                            disabled={pendingKey === "approve:" + id}
-                            onClick={() =>
-                              askInput({
-                                title: "排期放出场次",
-                                message:
-                                  "选择未来开放时间（30天内），留空则立刻开放。",
-                                inputType: "datetime-local",
-                                confirmLabel: "确认排期放出",
-                                onConfirm: (val) => {
-                                  const ts = val ? new Date(val).getTime() : 0;
-                                  change(
-                                    "approve",
-                                    ts > Date.now() ? { when: ts } : {},
-                                    "approve:" + id,
-                                  );
-                                },
-                              })
-                            }
-                          >
-                            排期放出
-                          </button>
+                          {(staff || Boolean(x.own)) && pending && (
+                            <>
+                              <button
+                                type="button"
+                                className="on btn-sm"
+                                disabled={pendingKey === "approve:" + id}
+                                onClick={() => change("approve", {}, "approve:" + id)}
+                              >
+                                {pendingKey === "approve:" + id
+                                  ? "放出中…"
+                                  : "手动放出"}
+                              </button>
+                              {admin && x.kind !== "tea" && (
+                                <button
+                                  type="button"
+                                  className="lite btn-sm"
+                                  disabled={pendingKey === "approve:" + id}
+                                  onClick={() =>
+                                    askInput({
+                                      title: "排期放出场次",
+                                      message:
+                                        "选择未来开放时间（30天内），留空则立刻开放。",
+                                      inputType: "datetime-local",
+                                      confirmLabel: "确认排期放出",
+                                      onConfirm: (val) => {
+                                        const ts = val ? new Date(val).getTime() : 0;
+                                        change(
+                                          "approve",
+                                          ts > Date.now() ? { when: ts } : {},
+                                          "approve:" + id,
+                                        );
+                                      },
+                                    })
+                                  }
+                                >
+                                  排期放出
+                                </button>
+                              )}
+                            </>
+                          )}
+
+                          {Boolean(shared) &&
+                            !!x.own &&
+                            ["open", "scheduled", "paused"].includes(x.status) &&
+                            !x.frozen &&
+                            x.draw_at > nowTs && (
+                              <button
+                                type="button"
+                                className="lite btn-sm"
+                                disabled={pendingKey === "withdraw:" + id}
+                                onClick={() =>
+                                  askConfirm({
+                                    title: "撤回我的投蛋？",
+                                    message:
+                                      "将撤回你投进本轮共享池的全部 Key 并退回个人库存。",
+                                    confirmLabel: "确认撤回",
+                                    danger: true,
+                                    onConfirm: () =>
+                                      change("withdraw", {}, "withdraw:" + id),
+                                  })
+                                }
+                              >
+                                撤回我的投蛋
+                              </button>
+                            )}
+
+                          {admin && x.frozen && (
+                            <>
+                              <button
+                                type="button"
+                                className="on btn-sm"
+                                disabled={pendingKey === "restore:" + id}
+                                onClick={() =>
+                                  change("restore", {}, "restore:" + id)
+                                }
+                              >
+                                解除冻结
+                              </button>
+                              <button
+                                type="button"
+                                className="danger btn-sm"
+                                disabled={pendingKey === "void:" + id}
+                                onClick={() =>
+                                  askConfirm({
+                                    title: "作废本场并回池？",
+                                    message: "作废后场次取消，未分配 Key 退回库存。",
+                                    confirmLabel: "确认作废",
+                                    danger: true,
+                                    onConfirm: () => change("void", {}, "void:" + id),
+                                  })
+                                }
+                              >
+                                作废回池
+                              </button>
+                            </>
+                          )}
+                        </div>
+
+                        <div className="card-actions-right">
+                          {Boolean((x.own || admin) && x.question) && (
+                            <button
+                              type="button"
+                              className="lite btn-sm"
+                              disabled={pendingKey === "answers:" + id}
+                              onClick={() =>
+                                change("answers", { _title: x.title }, "answers:" + id)
+                              }
+                            >
+                              {pendingKey === "answers:" + id
+                                ? "加载中…"
+                                : "查看回答"}
+                            </button>
+                          )}
+                          {admin && (
+                            <button
+                              type="button"
+                              className="lite btn-sm"
+                              onClick={() => openPoolDetail(id)}
+                            >
+                              详情 / 编辑
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {hasManageDrawer && (
+                      <details className="card-manage">
+                        <summary>⚙️ 场次操作与设置</summary>
+                        {(canManageActive || showAdminDelete) && (
+                          <div className="manage-bar">
+                            <div className="manage-group">
+                              {canManageActive && !pending && (
+                                <button
+                                  type="button"
+                                  className="lite"
+                                  disabled={
+                                    pendingKey ===
+                                    (paused ? "resume:" : "pause:") + id
+                                  }
+                                  onClick={() =>
+                                    change(
+                                      paused ? "resume" : "pause",
+                                      {},
+                                      (paused ? "resume:" : "pause:") + id,
+                                    )
+                                  }
+                                >
+                                  {paused ? "恢复报名" : "暂停报名"}
+                                </button>
+                              )}
+                              {canManageActive && (
+                                <button
+                                  type="button"
+                                  className="lite"
+                                  disabled={pendingKey === "note:" + id}
+                                  onClick={() =>
+                                    askInput({
+                                      title: "修改场次说明",
+                                      inputType: "textarea",
+                                      defaultValue: x.note || "",
+                                      maxLength: 200,
+                                      placeholder: "输入说明内容（留空清除）",
+                                      confirmLabel: "保存说明",
+                                      onConfirm: (note) =>
+                                        change("note", { note }, "note:" + id),
+                                    })
+                                  }
+                                >
+                                  改说明
+                                </button>
+                              )}
+                              {canManageActive && admin && !pending && (
+                                <button
+                                  type="button"
+                                  className="on"
+                                  disabled={pendingKey === "draw_now:" + id}
+                                  onClick={() =>
+                                    askConfirm({
+                                      title: "立即提前开奖？",
+                                      message: `将立刻封盘并按当前 ${x.current_count} 名报名者抽签发放 Key（未发出的退回库存）。`,
+                                      confirmLabel: "立即开奖",
+                                      onConfirm: () =>
+                                        change("draw_now", {}, "draw_now:" + id),
+                                    })
+                                  }
+                                >
+                                  ⚡ 立即开奖
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="manage-group">
+                              {canManageActive && !shared && (
+                                <button
+                                  type="button"
+                                  className="lite"
+                                  disabled={pendingKey === "withdraw:" + id}
+                                  onClick={() =>
+                                    askConfirm({
+                                      title: "撤回整场并退回库存？",
+                                      message:
+                                        "撤回后本场取消，所有未分配 Key 退回投蛋人库存。",
+                                      confirmLabel: "确认撤回",
+                                      danger: true,
+                                      onConfirm: () =>
+                                        change("withdraw", {}, "withdraw:" + id),
+                                    })
+                                  }
+                                >
+                                  撤回回库
+                                </button>
+                              )}
+                              {canManageActive && staff && !pending && (
+                                <button
+                                  type="button"
+                                  className="danger"
+                                  disabled={pendingKey === "freeze:" + id}
+                                  onClick={() =>
+                                    askInput({
+                                      title: "异常冻结场次",
+                                      message: "冻结后暂停开奖，待管理员裁决。",
+                                      placeholder: "请填写冻结原因",
+                                      required: true,
+                                      confirmLabel: "确认冻结",
+                                      danger: true,
+                                      onConfirm: (reason) =>
+                                        change("freeze", { reason }, "freeze:" + id),
+                                    })
+                                  }
+                                >
+                                  异常冻结
+                                </button>
+                              )}
+                              {showAdminDelete && (
+                                <button
+                                  type="button"
+                                  className="danger"
+                                  disabled={pendingKey === "delete:" + id}
+                                  onClick={() =>
+                                    askConfirm({
+                                      title: "彻底删除该场次？",
+                                      message:
+                                        "将永久删除「" +
+                                        x.title +
+                                        "」及其关联的报名、中奖、Key 与留言记录，删除后无法恢复。",
+                                      confirmLabel: "确认删除",
+                                      danger: true,
+                                      onConfirm: () =>
+                                        change("delete", {}, "delete:" + id),
+                                    })
+                                  }
+                                >
+                                  {pendingKey === "delete:" + id
+                                    ? "删除中…"
+                                    : "彻底删除"}
+                                </button>
+                              )}
+                            </div>
+                          </div>
                         )}
-                      </>
-                    )}
-
-                    {admin && tab === "后台" && (
-                      <button
-                        type="button"
-                        className="lite"
-                        onClick={() => openPoolDetail(id)}
-                      >
-                        详情 / 编辑
-                      </button>
-                    )}
-
-                    {Boolean(shared) &&
-                      !!x.own &&
-                      ["open", "scheduled", "paused"].includes(x.status) &&
-                      !x.frozen &&
-                      x.draw_at > nowTs && (
-                        <button
-                          type="button"
-                          className="lite"
-                          disabled={pendingKey === "withdraw:" + id}
-                          onClick={() =>
-                            askConfirm({
-                              title: "撤回我的投蛋？",
-                              message:
-                                "将撤回你投进本轮共享池的全部 Key 并退回个人库存。",
-                              confirmLabel: "确认撤回",
-                              danger: true,
-                              onConfirm: () =>
-                                change("withdraw", {}, "withdraw:" + id),
-                            })
-                          }
-                        >
-                          只撤回我的投蛋
-                        </button>
-                      )}
-
-                    {admin && tab === "后台" && (
-                      <button
-                        type="button"
-                        className="danger"
-                        disabled={pendingKey === "delete:" + id}
-                        onClick={() =>
-                          askConfirm({
-                            title: "彻底删除该场次？",
-                            message:
-                              "将永久删除「" +
-                              x.title +
-                              "」及其关联的报名、中奖、Key 与留言记录，删除后无法恢复。",
-                            confirmLabel: "确认删除",
-                            danger: true,
-                            onConfirm: () => change("delete", {}, "delete:" + id),
-                          })
-                        }
-                      >
-                        {pendingKey === "delete:" + id ? "删除中…" : "删除场次"}
-                      </button>
-                    )}
-
-                    {Boolean((x.own && !shared) || staff) &&
-                      !settled &&
-                      x.status !== "withdrawn" &&
-                      !x.frozen && (
-                        <details>
-                          <summary>场次操作</summary>
-                          {!pending && (
-                            <button
-                              type="button"
-                              disabled={
-                                pendingKey === (paused ? "resume:" : "pause:") + id
-                              }
-                              onClick={() =>
-                                change(
-                                  paused ? "resume" : "pause",
-                                  {},
-                                  (paused ? "resume:" : "pause:") + id,
-                                )
-                              }
-                            >
-                              {paused ? "恢复报名" : "暂停报名"}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="lite"
-                            disabled={pendingKey === "note:" + id}
-                            onClick={() =>
-                              askInput({
-                                title: "修改场次说明",
-                                inputType: "textarea",
-                                defaultValue: x.note || "",
-                                maxLength: 200,
-                                placeholder: "输入说明内容（留空清除）",
-                                confirmLabel: "保存说明",
-                                onConfirm: (note) =>
-                                  change("note", { note }, "note:" + id),
-                              })
-                            }
-                          >
-                            改说明
-                          </button>
-                          {!shared && (
-                            <button
-                              type="button"
-                              className="lite"
-                              disabled={pendingKey === "withdraw:" + id}
-                              onClick={() =>
-                                askConfirm({
-                                  title: "撤回整场并退回库存？",
-                                  message:
-                                    "撤回后本场取消，所有未分配 Key 退回投蛋人库存。",
-                                  confirmLabel: "确认撤回",
-                                  danger: true,
-                                  onConfirm: () =>
-                                    change("withdraw", {}, "withdraw:" + id),
-                                })
-                              }
-                            >
-                              撤回
-                            </button>
-                          )}
-                          {staff && !pending && (
-                            <button
-                              type="button"
-                              className="danger"
-                              disabled={pendingKey === "freeze:" + id}
-                              onClick={() =>
-                                askInput({
-                                  title: "异常冻结场次",
-                                  message: "冻结后暂停开奖，待管理员裁决。",
-                                  placeholder: "请填写冻结原因",
-                                  required: true,
-                                  confirmLabel: "确认冻结",
-                                  danger: true,
-                                  onConfirm: (reason) =>
-                                    change("freeze", { reason }, "freeze:" + id),
-                                })
-                              }
-                            >
-                              异常冻结
-                            </button>
-                          )}
-                          {admin && !pending && (
-                            <button
-                              type="button"
-                              className="on"
-                              disabled={pendingKey === "draw_now:" + id}
-                              onClick={() =>
-                                askConfirm({
-                                  title: "立即提前开奖？",
-                                  message: `将立刻封盘并按当前 ${x.current_count} 名报名者抽签发放 Key（未发出的退回库存）。`,
-                                  confirmLabel: "立即开奖",
-                                  onConfirm: () =>
-                                    change("draw_now", {}, "draw_now:" + id),
-                                })
-                              }
-                            >
-                              ⚡ 立即开奖
-                            </button>
-                          )}
-                        </details>
-                      )}
-
-                    {admin && x.frozen && (
-                      <>
-                        <button
-                          type="button"
-                          className="on"
-                          disabled={pendingKey === "restore:" + id}
-                          onClick={() =>
-                            change("restore", {}, "restore:" + id)
-                          }
-                        >
-                          解除冻结
-                        </button>
-                        <button
-                          type="button"
-                          className="danger"
-                          disabled={pendingKey === "void:" + id}
-                          onClick={() =>
-                            askConfirm({
-                              title: "作废本场并回池？",
-                              message: "作废后场次取消，未分配 Key 退回库存。",
-                              confirmLabel: "确认作废",
-                              danger: true,
-                              onConfirm: () => change("void", {}, "void:" + id),
-                            })
-                          }
-                        >
-                          作废回池
-                        </button>
-                      </>
+                        {showPrivacyInline && (
+                          <PrivacyForm
+                            x={x}
+                            change={change}
+                            saving={pendingKey === "privacy:" + id}
+                            inline
+                          />
+                        )}
+                      </details>
                     )}
 
                     <Thread
@@ -3189,6 +3532,7 @@ export default function Page() {
                       serverNow={nowTs}
                       askConfirm={askConfirm}
                       claimOnly={claimOnly}
+                      hidePrivacy
                     />
                   </article>
                 );

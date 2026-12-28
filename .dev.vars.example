@@ -1,20 +1,29 @@
+# 本地开发可运行 `npm run init` 自动生成 .dev.vars（LOCAL_MOCK=true）
+# 生产环境需将以下变量配置到 wrangler.jsonc (vars) 与 Cloudflare Secrets
+
 LOCAL_MOCK=false
-APP_ORIGIN=
+APP_ORIGIN=https://bank.example.com
+
+# Discord OAuth2 与社区身份组准入
 DISCORD_CLIENT_ID=
 DISCORD_CLIENT_SECRET=
 REQUIRED_GUILD_ID=
 REQUIRED_ROLE_IDS=
 DONOR_ROLE_IDS=
 ADMIN_DISCORD_IDS=
-TURNSTILE_SITE_KEY=
-TURNSTILE_SECRET=
+
+# 6 把独立的 32 字节 Base64URL 随机密钥 + 主加密密钥版本号
+KEY_VERSION=1
+OLD_KEYS_JSON={}
 SESSION_ENCRYPTION_SECRET=
 SESSION_SIGNING_SECRET=
 OAUTH_TOKEN_SECRET=
 KEY_ENCRYPTION_SECRET=
-KEY_VERSION=1
-OLD_KEYS_JSON={}
 KEY_FINGERPRINT_SECRET=
 RISK_HMAC_SECRET=
+
+# 可选项：投蛋自动验活上限（0-100，默认 20，0 为关闭）、强制弹田野拼图的动作（如 join,donate）、管理告警 Webhook
+# 自托管 VPS 运行 cron-tick.mjs 时可额外配置 BANK_CRON_URL=http://127.0.0.1:端口/bank/cron 走本机回环触发（未配则默认走 APP_ORIGIN/bank/cron）
 VERIFY_KEY_LIMIT=20
+TURNSTILE_ROUND_ACTIONS=
 DISCORD_WEBHOOK_URL=

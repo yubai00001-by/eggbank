@@ -1,6 +1,5 @@
-import { tick, settleAll } from "./rounds.js";
 import handler from "vinext/server/fetch-handler";
-import { api } from "./api.js";
+import { api, runCronJob } from "./api.js";
 
 export default {
   async fetch(request, env, ctx) {
@@ -14,24 +13,10 @@ export default {
     return handler.fetch(request, env, ctx);
   },
   async scheduled(event, e) {
-    const runCleanup =
-      !event?.scheduledTime ||
-      new Date(event.scheduledTime).getUTCMinutes() % 10 === 0;
-    if (runCleanup) {
-      await e.DB.batch(
-        ["sessions", "oauth_states", "rates", "captcha_state"].map((table) =>
-          e.DB.prepare(
-            "DELETE FROM " +
-              table +
-              " WHERE rowid IN (SELECT rowid FROM " +
-              table +
-              " WHERE until<=? LIMIT 1000)",
-          ).bind(Date.now()),
-        ),
-      );
-      await tick(e);
-    } else {
-      await settleAll(e).catch(() => {});
-    }
+    const now = event?.scheduledTime || Date.now();
+    const mode = !event?.scheduledTime ? "cleanup" : "auto";
+    await runCronJob(e, { now, mode }).catch((err) => {
+      if (mode === "cleanup") throw err;
+    });
   },
 };

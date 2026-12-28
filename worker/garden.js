@@ -11,28 +11,30 @@ const safe = (s) =>
     .replace(/https?:\/\/\S+|[\w.+-]+@[\w.-]+|\d{12,}|@[\w.-]+/gi, "…")
     .replace(/[\x00-\x1f]/g, " ")
     .trim();
-export async function garden(e, user = null, ids = []) {
-  const db = e.DB,
-    uid = user?.uid || "";
-  const config = Object.fromEntries(
-    (
-      await db
-        .prepare(
-          "select name,value from settings where name in ('title','banner','notice','builders','visibility','playlist')",
-        )
-        .all()
-    ).results.map((v) => [v.name, v.value]),
-  );
-  const restricted = config.visibility === "1" && !user;
-  if (restricted)
-    return {
-      restricted: true,
-      config: { title: config.title },
-      feed: [],
-      wall: [],
-      showcase: [],
-    };
-  const [wall, feed, threads, showcase] = await db.batch([
+
+const GARDEN_CACHE_TTL_MS = 12000;
+const publicGardenCache = new WeakMap();
+
+export function invalidateGardenCache(e) {
+  if (e?.DB && typeof e.DB === "object") publicGardenCache.delete(e.DB);
+}
+
+export function hasFreshPublicGardenCache(e, now = Date.now()) {
+  if (!e?.DB || typeof e.DB !== "object") return false;
+  const hit = publicGardenCache.get(e.DB);
+  return Boolean(hit && now - hit.at < GARDEN_CACHE_TTL_MS);
+}
+
+async function loadPublicGarden(e) {
+  const db = e.DB;
+  const now = Date.now();
+  const hit = db && typeof db === "object" ? publicGardenCache.get(db) : null;
+  if (hit && now - hit.at < GARDEN_CACHE_TTL_MS) return hit;
+
+  const [cfgRes, wall, feed, showcase] = await db.batch([
+    db.prepare(
+      "select name,value from settings where name in ('title','banner','notice','builders','visibility','playlist')",
+    ),
     db.prepare(`with pool_thanks as (
  select c.pool, count(*) cnt
  from comments c join pools pp on pp.id=c.pool
@@ -65,15 +67,13 @@ select body,title,alias,honor,
  (select count(distinct pool) from comments where uid=d.uid and hidden=0) rounds,
  (select count(*) from comments cc join likes l on cc.id=l.comment where cc.uid=d.uid and cc.hidden=0) hearts
 from dedup d where n=1`),
-    db
-      .prepare(
-        `with board as (select c.pool,c.id,c.body,c.at,c.pinned,c.share,c.uid=?1 mine,(select count(*) from likes where comment=c.id) hearts, exists(select 1 from likes where comment=c.id and uid=?1) liked,row_number() over(partition by c.pool order by c.pinned desc,c.at desc) n from comments c join pools p on p.id=c.pool where c.hidden=0 and ${enabled} and c.pool in (select value from json_each(?2))) select * from board where n<=20 order by pinned desc,at desc`,
-      )
-      .bind(uid, JSON.stringify(ids)),
     db.prepare(
       `select p.title,p.current_count total,p.key_count eggs,p.max_participants cap,coalesce(p.closed_at,p.draw_at) ends,p.status='settled' done,json_extract(p.rules_json,'$.kind') kind,json_extract(p.rules_json,'$.shares') shares,json_extract(p.rules_json,'$.rawKeyCount') rawKeyCount,json_extract(p.rules_json,'$.baseTitle') baseTitle,json_extract(p.rules_json,'$.modelItems') modelItems,json_extract(p.rules_json,'$.expireLabel') expireLabel from pools p where ${ready} and json_extract(p.rules_json,'$.frozen') is null order by done,p.draw_at desc limit 12`,
     ),
   ]);
+  const config = Object.fromEntries(
+    cfgRes.results.map((v) => [v.name, v.value]),
+  );
   const entries = feed.results
     .map((x) => ({
       text: safe(x.body),
@@ -88,11 +88,11 @@ from dedup d where n=1`),
     .sort((a, b) => a.score - b.score)
     .slice(0, 16)
     .map(({ score, ...x }) => x);
-  return {
+  const data = {
+    at: Date.now(),
     config,
     wall: wall.results.map((x) => ({ ...x, alias: safe(x.alias) })),
     feed: entries,
-    threads: threads.results,
     showcase: showcase.results.map((x) => {
       let modelItems = [];
       try {
@@ -119,8 +119,45 @@ from dedup d where n=1`),
       };
     }),
   };
+  if (db && typeof db === "object") publicGardenCache.set(db, data);
+  return data;
+}
+
+export async function garden(e, user = null, ids = []) {
+  const pub = await loadPublicGarden(e);
+  const restricted = pub.config.visibility === "1" && !user;
+  if (restricted)
+    return {
+      restricted: true,
+      config: { title: pub.config.title },
+      feed: [],
+      wall: [],
+      showcase: [],
+    };
+  let threads = [];
+  if (user && Array.isArray(ids) && ids.length > 0) {
+    const uid = user.uid || "";
+    const res = await e.DB.prepare(
+      `with board as (select c.pool,c.id,c.body,c.at,c.pinned,c.share,c.uid=?1 mine,(select count(*) from likes where comment=c.id) hearts, exists(select 1 from likes where comment=c.id and uid=?1) liked,row_number() over(partition by c.pool order by c.pinned desc,c.at desc) n from comments c join pools p on p.id=c.pool where c.hidden=0 and ${enabled} and c.pool in (select value from json_each(?2))) select * from board where n<=20 order by pinned desc,at desc`,
+    )
+      .bind(uid, JSON.stringify(ids))
+      .all();
+    threads = res.results;
+  }
+  return {
+    config: pub.config,
+    wall: pub.wall,
+    feed: pub.feed,
+    threads,
+    showcase: pub.showcase,
+  };
 }
 export async function interact(e, s, p, b) {
+  const out = await interactInner(e, s, p, b);
+  invalidateGardenCache(e);
+  return out;
+}
+async function interactInner(e, s, p, b) {
   const q = (stmt, ...args) => e.DB.prepare(stmt).bind(...args);
   const { action, id } = b,
     uid = s.uid,

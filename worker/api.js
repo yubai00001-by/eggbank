@@ -1,7 +1,12 @@
 import { issueCaptcha, verifyCaptcha, consumeCaptchaToken } from "./captcha.js";
-import { garden, interact } from "./garden.js";
-import { business } from "./rounds.js";
-import { nonce, tag, seal, open, sign, verify } from "./crypto.js";
+import {
+  garden,
+  interact,
+  hasFreshPublicGardenCache,
+  invalidateGardenCache,
+} from "./garden.js";
+import { business, tick, settleAll, invalidateAdminCache } from "./rounds.js";
+import { nonce, tag, verifyTag, seal, open, sign, verify } from "./crypto.js";
 import { permissions } from "./policy.js";
 import {
   discord,
@@ -102,7 +107,53 @@ function roundVerifyActions(e) {
     .filter((x) => ALLOWED_ROUND_VERIFY.has(x));
 }
 
-let gardenCache = { at: 0, origin: "", data: null };
+const CRON_WINDOW_MS = 60000;
+const usedCronNonces = new Map();
+const cronInflight = new WeakMap();
+
+export async function runCronJob(e, { now = Date.now(), mode = "auto" } = {}) {
+  const key = e?.DB;
+  if (key && typeof key === "object") {
+    const running = cronInflight.get(key);
+    if (running) {
+      return { ok: true, skipped: true, reason: "running" };
+    }
+  }
+  const exec = (async () => {
+    const runCleanup =
+      mode === "cleanup"
+        ? true
+        : mode === "settle"
+          ? false
+          : new Date(now).getUTCMinutes() % 10 === 0;
+    if (runCleanup) {
+      await e.DB.batch(
+        ["sessions", "oauth_states", "rates", "captcha_state"].map((table) =>
+          e.DB.prepare(
+            "DELETE FROM " +
+              table +
+              " WHERE rowid IN (SELECT rowid FROM " +
+              table +
+              " WHERE until<=? LIMIT 1000)",
+          ).bind(now),
+        ),
+      );
+      await tick(e);
+      return { ok: true, kind: "full_tick", at: now };
+    }
+    await settleAll(e);
+    return { ok: true, kind: "settle", at: now };
+  })();
+  if (key && typeof key === "object") {
+    cronInflight.set(key, exec);
+    try {
+      return await exec;
+    } finally {
+      if (cronInflight.get(key) === exec) cronInflight.delete(key);
+    }
+  }
+  return exec;
+}
 
 async function readJson(r) {
   let b;
@@ -364,6 +415,45 @@ export async function api(r, e, local = false, send = fetch) {
         ].every((k) => e[k]))
     )
       fail(503, "请完成独立环境配置");
+    if (path === "cron" && post) {
+      if (!e.SESSION_SIGNING_SECRET) fail(503, "请完成独立环境配置");
+      const sig = r.headers.get("x-bank-cron-sig") || "";
+      if (!sig) fail(401, "缺少定时签名");
+      const body = await readJson(r);
+      const ts = Number(body.ts);
+      const cronNonce =
+        typeof body.nonce === "string" ? body.nonce.trim() : "";
+      const mode = ["auto", "cleanup", "settle"].includes(body.mode)
+        ? body.mode
+        : "auto";
+      const now = Date.now();
+      if (
+        !Number.isSafeInteger(ts) ||
+        Math.abs(now - ts) > CRON_WINDOW_MS ||
+        cronNonce.length < 16 ||
+        cronNonce.length > 128
+      )
+        fail(401, "定时签名无效或已过期");
+      const canonical = `bank-cron:${ts}:${cronNonce}:${mode}`;
+      if (!(await verifyTag(e.SESSION_SIGNING_SECRET, canonical, sig)))
+        fail(401, "定时签名校验失败");
+      for (const [k, exp] of usedCronNonces) {
+        if (exp <= now) usedCronNonces.delete(k);
+      }
+      if (usedCronNonces.has(cronNonce)) fail(409, "重复的定时请求");
+      const replayBucket =
+        "cron:" + (await tag(e.SESSION_SIGNING_SECRET, canonical));
+      const claimed = await q(
+        e,
+        "INSERT INTO rates VALUES(?,1,?) ON CONFLICT(bucket) DO NOTHING RETURNING n",
+        replayBucket,
+        now + CRON_WINDOW_MS * 2,
+      ).first();
+      if (!claimed) fail(409, "重复的定时请求");
+      if (usedCronNonces.size >= 4096) usedCronNonces.clear();
+      usedCronNonces.set(cronNonce, now + CRON_WINDOW_MS * 2);
+      return reply(await runCronJob(e, { now, mode }));
+    }
     if (
       u.origin !== e.APP_ORIGIN ||
       (post &&
@@ -374,17 +464,8 @@ export async function api(r, e, local = false, send = fetch) {
       fail(403, "请求来源不符");
     if (path === "garden" && r.method === "GET") {
       if (!local) {
-        const now = Date.now();
-        if (
-          gardenCache.data &&
-          gardenCache.origin === e.APP_ORIGIN &&
-          now - gardenCache.at < 10000
-        )
-          return reply(gardenCache.data);
+        if (hasFreshPublicGardenCache(e)) return reply(await garden(e));
         await rate(e, r, "garden");
-        const data = await garden(e);
-        gardenCache = { at: now, origin: e.APP_ORIGIN, data };
-        return reply(data);
       }
       return reply(await garden(e));
     }
@@ -417,22 +498,8 @@ export async function api(r, e, local = false, send = fetch) {
         if (!(err instanceof Stop) || err.status !== 401) throw err;
       }
       if (!s) {
-        if (!local) {
-          const now = Date.now();
-          if (
-            gardenCache.data &&
-            gardenCache.origin === e.APP_ORIGIN &&
-            now - gardenCache.at < 10000
-          )
-            return reply({
-              config,
-              me: null,
-              data: { rows: [], garden: gardenCache.data },
-            });
+        if (!local && !hasFreshPublicGardenCache(e)) {
           await rate(e, r, "garden");
-          const g = await garden(e);
-          gardenCache = { at: now, origin: e.APP_ORIGIN, data: g };
-          return reply({ config, me: null, data: { rows: [], garden: g } });
         }
         return reply({
           config,
@@ -465,11 +532,12 @@ export async function api(r, e, local = false, send = fetch) {
       )
         fail(429, "操作频繁，请稍后重试", 60);
       const wantMine = u.searchParams.get("mine") === "1";
+      const wantInv = u.searchParams.get("inv") === "1";
       const result = await business(
         e,
         s,
         p,
-        { action: "list", mine: wantMine, page: 0 },
+        { action: "list", mine: wantMine, page: 0, skipInventory: !wantInv },
         local,
         r,
       );
@@ -649,12 +717,15 @@ export async function api(r, e, local = false, send = fetch) {
           "del_comment",
         ].includes(action)
       ) {
-        gardenCache.at = 0;
-        return reply(await interact(e, s, p, b));
+        const out = await interact(e, s, p, b);
+        invalidateGardenCache(e);
+        return reply(out);
       }
       const result = await business(e, s, p, b, local, r);
-      if (action !== "list" && !ADMIN_READ_ACTIONS.has(action))
-        gardenCache.at = 0;
+      if (action !== "list" && !ADMIN_READ_ACTIONS.has(action)) {
+        invalidateGardenCache(e);
+        invalidateAdminCache(e);
+      }
       if (action === "list" && !p.claimOnly)
         result.garden = await garden(
           e,

@@ -1,6 +1,7 @@
 import { nonce, tag, wrap, unwrap } from "./crypto.js";
 import { fail, defaultDiscordAvatar } from "./discord.js";
 import { alert, pool as recommend } from "./policy.js";
+import { invalidateGardenCache } from "./garden.js";
 import {
   getBanInfo,
   adminData,
@@ -115,18 +116,64 @@ export async function settle(e) {
       ),
     ]);
     return true;
-  } catch {
+  } catch (err) {
+    if (/SQLITE_BUSY|database is locked/i.test(err?.message || "")) {
+      fail(503, "服务繁忙，请稍后重试", 2);
+    }
     await q(
       "insert or ignore into notices values(?,'blocked',0,0)",
       "blocked:" + id,
     ).run();
+    invalidateAdminCache(e);
     fail(503, "前序奖池待核查，暂未结算");
   }
 }
-export async function settleAll(e, max = 10) {
+const settleInflight = new WeakMap();
+const ADMIN_STATS_TTL_MS = 12000;
+const adminStatsCache = new WeakMap();
+export function invalidateAdminCache(e) {
+  if (e?.DB && typeof e.DB === "object") adminStatsCache.delete(e.DB);
+}
+async function loadAdminStats(e, cooldown) {
+  const db = e?.DB;
+  const now = Date.now();
+  const hit = db && typeof db === "object" ? adminStatsCache.get(db) : null;
+  if (hit && now - hit.at < ADMIN_STATS_TTL_MS) {
+    return { ...hit.stats, cooldown };
+  }
+  const raw = await db
+    .prepare(
+      `select count(*) donated,count(case when v.pool is null then 1 end) returned,
+ count(case when p.status='review' then 1 end) waiting,
+ count(case when p.status<>'review' and v.winner is null then 1 end) queued,count(first_view) claimed,count(winner) awarded,(select count(*) from reviews where status<>'released') warnings,(select count(*) from notices where sent=0) pending,(select count(*) from events where kind='suggest' and target='open') openSuggestions from vault v left join pools p on p.id=v.pool`,
+    )
+    .first();
+  if (db && typeof db === "object" && raw) {
+    adminStatsCache.set(db, { at: Date.now(), stats: raw });
+  }
+  return raw ? { ...raw, cooldown } : null;
+}
+async function runSettleLoop(e, max) {
+  let settledAny = false;
   for (let i = 0; i < max; i++) {
     if (!(await settle(e))) break;
+    settledAny = true;
   }
+  if (settledAny) {
+    invalidateAdminCache(e);
+    invalidateGardenCache(e);
+  }
+}
+export async function settleAll(e, max = 10) {
+  const key = e?.DB;
+  if (!key || typeof key !== "object") return runSettleLoop(e, max);
+  const active = settleInflight.get(key);
+  if (active) return active;
+  const task = runSettleLoop(e, max).finally(() => {
+    if (settleInflight.get(key) === task) settleInflight.delete(key);
+  });
+  settleInflight.set(key, task);
+  return task;
 }
 async function commit(e, ops, conflictMsg = "状态已变化，请刷新后重试") {
   try {
@@ -168,6 +215,7 @@ export async function tick(e) {
       if (await alert(e, n.kind).catch(() => false))
         await q("update notices set sent=1 where id=?", n.id).run();
   }
+  invalidateAdminCache(e);
 }
 // Membership and the opposing ticket must be checked in the same INSERT.
 const clash = `(${mutexOn} and exists(select 1 from tickets t join pools other on other.id=t.pool
@@ -699,7 +747,25 @@ async function donate(e, s, b, cfg, local = false) {
         : "已存入鸡蛋留存处，可由本人或管理员手动放出") + note,
   };
 }
+const READ_ONLY_BUSINESS = new Set([
+  "list",
+  "answers",
+  "admin_data",
+  "admin_ledger",
+  "admin_pool",
+  "admin_user",
+  "admin_logs",
+  "admin_comments",
+]);
 export async function business(e, s, p, b, local, r) {
+  const out = await businessInner(e, s, p, b, local, r);
+  if (!READ_ONLY_BUSINESS.has(b?.action)) {
+    invalidateAdminCache(e);
+    invalidateGardenCache(e);
+  }
+  return out;
+}
+async function businessInner(e, s, p, b, local, r) {
   const q = sql(e),
     uid = s.uid,
     id = txt(b.id, 100),
@@ -823,44 +889,50 @@ export async function business(e, s, p, b, local, r) {
  (select status from reviews where pool=p.id and uid=?1) review
  from pools p where json_extract(rules_json,'$.merged') is null and (status<>'review' or donor=?1 or ?2)
  and (?3='all' or (?3='mine' and (donor=?1 or exists(select 1 from json_each(p.rules_json,'$.roster') where value->>'$.uid'=?1) or exists(select 1 from tickets where pool=p.id and uid=?1))) or (?3='claim' and exists(select 1 from vault where pool=p.id and winner=?1)))
- order by status='settled',draw_at desc limit 50 offset ?4`,
+ order by case when status in ('open','scheduled') then 0 when status in ('paused','closed') then 1 when status='review' then 2 else 3 end, case when status in ('open','scheduled','paused','closed') then draw_at else -coalesce(closed_at,draw_at) end limit 50 offset ?4`,
       uid,
       +staff,
       p.claimOnly ? "claim" : b.mine ? "mine" : "all",
       bounded(b.page || 0, 0, 10000) * 50,
     ).all();
-    const invRows = (
-      await q(
-        "select * from vault where donor=? and pool is null limit 500",
-        uid,
-      ).all()
-    ).results;
-    const maskInv = (k) =>
-      k.length <= 10 ? k.slice(0, 3) + "***" : k.slice(0, 6) + "..." + k.slice(-4);
-    const inventory = await Promise.all(
-      invRows.map(async (row) => {
-        try {
-          const { plain, info } = unpack(await unwrap(e, row));
-          return {
-            id: row.id,
-            masked: maskInv(plain),
-            baseUrl: info?.baseUrl || "",
-            models: info?.models || "",
-            validity: info?.validity || "",
-            instructions: info?.instructions || "",
-          };
-        } catch {
-          return {
-            id: row.id,
-            masked: "无法解析",
-            baseUrl: "",
-            models: "",
-            validity: "",
-            instructions: "",
-          };
-        }
-      }),
-    );
+    const omitInventory = !!b.skipInventory;
+    let inventory = [];
+    if (!omitInventory && !p.claimOnly && (p.donor || staff)) {
+      const invRows = (
+        await q(
+          "select * from vault where donor=? and pool is null limit 500",
+          uid,
+        ).all()
+      ).results;
+      const maskInv = (k) =>
+        k.length <= 10
+          ? k.slice(0, 3) + "***"
+          : k.slice(0, 6) + "..." + k.slice(-4);
+      inventory = await Promise.all(
+        invRows.map(async (row) => {
+          try {
+            const { plain, info } = unpack(await unwrap(e, row));
+            return {
+              id: row.id,
+              masked: maskInv(plain),
+              baseUrl: info?.baseUrl || "",
+              models: info?.models || "",
+              validity: info?.validity || "",
+              instructions: info?.instructions || "",
+            };
+          } catch {
+            return {
+              id: row.id,
+              masked: "无法解析",
+              baseUrl: "",
+              models: "",
+              validity: "",
+              instructions: "",
+            };
+          }
+        }),
+      );
+    }
     const reviews = staff
       ? (
           await e.DB.prepare(
@@ -874,13 +946,7 @@ export async function business(e, s, p, b, local, r) {
           return { ...rv, userName };
         })
       : [];
-    const stats = observe
-      ? await e.DB.prepare(
-          `select count(*) donated,count(case when v.pool is null then 1 end) returned,
- count(case when p.status='review' then 1 end) waiting,
- count(case when p.status<>'review' and v.winner is null then 1 end) queued,count(first_view) claimed,count(winner) awarded,(select count(*) from reviews where status<>'released') warnings,(select count(*) from notices where sent=0) pending,(select count(*) from events where kind='suggest' and target='open') openSuggestions,${cd} cooldown from vault v left join pools p on p.id=v.pool`,
-        ).first()
-      : null;
+    const stats = observe ? await loadAdminStats(e, cooldown) : null;
     const history = await q(
       `select max(at) last,sum(at>=( (${clock}+28800000)/86400000)*86400000-28800000) today from wins where uid=?`,
       uid,
@@ -907,7 +973,9 @@ export async function business(e, s, p, b, local, r) {
       banReason: banInfo?.reason || "",
       stats,
       reviews,
-      inventory: p.claimOnly ? [] : inventory,
+      ...(omitInventory
+        ? { inventoryOmitted: true }
+        : { inventory: p.claimOnly ? [] : inventory }),
       now: Date.now(),
       history,
       cooldown,

@@ -34,6 +34,20 @@ export async function tag(secret, value) {
     ),
   );
 }
+export async function verifyTag(secret, value, sig) {
+  if (typeof sig !== "string" || sig.length < 32 || sig.length > 128)
+    return false;
+  try {
+    return await crypto.subtle.verify(
+      "HMAC",
+      await importK(secret, mac, "verify"),
+      unpack(sig),
+      bytes(value),
+    );
+  } catch {
+    return false;
+  }
+}
 export async function seal(secret, value, context) {
   const iv = nonce(12);
   const ct = await crypto.subtle.encrypt(

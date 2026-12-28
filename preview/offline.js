@@ -288,6 +288,7 @@ export async function simulate(path, b = {}) {
           action: "list",
           mine: path.includes("mine=1"),
           page: 0,
+          skipInventory: !path.includes("inv=1"),
         })
       : { rows: [], garden: garden() };
     return { config, me, data };
@@ -625,30 +626,34 @@ export async function simulate(path, b = {}) {
             feedback: rounds.find((y) => y.id === rv.pool)?.feedbacks?.[rv.uid] || null,
           }))
         : [],
-      inventory: inventory
-        .filter((v) => v.donor === who)
-        .map((v) => {
-          try {
-            const { plain, info } = unpack(v.code);
-            return {
-              id: v.id,
-              masked: maskInv(plain),
-              baseUrl: info?.baseUrl || "",
-              models: info?.models || "",
-              validity: info?.validity || "",
-              instructions: info?.instructions || "",
-            };
-          } catch {
-            return {
-              id: v.id,
-              masked: "无法解析",
-              baseUrl: "",
-              models: "",
-              validity: "",
-              instructions: "",
-            };
-          }
-        }),
+      ...(b.skipInventory
+        ? { inventoryOmitted: true }
+        : {
+            inventory: inventory
+              .filter((v) => v.donor === who)
+              .map((v) => {
+                try {
+                  const { plain, info } = unpack(v.code);
+                  return {
+                    id: v.id,
+                    masked: maskInv(plain),
+                    baseUrl: info?.baseUrl || "",
+                    models: info?.models || "",
+                    validity: info?.validity || "",
+                    instructions: info?.instructions || "",
+                  };
+                } catch {
+                  return {
+                    id: v.id,
+                    masked: "无法解析",
+                    baseUrl: "",
+                    models: "",
+                    validity: "",
+                    instructions: "",
+                  };
+                }
+              }),
+          }),
       stats: manager()
         ? {
             donated:

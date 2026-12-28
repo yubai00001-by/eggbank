@@ -110,6 +110,8 @@ export const vault = sqliteTable(
       foreignColumns: [tickets.pool, tickets.uid],
     }),
     index("inventory").on(t.donor, t.pool),
+    index("vault_winner").on(t.winner),
+    index("vault_feedback").on(t.feedback),
     check(
       "position",
       sql`(pool IS NULL)=(slot IS NULL) AND (slot IS NULL OR slot>=1) AND (winner IS NULL OR pool IS NOT NULL)`,
@@ -199,6 +201,7 @@ export const events = sqliteTable(
   (t) => [
     index("events_kind_at").on(t.kind, t.at),
     index("events_target_kind_at").on(t.target, t.kind, t.at),
+    index("events_at").on(t.at),
   ],
 );
 export const notices = sqliteTable(
@@ -226,6 +229,8 @@ export const reviews = sqliteTable(
   (t) => [
     primaryKey({ columns: [t.uid, t.pool] }),
     index("reviews_at").on(t.at),
+    index("reviews_pool_status").on(t.pool, t.status),
+    index("reviews_status").on(t.status),
   ],
 );
 export const profiles = sqliteTable("profiles", {
@@ -253,6 +258,7 @@ export const comments = sqliteTable(
     index("thread").on(t.pool, t.at),
     index("author").on(t.uid, t.pool),
     index("broadcast").on(t.share, t.hidden, t.at),
+    index("comments_at").on(t.at),
   ],
 );
 export const likes = sqliteTable(

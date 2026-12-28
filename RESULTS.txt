@@ -1,9 +1,10 @@
+2026-12-28 全量功能升级与回归复测（Windows，`npm ci` 后执行 `npm test` / `npm run demo` / `npm run build`）：
 
-
-2026-12-28 修复后复测（Windows，Node v22.22.2，npm ci 后 npm test）：
 ✔ private batch configuration survives withdrawal and reuse
+✔ offline simulator supports shares, del_comment, delete_inventory and admin delete
 ✔ legacy keys and invalid endpoints
 ✔ captcha challenges and pass tokens survive across worker isolates and stay single-use
+✔ malformed captcha trail returns verified=false instead of throwing
 ✔ OAuth denial, no records, one-use state, split roles, production mock off
 ✔ role expiry and logout
 ✔ 429 retry-after and bounded fallback
@@ -17,8 +18,13 @@
 ✔ parallel applicants and retries; closed winner restriction, appeal and release
 ✔ public whitelist, registered participant, consent, pinned hearts, withdrawal, private site
 ✔ shared tea, race, withdrawal, elapsed short ticket
-✔ admin console: live rules, draw_now, admin direct donate, unseen-uid trust, kick, admin_data
+✔ admin console: live rules, draw_now, admin donate, kick, admin_data
 ✔ key auto-verification is capped and keeps outgoing requests within Worker limits
-ℹ tests 18, pass 18, fail 0（约 29 秒）
+✔ regressions: delete_inventory & delete pool after settle, setting cooldown=0, duplicate keys, tea merge display, SSRF, showcase tags
+✔ super admin relational console: ledger, pool detail/edit, kick_ticket, user profile, clusters, ban, clear_win, comments, logs, no plaintext
+✔ POST /bank/cron HMAC auth, 60s window, replay rejection, loopback BANK_CRON_URL, and cleanup+settle
+✔ 0008 perf indexes, skipInventory lazy decryption, public garden cache, and singleflight settleAll
 
-Vinext build PASS。未做生产部署。
+ℹ tests 24, pass 24, fail 0
+ℹ Offline demo bundle (`Bank-Demo.html`) build PASS
+ℹ Vinext 5-stage production build PASS

@@ -514,7 +514,7 @@ export function Wall({ g }) {
   );
 }
 
-function PrivacyForm({ x, change, saving }) {
+export function PrivacyForm({ x, change, saving, inline = false }) {
   const [comments, setComments] = useState(!!x.comments);
   const [screen, setScreen] = useState(!!x.screen);
   const [honor, setHonor] = useState(!!x.honor);
@@ -528,66 +528,97 @@ function PrivacyForm({ x, change, saving }) {
     }
   }, [x.comments, x.screen, x.honor, dirty]);
 
-  return (
-    <details>
-      <summary>互动与署名设置</summary>
-      <form
-        onSubmit={async (ev) => {
-          ev.preventDefault();
-          const ok = await change(
-            "privacy",
-            { comments, screen: comments && screen, honor },
-            "privacy:" + x.id,
-          );
-          if (ok) setDirty(false);
-        }}
-      >
-        <div className="check-row">
+  const inner = (
+    <form
+      onSubmit={async (ev) => {
+        ev.preventDefault();
+        const ok = await change(
+          "privacy",
+          { comments, screen: comments && screen, honor },
+          "privacy:" + x.id,
+        );
+        if (ok) setDirty(false);
+      }}
+      style={
+        inline
+          ? {
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              flexWrap: "wrap",
+              marginTop: 8,
+              paddingTop: 8,
+              borderTop: "1px dashed #acb19c66",
+            }
+          : undefined
+      }
+    >
+      <div className="check-row" style={inline ? { margin: 0, fontSize: 13.5 } : undefined}>
+        <label>
+          <input
+            type="checkbox"
+            checked={comments}
+            onChange={(ev) => {
+              const v = ev.target.checked;
+              setComments(v);
+              if (!v) setScreen(false);
+              setDirty(true);
+            }}
+          />{" "}
+          允许留言
+        </label>
+        <label className={!comments ? "muted" : undefined}>
+          <input
+            type="checkbox"
+            checked={comments && screen}
+            disabled={!comments}
+            onChange={(ev) => {
+              setScreen(ev.target.checked);
+              setDirty(true);
+            }}
+          />{" "}
+          允许飘屏
+        </label>
+        {(x.named || x.honor) && (
           <label>
             <input
               type="checkbox"
-              checked={comments}
+              checked={honor}
               onChange={(ev) => {
-                const v = ev.target.checked;
-                setComments(v);
-                if (!v) setScreen(false);
+                setHonor(ev.target.checked);
                 setDirty(true);
               }}
-            />
-            允许留言
+            />{" "}
+            感谢墙署名
           </label>
-          <label className={!comments ? "muted" : undefined}>
-            <input
-              type="checkbox"
-              checked={comments && screen}
-              disabled={!comments}
-              onChange={(ev) => {
-                setScreen(ev.target.checked);
-                setDirty(true);
-              }}
-            />
-            允许飘屏
-          </label>
-          {(x.named || x.honor) && (
-            <label>
-              <input
-                type="checkbox"
-                checked={honor}
-                onChange={(ev) => {
-                  setHonor(ev.target.checked);
-                  setDirty(true);
-                }}
-              />
-              感谢墙署名
-            </label>
-          )}
-        </div>
+        )}
+      </div>
+      {inline ? (
+        dirty && (
+          <button
+            type="submit"
+            className="on btn-sm"
+            disabled={saving}
+          >
+            {saving ? "保存中…" : "保存展示设置"}
+          </button>
+        )
+      ) : (
         <p>
           <button type="submit" disabled={saving}>
             {saving ? "保存中…" : "保存本场设置"}
           </button>
         </p>
-      </form>
+      )}
+    </form>
+  );
+
+  if (inline) return inner;
+  return (
+    <details>
+      <summary>互动与署名设置</summary>
+      {inner}
     </details>
   );
 }
@@ -601,6 +632,7 @@ export function Thread({
   serverNow,
   askConfirm,
   claimOnly,
+  hidePrivacy = false,
 }) {
   const [text, setText] = useState("");
   const [share, setShare] = useState(false);
@@ -617,7 +649,7 @@ export function Thread({
 
   return (
     <>
-      {Boolean(x.own) && x.kind !== "tea" && (
+      {!hidePrivacy && Boolean(x.own) && x.kind !== "tea" && (
         <PrivacyForm
           x={x}
           change={change}
@@ -635,79 +667,84 @@ export function Thread({
           )}
           {rows.map((v) => (
             <div key={v.id} className={"letter " + (v.pinned ? "pinned" : "")}>
-              <small>
-                {v.pinned ? "♥ 妈妈翻牌　" : ""}
-                {v.mine ? "我的留言" : "参与者"} ·{" "}
-                {new Date(v.at).toLocaleDateString()}
-              </small>
-              <p>{v.body}</p>
-              <button
-                type="button"
-                className="lite"
-                disabled={v.mine || !!v.liked || pendingKey === "like:" + v.id}
-                onClick={() => change("like", { mid: v.id }, "like:" + v.id)}
-              >
-                ♥ {v.hearts}
-              </button>
-              {Boolean(x.own) && x.kind !== "tea" && (
-                <button
-                  type="button"
-                  disabled={pendingKey === "pin:" + v.id}
-                  onClick={() => change("pin", { mid: v.id }, "pin:" + v.id)}
-                >
-                  {v.pinned ? "取消翻牌" : "妈妈翻牌"}
-                </button>
-              )}
-              {Boolean(x.own || admin) && (
-                <button
-                  type="button"
-                  className="lite"
-                  disabled={pendingKey === "hide:" + v.id}
-                  onClick={() =>
-                    askConfirm({
-                      title: "隐藏这条留言？",
-                      message: "隐藏后将同时移出飘屏，操作不可撤销。",
-                      confirmLabel: "确认隐藏",
-                      danger: true,
-                      onConfirm: () =>
-                        change("hide", { mid: v.id }, "hide:" + v.id),
-                    })
-                  }
-                >
-                  隐藏
-                </button>
-              )}
-              {Boolean(v.mine || x.own || admin) && (
-                <button
-                  type="button"
-                  className="danger"
-                  disabled={pendingKey === "del_comment:" + v.id}
-                  onClick={() =>
-                    askConfirm({
-                      title: "删除这条留言？",
-                      message: "删除后将从留言区与飘屏永久移除，不可恢复。",
-                      confirmLabel: "确认删除",
-                      danger: true,
-                      onConfirm: () =>
-                        change("del_comment", { mid: v.id }, "del_comment:" + v.id),
-                    })
-                  }
-                >
-                  {pendingKey === "del_comment:" + v.id ? "删除中…" : "删除"}
-                </button>
-              )}
-              {!!v.mine && !!v.share && (
-                <button
-                  type="button"
-                  className="lite"
-                  disabled={pendingKey === "unshare:" + v.id}
-                  onClick={() =>
-                    change("unshare", { mid: v.id }, "unshare:" + v.id)
-                  }
-                >
-                  撤销公开
-                </button>
-              )}
+              <div className="letter-head">
+                <small>
+                  {v.pinned ? "♥ 妈妈翻牌　" : ""}
+                  {v.mine ? "我的留言" : "参与者"} ·{" "}
+                  {new Date(v.at).toLocaleDateString()}
+                </small>
+                <div className="letter-actions">
+                  <button
+                    type="button"
+                    className="lite"
+                    disabled={v.mine || !!v.liked || pendingKey === "like:" + v.id}
+                    onClick={() => change("like", { mid: v.id }, "like:" + v.id)}
+                  >
+                    ♥ {v.hearts}
+                  </button>
+                  {Boolean(x.own) && x.kind !== "tea" && (
+                    <button
+                      type="button"
+                      className={v.pinned ? "on" : "lite"}
+                      disabled={pendingKey === "pin:" + v.id}
+                      onClick={() => change("pin", { mid: v.id }, "pin:" + v.id)}
+                    >
+                      {v.pinned ? "已翻牌" : "翻牌"}
+                    </button>
+                  )}
+                  {!!v.mine && !!v.share && (
+                    <button
+                      type="button"
+                      className="lite"
+                      disabled={pendingKey === "unshare:" + v.id}
+                      onClick={() =>
+                        change("unshare", { mid: v.id }, "unshare:" + v.id)
+                      }
+                    >
+                      下飘屏
+                    </button>
+                  )}
+                  {Boolean(x.own || admin) && (
+                    <button
+                      type="button"
+                      className="lite"
+                      disabled={pendingKey === "hide:" + v.id}
+                      onClick={() =>
+                        askConfirm({
+                          title: "隐藏这条留言？",
+                          message: "隐藏后将同时移出飘屏。",
+                          confirmLabel: "确认隐藏",
+                          danger: true,
+                          onConfirm: () =>
+                            change("hide", { mid: v.id }, "hide:" + v.id),
+                        })
+                      }
+                    >
+                      隐藏
+                    </button>
+                  )}
+                  {Boolean(v.mine || x.own || admin) && (
+                    <button
+                      type="button"
+                      className="danger"
+                      disabled={pendingKey === "del_comment:" + v.id}
+                      onClick={() =>
+                        askConfirm({
+                          title: "删除这条留言？",
+                          message: "删除后将从留言区与飘屏永久移除，不可恢复。",
+                          confirmLabel: "确认删除",
+                          danger: true,
+                          onConfirm: () =>
+                            change("del_comment", { mid: v.id }, "del_comment:" + v.id),
+                        })
+                      }
+                    >
+                      {pendingKey === "del_comment:" + v.id ? "删除中…" : "删除"}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <p style={{ margin: "4px 0 0" }}>{v.body}</p>
             </div>
           ))}
           <form

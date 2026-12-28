@@ -57,6 +57,13 @@
       "when": 1798411200000,
       "tag": "0007_captcha",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1798497600000,
+      "tag": "0008_perf_indexes",
+      "breakpoints": true
     }
   ]
 }

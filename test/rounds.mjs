@@ -47,7 +47,7 @@ for (const k of [
   "REQUIRED_GUILD_ID",
 ])
   e[k] = nonce();
-import { business, settle, tick } from "../worker/rounds.js";
+import { business, settle, settleAll, tick } from "../worker/rounds.js";
 const q3 = (s, ...a) => DB.prepare(s).bind(...a);
 async function user(uid, access, p) {
   await issue(e, uid, access, { expires_in: 600 }, true);
@@ -256,7 +256,12 @@ test("parallel applicants and retries; closed winner restriction, appeal and rel
   await admin("release", { id, who: a.winner });
   assert.equal((await person("claim", { id: a.id })).plain, "TEST-mass");
 });
-import { garden, interact } from "../worker/garden.js";
+import {
+  garden,
+  interact,
+  hasFreshPublicGardenCache,
+  invalidateGardenCache,
+} from "../worker/garden.js";
 test("public whitelist, registered participant, consent, pinned hearts, withdrawal, private site", async () => {
   const session = (uid) => ({ uid }),
     person = { member: true };
@@ -1087,4 +1092,131 @@ test("super admin relational console: ledger, pool detail/edit, kick_ticket, use
   assert.equal((await admin("admin_data", { query: "小红花" })).users.length, 1);
   assert.equal((await admin("admin_data", { query: "discordapp" })).users.length, 0);
   assert.equal((await admin("admin_ledger", { query: "discordapp" })).total, 0);
+});
+
+test("0008 perf indexes, skipInventory lazy decryption, public garden cache, and singleflight settleAll", async () => {
+  // 1) Verify 0008_perf_indexes exist and SQLite uses vault_winner index
+  const idxRows = (
+    await DB.prepare(
+      "select name from sqlite_master where type='index' and name in ('vault_winner','vault_feedback','reviews_pool_status','reviews_status','comments_at','events_at')",
+    ).all()
+  ).results.map((r) => r.name);
+  assert.deepEqual(
+    idxRows.sort(),
+    [
+      "comments_at",
+      "events_at",
+      "reviews_pool_status",
+      "reviews_status",
+      "vault_feedback",
+      "vault_winner",
+    ],
+  );
+  const planRows = (
+    await DB.prepare(
+      "explain query plan select count(*) from vault where winner='someone'",
+    ).all()
+  ).results;
+  assert.match(JSON.stringify(planRows), /vault_winner/);
+
+  // 2) skipInventory omits vault decryption on passive polls, full list decrypts on demand
+  const donor = await user("perf_donor", ["base", "active"], {
+    donor: true,
+    member: true,
+  });
+  const admin = await user("perf_adm", ["active"], {
+    admin: true,
+    donor: true,
+    member: true,
+  });
+  await donor("donate", {
+    title: "perf_inv",
+    kind: "flash",
+    codes: "TEST-PERF-1\nTEST-PERF-2",
+    baseUrl: "https://api.perf.example/v1",
+    modelItems: [{ model: "4C", usage: "5次" }],
+    expireLabel: "7天",
+  });
+  const invPool = (await donor("list", { skipInventory: true })).rows.find((r) =>
+    r.title.startsWith("perf_inv"),
+  );
+  await donor("withdraw", { id: invPool.id });
+
+  const liteList = await donor("list", { skipInventory: true });
+  assert.equal(liteList.inventory, undefined);
+  assert.equal(liteList.inventoryOmitted, true);
+
+  const fullList = await donor("list", { skipInventory: false });
+  assert.equal(Array.isArray(fullList.inventory), true);
+  assert.equal(fullList.inventory.length, 2);
+
+  // 3) Public garden cache populates on read and invalidates immediately on write
+  invalidateGardenCache(e);
+  assert.equal(hasFreshPublicGardenCache(e), false);
+  await garden(e, { uid: "perf_donor" }, []);
+  assert.equal(hasFreshPublicGardenCache(e), true);
+  await admin("setting", { name: "visibility", value: "0" });
+  assert.equal(hasFreshPublicGardenCache(e), false);
+  await garden(e);
+  assert.equal(hasFreshPublicGardenCache(e), true);
+
+  // 4) 25-way concurrent settleAll singleflight coalescing settles cleanly with zero false blocked notices
+  const now = Date.now();
+  const members = await Promise.all(
+    Array.from({ length: 10 }, (_, i) =>
+      user("sf_u" + i, ["active"], { member: true }),
+    ),
+  );
+  await q3(
+    "insert into pools(id,donor,title,status,opens_at,draw_at,key_count,max_participants,current_count,full_action,duration_preset) values('p_sf','perf_donor','sf_pool','open',?,?,2,10,5,'lock','flash')",
+    now - 120000,
+    now - 500,
+  ).run();
+  for (let slot = 1; slot <= 2; slot++) {
+    const wrapped = await wrap(
+      e,
+      "v_sf_" + slot,
+      "perf_donor",
+      "TEST-SF-" + slot,
+    );
+    await q3(
+      "insert into vault(id,donor,fingerprint,ciphertext,iv,key_version,pool,slot) values(?,?,?,?,?,?,?,?)",
+      wrapped.id,
+      wrapped.donor,
+      wrapped.fingerprint,
+      wrapped.ciphertext,
+      wrapped.iv,
+      wrapped.key_version,
+      "p_sf",
+      slot,
+    ).run();
+  }
+  for (let i = 0; i < 5; i++) {
+    await q3(
+      "insert into tickets(pool,uid,lot,joined_at) values('p_sf',?,?,?)",
+      "sf_u" + i,
+      String(i + 1).padStart(48, "0"),
+      now - 10000,
+    ).run();
+  }
+  await Promise.all([
+    ...Array.from({ length: 15 }, () => settleAll(e)),
+    ...members.map((m) => m("list", { skipInventory: true })),
+  ]);
+  assert.equal(
+    await q3("select status from pools where id='p_sf'").first("status"),
+    "settled",
+  );
+  assert.equal(
+    await q3(
+      "select count(*) n from vault where pool='p_sf' and winner is not null",
+    ).first("n"),
+    2,
+  );
+  assert.equal(
+    await q3("select count(*) n from notices where id='blocked:p_sf'").first(
+      "n",
+    ),
+    0,
+  );
 });

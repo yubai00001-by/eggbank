@@ -428,12 +428,41 @@ textarea{resize:vertical}
 .modal-actions,.cf-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:14px}
 .modal-actions button,.cf-actions button{margin:0}
 button.danger{background:#c84333;color:#fff}
+.btn-sm{min-height:30px;padding:4px 10px;font-size:13px;margin:0;border-radius:8px;box-shadow:1px 1.5px #193b34}
 .answer-list{margin:10px 0;padding-left:20px;max-height:50dvh;overflow-y:auto;overscroll-behavior:contain}
 .answer-list li{margin:6px 0;padding:6px 10px;background:#f5f2dc;border-radius:7px}
-.filters{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
-.filters button{margin:0;padding:5px 11px;min-height:34px;font-size:14px}
-.subnav{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 14px}
-.subnav button{margin:0;flex:1;min-width:110px}
+.filters{display:flex;gap:8px 7px;flex-wrap:wrap;align-items:center;margin:8px 0}
+.filters button{margin:0;padding:4px 11px;min-height:30px;font-size:13px;font-weight:700;border-radius:999px;border:1.6px solid #193b34;box-shadow:2px 3px #193b34;transition:transform .08s,box-shadow .08s}
+.filters button:active{transform:translate(1.5px,2px);box-shadow:none}
+.subnav{display:flex;gap:4px;flex-wrap:wrap;margin:10px 0 12px;padding:4px;background:#efe8c8;border:1.8px solid #193b34;border-radius:11px}
+.subnav button{margin:0;flex:1 1 auto;min-width:84px;min-height:32px;padding:4px 10px;font-size:13.5px;border-radius:7px;border:1.4px solid transparent;box-shadow:none;background:transparent}
+.subnav button.lite{background:transparent}
+.subnav button.lite:hover{background:#fffdf099;filter:none}
+.subnav button.on{background:#216453;color:#fff;border-color:#193b34}
+.subnav button:active{transform:none}
+.pool-toolbar{background:#f7f1d5;border:2px solid #193b34;box-shadow:2px 3px #193b34;border-radius:12px;padding:10px 12px;margin:8px 0 12px;display:flex;flex-direction:column;gap:9px}
+.pool-toolbar .filters{margin:0}
+.toolbar-row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.toolbar-models{padding-top:8px;border-top:1px dashed #bfb999}
+.toolbar-label{font-size:12.5px;font-weight:700;color:#476658;margin-right:2px;white-space:nowrap}
+.toolbar-search{position:relative;flex:1 1 170px;max-width:250px;min-width:145px;margin-left:auto}
+.toolbar-search input{margin:0!important;min-height:31px;height:31px;padding:3px 26px 3px 10px;font-size:13px!important;border-radius:999px;border-width:1.6px}
+.toolbar-clear{all:unset;position:absolute;right:6px;top:50%;transform:translateY(-50%);cursor:pointer;font-size:15px;line-height:1;padding:2px 5px;opacity:.7}
+.card-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:10px}
+.card-actions-left,.card-actions-right{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.card-actions button{margin:0}
+.card-manage{margin-top:10px;padding-top:8px;border-top:1px dashed #acb19c}
+.card-manage>summary{margin:0;font-size:13.5px;color:#355649;user-select:none}
+.manage-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-top:8px}
+.manage-group{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.manage-bar button{margin:0;min-height:30px;padding:3px 10px;font-size:13px;box-shadow:none}
+.pool-card.settled-compact{padding:12px 16px;margin:10px 0}
+.pool-card.settled-compact h2{font-size:18px;margin:4px 0}
+.letter-head{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.letter-actions{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.letter-actions button{margin:0;min-height:25px!important;padding:2px 8px!important;font-size:12px!important;border-radius:999px;box-shadow:none;border-width:1.2px}
+.demo-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin:8px 0}
+.demo-grid button{margin:0;width:100%}
 .prize-banner{background:#fff0b3;border:2.5px solid #9c5b16;box-shadow:3px 4px #9c5b16;border-radius:12px;padding:12px 15px;margin:12px 0;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .rule-tip{border:none;margin:6px 0 10px;padding:6px 10px;background:#e8f3df;border-radius:8px;font-size:14px}
 .rule-tip summary{margin:0;font-weight:700;color:#245749}
@@ -506,6 +535,20 @@ html[data-theme="dark"] button:disabled:hover{filter:none}
 html[data-theme="dark"] button.lite{background:#253430;color:#e4ece0}
 html[data-theme="dark"] button.on{background:#2c7d66;color:#f5fbf8}
 html[data-theme="dark"] button.danger{background:#b83c2d;color:#fff4f2}
+html[data-theme="dark"] .btn-sm{box-shadow:1px 1.5px #080d0c}
+html[data-theme="dark"] .filters button{border-color:#4b6b60;box-shadow:2px 3px #070b0a}
+html[data-theme="dark"] .filters button:active{box-shadow:none}
+html[data-theme="dark"] .subnav button,html[data-theme="dark"] .manage-bar button,html[data-theme="dark"] .letter-actions button{box-shadow:none}
+html[data-theme="dark"] .subnav{background:#141e1b;border-color:#3a554c}
+html[data-theme="dark"] .subnav button.lite{background:transparent;color:#bfd0c6;border-color:transparent}
+html[data-theme="dark"] .subnav button.lite:hover{background:#22312d;filter:none}
+html[data-theme="dark"] .subnav button.on{background:#2c7d66;color:#f5fbf8;border-color:#4b9e84}
+html[data-theme="dark"] .pool-toolbar{background:#182320;border-color:#3a554c;box-shadow:2px 3px #070b0a}
+html[data-theme="dark"] .toolbar-models{border-top-color:#354d45}
+html[data-theme="dark"] .toolbar-label{color:#9ab3a6}
+html[data-theme="dark"] .toolbar-clear{background:transparent;border:none;box-shadow:none;color:#9ab3a6}
+html[data-theme="dark"] .card-manage{border-top-color:#3b524a}
+html[data-theme="dark"] .card-manage>summary{color:#9ab3a6}
 html[data-theme="dark"] input:not([type=checkbox]):not([type=range]),html[data-theme="dark"] textarea,html[data-theme="dark"] select{background:#141d1b;color:#edf2e6}
 html[data-theme="dark"] input[type=checkbox],html[data-theme="dark"] progress{accent-color:#4db891}
 html[data-theme="dark"] details,html[data-theme="dark"] .honor,html[data-theme="dark"] .spec-section,html[data-theme="dark"] .model-usage-row,html[data-theme="dark"] .inv-detail{border-color:#3b524a}

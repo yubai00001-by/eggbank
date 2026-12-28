@@ -7,6 +7,11 @@ import { wrap, unwrap, rotate, nonce } from "../worker/crypto.js";
 import { discord, discordAvatar, defaultDiscordAvatar } from "../worker/discord.js";
 import { pool, day, eligible, canJoin, alert } from "../worker/policy.js";
 import { captchaPayload } from "./support/captcha.mjs";
+import {
+  signCronPayload,
+  resolveCronUrl,
+  triggerHttpCron,
+} from "../cron-tick.mjs";
 const mf = new Miniflare({
   modules: true,
   script: "export default {fetch(){return new Response()}}",
@@ -466,6 +471,171 @@ test("login-only Turnstile default, opt-in TURNSTILE_ROUND_ACTIONS, and claimed 
   assert.equal(delRes.status, 200);
   assert.equal(
     await q("SELECT count(*) n FROM comments WHERE id=?", cid).first("n"),
+    0,
+  );
+});
+
+test("POST /bank/cron HMAC auth, 60s window, replay rejection, loopback BANK_CRON_URL, and cleanup+settle", async () => {
+  const cronPost = (url, body, sig) =>
+    api(
+      new Request(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(sig ? { "x-bank-cron-sig": sig } : {}),
+        },
+        body: JSON.stringify(body),
+      }),
+      e,
+      false,
+    );
+
+  const now = Date.now();
+  // 1) Missing signature -> 401
+  assert.equal(
+    (await cronPost(origin + "/bank/cron", { ts: now, nonce: nonce(16) }, ""))
+      .status,
+    401,
+  );
+  // 2) Bad signature -> 401
+  assert.equal(
+    (
+      await cronPost(
+        origin + "/bank/cron",
+        { ts: now, nonce: nonce(16), mode: "settle" },
+        "bad_sig_000000000000000000000000000000000000",
+      )
+    ).status,
+    401,
+  );
+  // 3) Expired timestamp (>60s old and >60s in future) -> 401
+  const oldSigned = signCronPayload(
+    e.SESSION_SIGNING_SECRET,
+    now - 65000,
+    nonce(18),
+    "settle",
+  );
+  assert.equal(
+    (
+      await cronPost(
+        origin + "/bank/cron",
+        { ts: oldSigned.ts, nonce: oldSigned.nonce, mode: oldSigned.mode },
+        oldSigned.sig,
+      )
+    ).status,
+    401,
+  );
+  const futureSigned = signCronPayload(
+    e.SESSION_SIGNING_SECRET,
+    now + 65000,
+    nonce(18),
+    "settle",
+  );
+  assert.equal(
+    (
+      await cronPost(
+        origin + "/bank/cron",
+        {
+          ts: futureSigned.ts,
+          nonce: futureSigned.nonce,
+          mode: futureSigned.mode,
+        },
+        futureSigned.sig,
+      )
+    ).status,
+    401,
+  );
+
+  // 4) Valid signature works over loopback BANK_CRON_URL (http://127.0.0.1:8787/bank/cron) AND rejects replay
+  assert.equal(
+    resolveCronUrl({
+      APP_ORIGIN: origin,
+      BANK_CRON_URL: "http://127.0.0.1:8787/bank/cron",
+    }),
+    "http://127.0.0.1:8787/bank/cron",
+  );
+  assert.equal(resolveCronUrl({ APP_ORIGIN: origin + "/" }), origin + "/bank/cron");
+
+  const validSigned = signCronPayload(
+    e.SESSION_SIGNING_SECRET,
+    now,
+    nonce(18),
+    "settle",
+  );
+  const firstRun = await cronPost(
+    "http://127.0.0.1:8787/bank/cron",
+    { ts: validSigned.ts, nonce: validSigned.nonce, mode: validSigned.mode },
+    validSigned.sig,
+  );
+  assert.equal(firstRun.status, 200);
+  const firstBody = await firstRun.json();
+  assert.equal(firstBody.ok, true);
+  assert.equal(firstBody.kind, "settle");
+
+  // Replaying the exact same signed request within 60s -> 409
+  const replayRun = await cronPost(
+    "http://127.0.0.1:8787/bank/cron",
+    { ts: validSigned.ts, nonce: validSigned.nonce, mode: validSigned.mode },
+    validSigned.sig,
+  );
+  assert.equal(replayRun.status, 409);
+
+  // 5) End-to-end triggerHttpCron settles due pool and cleans expired state rows in main process
+  await q(
+    "INSERT OR IGNORE INTO users(uid,verified_until,created_at) VALUES('cron_d',0,0),('cron_w',0,0)",
+  ).run();
+  await q(
+    "INSERT INTO oauth_states VALUES('expired_cron_state',?)",
+    now - 5000,
+  ).run();
+  await q(
+    "INSERT INTO pools(id,donor,title,status,opens_at,draw_at,key_count,max_participants,current_count,full_action,duration_preset) VALUES('p_cron','cron_d','cron_pool','open',?,?,1,5,1,'lock','flash')",
+    now - 120000,
+    now - 1000,
+  ).run();
+  const asset = await wrap(e, "v_cron", "cron_d", "TEST-CRON-KEY");
+  await q(
+    "INSERT INTO vault(id,donor,fingerprint,ciphertext,iv,key_version,pool,slot) VALUES(?,?,?,?,?,?,?,1)",
+    asset.id,
+    asset.donor,
+    asset.fingerprint,
+    asset.ciphertext,
+    asset.iv,
+    asset.key_version,
+    "p_cron",
+  ).run();
+  await q(
+    "INSERT INTO tickets(pool,uid,lot,joined_at) VALUES('p_cron','cron_w',?,?)",
+    "a".repeat(48),
+    now - 50000,
+  ).run();
+
+  const cronOut = await triggerHttpCron(
+    {
+      APP_ORIGIN: origin,
+      BANK_CRON_URL: "http://127.0.0.1:8787/bank/cron",
+      SESSION_SIGNING_SECRET: e.SESSION_SIGNING_SECRET,
+    },
+    {
+      now: Date.now(),
+      mode: "cleanup",
+      send: (url, init) => api(new Request(url, init), e, false),
+    },
+  );
+  assert.equal(cronOut.ok, true);
+  assert.equal(cronOut.kind, "full_tick");
+  assert.equal(
+    await q("SELECT status FROM pools WHERE id='p_cron'").first("status"),
+    "settled",
+  );
+  assert.equal(
+    await q("SELECT winner FROM vault WHERE id='v_cron'").first("winner"),
+    "cron_w",
+  );
+  assert.equal(
+    await q(
+      "SELECT count(*) n FROM oauth_states WHERE digest='expired_cron_state'",
+    ).first("n"),
     0,
   );
 });

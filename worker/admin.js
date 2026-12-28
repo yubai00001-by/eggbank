@@ -199,15 +199,11 @@ export async function adminData(e, b) {
   const userConds = [];
   const userParams = [nowMs, todayStart];
   if (userFilter === "online") {
-    userConds.push(
-      "exists(select 1 from sessions ss where ss.uid=u.uid and ss.until>?1 and ss.idle>?1)",
-    );
+    userConds.push("oa.uid is not null");
   } else if (userFilter === "banned") {
     userConds.push("ban.id is not null");
   } else if (userFilter === "flagged") {
-    userConds.push(
-      "exists(select 1 from reviews r where r.uid=u.uid and r.status<>'released')",
-    );
+    userConds.push("fa.uid is not null");
   }
   if (search) {
     const like = "%" + search + "%";
@@ -240,20 +236,54 @@ export async function adminData(e, b) {
       .bind(nowMs)
       .first(),
     e.DB.prepare(
-      `select u.uid, u.active, u.created_at,
+      `with donor_agg as (
+        select donor uid,
+          count(*) donatedKeys,
+          sum(case when pool is null then 1 else 0 end) inventoryCount
+        from vault
+        group by donor
+      ),
+      winner_agg as (
+        select winner uid, count(*) winsTotal
+        from vault
+        where winner is not null
+        group by winner
+      ),
+      today_agg as (
+        select uid, count(*) winsToday
+        from wins
+        where at>=?2
+        group by uid
+      ),
+      online_agg as (
+        select distinct uid
+        from sessions
+        where until>?1 and idle>?1
+      ),
+      flag_agg as (
+        select distinct uid
+        from reviews
+        where status<>'released'
+      )
+      select u.uid, u.active, u.created_at,
         ev.detail identity,
         ban.detail banDetail,
-        (select count(*) from vault v where v.winner=u.uid) winsTotal,
-        (select count(*) from wins w where w.uid=u.uid and w.at>=?2) winsToday,
-        (select count(*) from vault v where v.donor=u.uid) donatedKeys,
-        (select count(*) from vault v where v.donor=u.uid and v.pool is null) inventoryCount,
-        exists(select 1 from reviews r where r.uid=u.uid and r.status<>'released') flagged,
-        exists(select 1 from sessions ss where ss.uid=u.uid and ss.until>?1 and ss.idle>?1) online
+        coalesce(wa.winsTotal, 0) winsTotal,
+        coalesce(ta.winsToday, 0) winsToday,
+        coalesce(da.donatedKeys, 0) donatedKeys,
+        coalesce(da.inventoryCount, 0) inventoryCount,
+        (fa.uid is not null) flagged,
+        (oa.uid is not null) online
        from users u
        left join events ev on ev.id='identity:'||u.uid
        left join events ban on ban.id='ban:'||u.uid and ban.kind='ban'
+       left join donor_agg da on da.uid=u.uid
+       left join winner_agg wa on wa.uid=u.uid
+       left join today_agg ta on ta.uid=u.uid
+       left join online_agg oa on oa.uid=u.uid
+       left join flag_agg fa on fa.uid=u.uid
        ${userWhere}
-       order by (ban.id is not null) desc, online desc, donatedKeys desc, u.created_at desc
+       order by (ban.id is not null) desc, (oa.uid is not null) desc, coalesce(da.donatedKeys, 0) desc, u.created_at desc
        limit 200`,
     )
       .bind(...userParams)
