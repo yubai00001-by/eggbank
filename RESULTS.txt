@@ -1,10 +1,11 @@
-2026-12-28 全量功能升级与回归复测（Windows，`npm ci` 后执行 `npm test` / `npm run demo` / `npm run build`）：
+2026-12-29 全量功能升级与深度审计复测（Windows，执行 `npm test` / `npm run demo` / `npm run build`）：
 
 ✔ private batch configuration survives withdrawal and reuse
 ✔ offline simulator supports shares, del_comment, delete_inventory and admin delete
 ✔ legacy keys and invalid endpoints
 ✔ captcha challenges and pass tokens survive across worker isolates and stay single-use
 ✔ malformed captcha trail returns verified=false instead of throwing
+✔ issued captcha carved slots never overlap horizontally
 ✔ OAuth denial, no records, one-use state, split roles, production mock off
 ✔ role expiry and logout
 ✔ 429 retry-after and bounded fallback
@@ -13,6 +14,7 @@
 ✔ AES-GCM rotation, stable fingerprint, old key retirement and wrong context
 ✔ UTC+8 midnight, no forced skip, pool rules, webhook whitelist
 ✔ login-only Turnstile default, opt-in TURNSTILE_ROUND_ACTIONS, and claimed state
+✔ POST /bank/cron HMAC auth, 60s window, replay rejection, loopback BANK_CRON_URL, and cleanup+settle
 ✔ round lifecycle, undo, freeze, split, limits, recycle
 ✔ same cutoff ordered substitution and daily third excluded; no forced skip
 ✔ parallel applicants and retries; closed winner restriction, appeal and release
@@ -22,9 +24,14 @@
 ✔ key auto-verification is capped and keeps outgoing requests within Worker limits
 ✔ regressions: delete_inventory & delete pool after settle, setting cooldown=0, duplicate keys, tea merge display, SSRF, showcase tags
 ✔ super admin relational console: ledger, pool detail/edit, kick_ticket, user profile, clusters, ban, clear_win, comments, logs, no plaintext
-✔ POST /bank/cron HMAC auth, 60s window, replay rejection, loopback BANK_CRON_URL, and cleanup+settle
 ✔ 0008 perf indexes, skipInventory lazy decryption, public garden cache, and singleflight settleAll
+✔ preset copy: placeholders, no-repeat draw, admin switch & draft isolation
+✔ scheduled release: direct/scheduled short pools, hideUntilOpen, reschedule, unschedule, and scheduled tea auto-merge
+✔ duplicate display names are disambiguated and searchable by @username, guild nick, and Discord ID
+✔ settled pool winners visibility for donors/members/admins, claimOnly isolation, and winner_display switch
+✔ reheat egg: regular member reheats without donor role, preserves original mom attribution, locks prior claim, wall no double-count, and unassigned returns to original mom
+✔ audit regressions: 30d hold retention, anon reheat privacy, stats/ledger reheat reconciliation, delete unlock, multi-word models, draft withdraw privacy, edit guards, strict approve when, SSRF dot/localhost, tea auto-settle
 
-ℹ tests 24, pass 24, fail 0
+ℹ tests 31, pass 31, fail 0
 ℹ Offline demo bundle (`Bank-Demo.html`) build PASS
 ℹ Vinext 5-stage production build PASS
