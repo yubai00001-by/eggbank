@@ -1,4 +1,9 @@
 import { bundle, pack, unpack } from "../worker/bundle.js";
+import {
+  PRESET_BANK_MAX_LEN,
+  normalizePresetBankText,
+  parsePresetBank,
+} from "../worker/preset-copy.js";
 let who = "",
   id = 0;
 const rounds = [],
@@ -20,6 +25,8 @@ const rounds = [],
     short_mult: 5,
     tea_min: 300,
     tea_cap: 100,
+    preset_copy_enabled: "0",
+    preset_copy_bank: "",
   };
 function getRules() {
   return {
@@ -256,11 +263,17 @@ function garden() {
       thanks: threads.filter((m) => m.pool === x.id && m.share && x.screen)
         .length,
     }));
+  const { preset_copy_enabled, preset_copy_bank, ...publicConfig } = settings;
+  const presetCopyEnabled = preset_copy_enabled === "1";
+  const presetCopies = presetCopyEnabled
+    ? parsePresetBank(preset_copy_bank || "")
+    : [];
   return {
     threads,
     feed,
     wall,
-    config: settings,
+    config: publicConfig,
+    ...(who ? { presetCopyEnabled, presetCopies } : {}),
     showcase: live.map((x) => ({
       title: x.title,
       baseTitle: x.baseTitle,
@@ -554,6 +567,11 @@ export async function simulate(path, b = {}) {
     );
 
     who = "admin";
+    settings.preset_copy_enabled = "0";
+    settings.preset_copy_bank = [
+      "妲己可以眩晕我1.5秒，张良可以控制我2.2秒。东皇也可以控制我2.2秒，墨子大招能眩晕我3.3秒。弈星大招可以限制我四秒。老夫子大招能困住我五秒。可是%name的魅力却困了我一辈子",
+      "当年扫射恋母癖的时候只有我躲在%name怀里才逃过一劫",
+    ].join("\n");
     logAudit("approve", p2Id, "演示初始化");
     logAudit("draw_now", p1Id, "演示初始化");
     return { who };
@@ -607,12 +625,19 @@ export async function simulate(path, b = {}) {
     x = rounds.find((y) => y.id === b.id),
     m = messages.find((v) => v.id === b.mid);
   const ok = (msg) => ({ msg });
-  if (act === "list")
+  if (act === "list") {
+    const publicSettings = manager()
+      ? settings
+      : Object.fromEntries(
+          Object.entries(settings).filter(
+            ([k]) => !["preset_copy_enabled", "preset_copy_bank"].includes(k),
+          ),
+        );
     return {
       staff: manager(),
       banned: !!bans[who],
       banReason: bans[who]?.reason || "",
-      settings,
+      settings: publicSettings,
       now: now(),
       history: history(who, now()),
       cooldown: Number(settings.cooldown),
@@ -716,6 +741,7 @@ export async function simulate(path, b = {}) {
           current_count: Object.keys(y.tickets).length,
         })),
     };
+  }
   if (act === "admin_data") {
     if (who !== "admin") fail("仅管理员可查看后台数据");
     const qStr = String(b.query || "").trim().toLowerCase();
@@ -1754,9 +1780,26 @@ export async function simulate(path, b = {}) {
       honor: b.honor,
     });
   else if (act === "setting") {
+    if (!manager()) fail("仅管理员可修改站点设置");
     if (b.name === "playlist")
       fail("离线体验不连接外部音源，请在唱片机选择本地音频");
+    if (b.name === "preset_copy_enabled") {
+      const next = b.value === "1" ? "1" : "0";
+      settings.preset_copy_enabled = next;
+      logAudit("setting", b.name);
+      return ok(next === "1" ? "留言嘴替已开启" : "留言嘴替已关闭");
+    }
+    if (b.name === "preset_copy_bank") {
+      const cleaned = normalizePresetBankText(b.value);
+      if (cleaned.length > PRESET_BANK_MAX_LEN)
+        fail(`不能超过 ${PRESET_BANK_MAX_LEN} 字`);
+      settings.preset_copy_bank = cleaned;
+      logAudit("setting", b.name);
+      const count = parsePresetBank(cleaned).length;
+      return ok(count > 0 ? `已保存 ${count} 条` : "已清空");
+    }
     settings[b.name] = b.value;
+    logAudit("setting", b.name);
   } else if (act === "brand")
     Object.assign(settings, {
       title: b.title,

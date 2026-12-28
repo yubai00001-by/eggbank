@@ -262,6 +262,13 @@ import {
   hasFreshPublicGardenCache,
   invalidateGardenCache,
 } from "../worker/garden.js";
+import {
+  PRESET_BANK_MAX_LEN,
+  parsePresetBank,
+  inspectPresetBank,
+  renderPresetCopy,
+  drawPresetCopies,
+} from "../worker/preset-copy.js";
 test("public whitelist, registered participant, consent, pinned hearts, withdrawal, private site", async () => {
   const session = (uid) => ({ uid }),
     person = { member: true };
@@ -1219,4 +1226,167 @@ test("0008 perf indexes, skipInventory lazy decryption, public garden cache, and
     ),
     0,
   );
+});
+
+test("preset copy: placeholders, no-repeat draw, admin switch & draft isolation", async () => {
+  // 1) Placeholder rendering: %name, %s, {name}, {蛋妈}, %model, %pool, %kind, Chinese adjacency & safe sanitization
+  const namedPool = {
+    alias: "冰糖葫芦",
+    modelItems: [
+      { model: "4C", usage: "20次" },
+      { model: "4N", usage: "10次" },
+    ],
+    baseTitle: "常规池",
+    kind: "normal",
+  };
+  assert.equal(
+    renderPresetCopy(
+      "当年扫射恋母癖的时候只有我躲在%name怀里才逃过一劫",
+      namedPool,
+    ),
+    "当年扫射恋母癖的时候只有我躲在冰糖葫芦怀里才逃过一劫",
+  );
+  assert.equal(
+    renderPresetCopy(
+      "可是%s的魅力困了我一辈子，{蛋妈}投的%model真香，%pool(%kind)冲冲冲",
+      namedPool,
+    ),
+    "可是冰糖葫芦的魅力困了我一辈子，冰糖葫芦投的4C/4N真香，常规池(常规池)冲冲冲",
+  );
+  // Avoid false match on "%server" and prevent double-substitution if donor alias literally contains "%s"
+  assert.equal(
+    renderPresetCopy("100%sure 感谢%name", { alias: "奇怪%s名字" }),
+    "100%sure 感谢奇怪%s名字",
+  );
+  // Hidden donor ("社区赠蛋") falls back gracefully to "蛋妈妈", and unsafe @/URL in alias is sanitized
+  assert.equal(
+    renderPresetCopy("谢谢%name", { alias: "社区赠蛋" }),
+    "谢谢蛋妈妈",
+  );
+  assert.equal(
+    renderPresetCopy("谢谢%name", { alias: "@bad_name https://evil.test" }),
+    "谢谢bad_name",
+  );
+
+  // 2) Parsing, deduplication, inspection warnings, and drawPresetCopies rotation
+  const parsed = parsePresetBank("  第一条  \n\n第二条\n第一条\n第三条\n第四条\n第五条\n");
+  assert.deepEqual(parsed, ["第一条", "第二条", "第三条", "第四条", "第五条"]);
+  const inspected = inspectPresetBank(
+    "正常文案\n" + "a".repeat(125) + "\n看 https://example.com\n正常文案",
+  );
+  assert.equal(inspected.lines.length, 3);
+  assert.ok(inspected.warnings.length >= 3);
+
+  const firstDraw = drawPresetCopies(parsed, 3, [], () => 0);
+  assert.equal(firstDraw.items.length, 3);
+  const secondDraw = drawPresetCopies(parsed, 3, firstDraw.indices, () => 0);
+  assert.equal(secondDraw.items.length, 3);
+  // Fresh unseen indices (the remaining 2) must appear before reusing any prior index
+  const unseenFromFirst = [0, 1, 2, 3, 4].filter(
+    (i) => !firstDraw.indices.includes(i),
+  );
+  for (const idx of unseenFromFirst) {
+    assert.ok(secondDraw.indices.includes(idx));
+  }
+  const smallDraw = drawPresetCopies(["仅一条", "第二条"], 3, [], () => 0);
+  assert.equal(smallDraw.items.length, 2);
+
+  // 3) Backend setting permissions, draft isolation when switch is OFF, and live activation when ON
+  const admin = await user("pc_adm", ["active"], {
+    admin: true,
+    donor: true,
+    member: true,
+  });
+  const member = await user("pc_mem", ["active"], { member: true });
+
+  await assert.rejects(
+    member("setting", { name: "preset_copy_enabled", value: "1" }),
+    { status: 403 },
+  );
+  await assert.rejects(
+    admin("setting", { name: "preset_copy_enabled", value: "yes" }),
+    { status: 403 },
+  );
+  await assert.rejects(
+    admin("setting", {
+      name: "preset_copy_bank",
+      value: "x".repeat(PRESET_BANK_MAX_LEN + 1),
+    }),
+    { status: 403 },
+  );
+
+  // Save draft bank while master switch is still OFF
+  const draftBank =
+    "当年扫射恋母癖的时候只有我躲在%name怀里才逃过一劫\n可是%name的魅力却困了我一辈子\n谢谢%s的%model\n再来一条第四句";
+  const saveRes = await admin("setting", {
+    name: "preset_copy_bank",
+    value: draftBank,
+  });
+  assert.match(saveRes.msg, /4 条/);
+
+  // Draft must NOT leak to non-admin list settings or garden() when disabled
+  const memListOff = await member("list", { skipInventory: true });
+  assert.equal(memListOff.settings.preset_copy_bank, undefined);
+  assert.equal(memListOff.settings.preset_copy_enabled, undefined);
+  const admListOff = await admin("list", { skipInventory: true });
+  assert.equal(admListOff.settings.preset_copy_bank, draftBank);
+  assert.equal(admListOff.settings.preset_copy_enabled, undefined);
+
+  const memGardenOff = await garden(e, { uid: "pc_mem" }, []);
+  assert.equal(memGardenOff.presetCopyEnabled, false);
+  assert.deepEqual(memGardenOff.presetCopies, []);
+  assert.equal(memGardenOff.config.preset_copy_bank, undefined);
+
+  // Flip master switch ON -> logged-in users immediately see presetCopies via invalidated cache; guests still don't get it
+  const onRes = await admin("setting", {
+    name: "preset_copy_enabled",
+    value: "1",
+  });
+  assert.match(onRes.msg, /已开启/);
+
+  const guestGardenOn = await garden(e, null, []);
+  assert.equal(guestGardenOn.presetCopies, undefined);
+  assert.equal(guestGardenOn.config.preset_copy_bank, undefined);
+
+  const memGardenOn = await garden(e, { uid: "pc_mem" }, []);
+  assert.equal(memGardenOn.presetCopyEnabled, true);
+  assert.equal(memGardenOn.presetCopies.length, 4);
+
+  // Rendered preset copy passes the real comment endpoint without errors
+  const nowPc = Date.now();
+  await q3(
+    "insert into pools(id,donor,title,status,opens_at,draw_at,key_count,max_participants,full_action,duration_preset,rules_json) values('p_pc','pc_adm','常规池 · 4C 20次 · 长期有效','open',?,?,1,5,'lock','normal',?)",
+    nowPc - 1000,
+    nowPc + 600000,
+    JSON.stringify({
+      comments: true,
+      screen: true,
+      alias: "冰糖葫芦",
+      modelItems: [{ model: "4C", usage: "20次" }],
+      baseTitle: "常规池",
+      kind: "normal",
+    }),
+  ).run();
+  const commentText = renderPresetCopy(memGardenOn.presetCopies[0], {
+    alias: "冰糖葫芦",
+    modelItems: [{ model: "4C", usage: "20次" }],
+    baseTitle: "常规池",
+    kind: "normal",
+  });
+  const commentOut = await interact(
+    e,
+    { uid: "pc_mem" },
+    { member: true },
+    { action: "comment", id: "p_pc", text: commentText, share: true },
+  );
+  assert.equal(commentOut.msg, "感谢已送达");
+
+  // Flip master switch OFF again -> immediately hidden while draft remains intact for admin
+  await admin("setting", { name: "preset_copy_enabled", value: "0" });
+  const memGardenAfterOff = await garden(e, { uid: "pc_mem" }, []);
+  assert.equal(memGardenAfterOff.presetCopyEnabled, false);
+  assert.deepEqual(memGardenAfterOff.presetCopies, []);
+  const admListAfterOff = await admin("list", { skipInventory: true });
+  assert.equal(admListAfterOff.settings.preset_copy_bank, draftBank);
+  assert.equal(admListAfterOff.settings.preset_copy_enabled, "0");
 });

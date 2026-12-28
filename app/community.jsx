@@ -1,5 +1,10 @@
 "use client";
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useMemo } from "react";
+import {
+  PRESET_COMMENT_MAX_LEN,
+  drawPresetCopies,
+  renderPresetCopy,
+} from "../worker/preset-copy.js";
 
 const FEED_SPEED_PX = 48;
 
@@ -35,7 +40,6 @@ export function Feed({ items = [] }) {
   const stateRef = useRef({
     pause: false,
     active: false,
-    hover: false,
     focus: false,
     inView: true,
     reduced: false,
@@ -231,7 +235,6 @@ export function Feed({ items = [] }) {
         st.inView &&
         !st.pause &&
         !st.active &&
-        !st.hover &&
         !st.focus &&
         !st.reduced &&
         queueRef.current.length > 0
@@ -310,16 +313,6 @@ export function Feed({ items = [] }) {
       lastTsRef.current = 0;
       syncLoop();
     };
-    const onEnter = (ev) => {
-      if (ev.pointerType === "mouse") {
-        stateRef.current.hover = true;
-        syncLoop();
-      }
-    };
-    const onLeave = () => {
-      stateRef.current.hover = false;
-      syncLoop();
-    };
     const onFocusIn = (ev) => {
       if (ev.target?.matches?.(":focus-visible")) {
         stateRef.current.focus = true;
@@ -334,8 +327,6 @@ export function Feed({ items = [] }) {
     };
 
     document.addEventListener("visibilitychange", onVis);
-    viewport.addEventListener("pointerenter", onEnter);
-    viewport.addEventListener("pointerleave", onLeave);
     viewport.addEventListener("focusin", onFocusIn);
     viewport.addEventListener("focusout", onFocusOut);
     track.addEventListener("click", onClick);
@@ -376,8 +367,6 @@ export function Feed({ items = [] }) {
       lastTsRef.current = 0;
       syncLoopRef.current = () => {};
       document.removeEventListener("visibilitychange", onVis);
-      viewport.removeEventListener("pointerenter", onEnter);
-      viewport.removeEventListener("pointerleave", onLeave);
       viewport.removeEventListener("focusin", onFocusIn);
       viewport.removeEventListener("focusout", onFocusOut);
       track.removeEventListener("click", onClick);
@@ -387,13 +376,6 @@ export function Feed({ items = [] }) {
   }, [hasItems, reduced]);
 
   useEffect(() => {
-    if (!active && viewportRef.current) {
-      try {
-        stateRef.current.hover = viewportRef.current.matches(":hover");
-      } catch {
-        stateRef.current.hover = false;
-      }
-    }
     syncLoopRef.current();
   }, [pause, active]);
 
@@ -636,7 +618,32 @@ export function Thread({
 }) {
   const [text, setText] = useState("");
   const [share, setShare] = useState(false);
+  const [presetOpen, setPresetOpen] = useState(false);
+  const [presetPick, setPresetPick] = useState({ items: [], indices: [] });
+  const [rollSpin, setRollSpin] = useState(0);
+  const textareaRef = useRef(null);
   const rows = (g?.threads || []).filter((v) => v.pool === x.id);
+  const presetCopies = useMemo(
+    () =>
+      g?.presetCopyEnabled && Array.isArray(g?.presetCopies)
+        ? g.presetCopies
+        : [],
+    [g?.presetCopyEnabled, g?.presetCopies],
+  );
+  const presetEnabled = presetCopies.length > 0;
+  const presetSig = useMemo(() => presetCopies.join("\u0001"), [presetCopies]);
+
+  useEffect(() => {
+    if (!presetEnabled) {
+      setPresetOpen(false);
+      setPresetPick({ items: [], indices: [] });
+      return;
+    }
+    setPresetPick((prev) =>
+      prev.items.length ? drawPresetCopies(presetCopies, 3, []) : prev,
+    );
+  }, [presetEnabled, presetSig]);
+
   const nowTs = serverNow || Date.now();
   if (
     claimOnly ||
@@ -646,6 +653,22 @@ export function Thread({
     return null;
 
   const commenting = pendingKey === "comment:" + x.id;
+  const trimmedLen = text.trim().length;
+  const tooLong = trimmedLen > PRESET_COMMENT_MAX_LEN;
+
+  const togglePreset = () => {
+    if (!presetOpen) {
+      setPresetPick(drawPresetCopies(presetCopies, 3, []));
+      setPresetOpen(true);
+    } else {
+      setPresetOpen(false);
+    }
+  };
+
+  const refreshPreset = () => {
+    setRollSpin((n) => n + 1);
+    setPresetPick((prev) => drawPresetCopies(presetCopies, 3, prev.indices));
+  };
 
   return (
     <>
@@ -750,7 +773,7 @@ export function Thread({
           <form
             onSubmit={async (ev) => {
               ev.preventDefault();
-              if (!text.trim()) return;
+              if (!text.trim() || tooLong) return;
               const ok = await change(
                 "comment",
                 { text: text.trim(), share: !!x.screen && share },
@@ -759,12 +782,79 @@ export function Thread({
               if (ok) {
                 setText("");
                 setShare(false);
+                setPresetOpen(false);
               }
             }}
           >
+            {presetEnabled && (
+              <div className="preset-wrap">
+                <div className="preset-bar">
+                  <button
+                    type="button"
+                    className={presetOpen ? "on btn-sm" : "lite btn-sm"}
+                    aria-expanded={presetOpen}
+                    onClick={togglePreset}
+                  >
+                    嘴替
+                  </button>
+                  {presetOpen && presetCopies.length > 1 && (
+                    <button
+                      type="button"
+                      className="lite preset-roll"
+                      aria-label="随机刷新"
+                      title="随机刷新"
+                      onClick={refreshPreset}
+                    >
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.3"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                        style={{
+                          transform: `rotate(${rollSpin * 180}deg)`,
+                          transition: "transform .22s ease",
+                        }}
+                      >
+                        <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                        <path d="M21 3v6h-6" />
+                      </svg>
+                    </button>
+                  )}
+                </div>
+                {presetOpen && (
+                  <div className="preset-list">
+                    {presetPick.items.map((tpl, idx) => {
+                      const rendered = renderPresetCopy(tpl, x);
+                      const selected = text.trim() === rendered;
+                      return (
+                        <button
+                          key={idx + ":" + tpl}
+                          type="button"
+                          className={
+                            "preset-card" + (selected ? " selected" : "")
+                          }
+                          onClick={() => {
+                            setText(rendered);
+                            textareaRef.current?.focus();
+                          }}
+                        >
+                          {rendered}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
             <textarea
+              ref={textareaRef}
               rows="2"
-              maxLength={120}
+              maxLength={PRESET_COMMENT_MAX_LEN}
               required
               value={text}
               onChange={(ev) => setText(ev.target.value)}
@@ -783,10 +873,15 @@ export function Thread({
               ) : (
                 <span />
               )}
-              <small>{text.length}/120</small>
+              <small className={tooLong ? "err-text" : undefined}>
+                {text.length}/{PRESET_COMMENT_MAX_LEN}
+              </small>
             </div>
             <p>
-              <button type="submit" disabled={commenting || !text.trim()}>
+              <button
+                type="submit"
+                disabled={commenting || !text.trim() || tooLong}
+              >
                 {commenting ? "发送中…" : "送出感谢"}
               </button>
             </p>

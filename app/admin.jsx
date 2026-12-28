@@ -1,5 +1,9 @@
 "use client";
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useMemo } from "react";
+import {
+  PRESET_BANK_MAX_LEN,
+  inspectPresetBank,
+} from "../worker/preset-copy.js";
 
 const EVENT_LABELS = {
   approve: "手动放出",
@@ -1570,6 +1574,105 @@ export function AdminRulesForm({ rules, saving, onSave }) {
             撤销改动
           </button>
         )}
+      </form>
+    </article>
+  );
+}
+
+export function AdminPresetCopy({
+  enabled = false,
+  bank = "",
+  savingToggle = false,
+  savingBank = false,
+  onToggle,
+  onSaveBank,
+}) {
+  const [text, setText] = useState(bank || "");
+  const [dirty, setDirty] = useState(false);
+
+  useEffect(() => {
+    if (!dirty) setText(bank || "");
+  }, [bank, dirty]);
+
+  const { lines, warnings } = useMemo(() => inspectPresetBank(text), [text]);
+  const savedCount = useMemo(
+    () => inspectPresetBank(bank || "").lines.length,
+    [bank],
+  );
+
+  return (
+    <article>
+      <div className="row">
+        <div className="tag-row">
+          <h2 style={{ margin: 0 }}>留言嘴替</h2>
+          <span className={"chip " + (enabled ? "badge-open" : "badge-done")}>
+            {enabled ? `已开启 · ${savedCount} 条` : "已关闭"}
+          </span>
+        </div>
+        <button
+          type="button"
+          className={enabled ? "lite btn-sm" : "on btn-sm"}
+          disabled={savingToggle}
+          onClick={() => onToggle?.(!enabled)}
+        >
+          {savingToggle ? "…" : enabled ? "关闭" : "开启"}
+        </button>
+      </div>
+
+      <p className="muted" style={{ margin: "6px 0 8px" }}>
+        一行一条，开启后评论区随机抽 3 条供点选。支持 <code>%name</code> /{" "}
+        <code>%s</code> 代指蛋妈，<code>%model</code> 代指模型。
+      </p>
+
+      {enabled && savedCount === 0 && (
+        <small className="err-text" style={{ display: "block", marginBottom: 6 }}>
+          库里还是空的，保存内容后评论区才会显示入口。
+        </small>
+      )}
+
+      <form
+        onSubmit={async (ev) => {
+          ev.preventDefault();
+          const ok = await onSaveBank?.(text);
+          if (ok) setDirty(false);
+        }}
+      >
+        <textarea
+          rows={6}
+          maxLength={PRESET_BANK_MAX_LEN}
+          placeholder="当年扫射恋母癖的时候只有我躲在%name怀里才逃过一劫"
+          value={text}
+          onChange={(ev) => {
+            setText(ev.target.value);
+            setDirty(true);
+          }}
+        />
+        {warnings.length > 0 && (
+          <small className="err-text" style={{ display: "block", margin: "2px 0 6px" }}>
+            {warnings.slice(0, 3).join("；")}
+            {warnings.length > 3 ? ` 等 ${warnings.length} 处` : ""}
+          </small>
+        )}
+        <div className="row" style={{ marginTop: 6 }}>
+          <div className="tag-row">
+            <button type="submit" disabled={savingBank}>
+              {savingBank ? "保存中…" : "保存"}
+            </button>
+            {dirty && (
+              <button
+                type="button"
+                className="lite"
+                onClick={() => {
+                  setText(bank || "");
+                  setDirty(false);
+                }}
+              >
+                还原
+              </button>
+            )}
+          </div>
+          <small className="muted">{lines.length} 条</small>
+        </div>
       </form>
     </article>
   );

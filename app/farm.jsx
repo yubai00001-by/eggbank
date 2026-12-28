@@ -461,6 +461,14 @@ button.danger{background:#c84333;color:#fff}
 .letter-head{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
 .letter-actions{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
 .letter-actions button{margin:0;min-height:25px!important;padding:2px 8px!important;font-size:12px!important;border-radius:999px;box-shadow:none;border-width:1.2px}
+.preset-wrap{margin:8px 0 6px}
+.preset-bar{display:flex;align-items:center;gap:6px}
+.preset-roll{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;min-height:30px;margin:0;padding:0;border-radius:50%;box-shadow:1px 1.5px #193b34}
+.preset-list{display:flex;flex-direction:column;gap:5px;margin-top:6px}
+.preset-card{display:block;width:100%;margin:0;padding:7px 10px;min-height:0;text-align:left;font-size:13.5px;font-weight:500;line-height:1.45;background:#f7f4e2;color:#213b34;border:1.5px solid #c5c9ae;border-radius:8px;box-shadow:none;white-space:pre-wrap;overflow-wrap:anywhere;cursor:pointer}
+.preset-card:hover{background:#fff8db;border-color:#216453;filter:none}
+.preset-card:active{transform:none}
+.preset-card.selected{background:#e4f5ea;border-color:#216453}
 .demo-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin:8px 0}
 .demo-grid button{margin:0;width:100%}
 .prize-banner{background:#fff0b3;border:2.5px solid #9c5b16;box-shadow:3px 4px #9c5b16;border-radius:12px;padding:12px 15px;margin:12px 0;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
@@ -564,6 +572,10 @@ html[data-theme="dark"] .thanks-card{background:#2a2516;border-color:#846a30;box
 html[data-theme="dark"] .thanks-title{color:#f5e6bb}
 html[data-theme="dark"] .thanks-names{color:#f5c574}
 html[data-theme="dark"] .letter,html[data-theme="dark"] .answer-list li{background:#23302c}
+html[data-theme="dark"] .preset-roll{box-shadow:1px 1.5px #080d0c}
+html[data-theme="dark"] .preset-card{background:#222f2b;color:#e6ede0;border-color:#3b524a;box-shadow:none}
+html[data-theme="dark"] .preset-card:hover{background:#283934;border-color:#4ca688;filter:none}
+html[data-theme="dark"] .preset-card.selected{background:#1a3a30;border-color:#4ca688}
 html[data-theme="dark"] .pinned{background:#3a2d18}
 html[data-theme="dark"] .timer{color:#f59b6e}
 html[data-theme="dark"] code{background:#141f1c;color:#ffe394;border:1px solid #354f46}

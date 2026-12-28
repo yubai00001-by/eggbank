@@ -15,6 +15,7 @@ import {
   AdminComments,
   AdminMembersAndLogs,
   AdminRulesForm,
+  AdminPresetCopy,
 } from "./admin.jsx";
 import { AdminInspectorModal } from "./admin-detail.jsx";
 
@@ -2597,6 +2598,29 @@ export default function Page() {
                 rules={rules}
                 saving={pendingKey === "rules"}
                 onSave={(payload) => run("rules", payload, "rules")}
+              />
+              <AdminPresetCopy
+                enabled={data.settings?.preset_copy_enabled === "1"}
+                bank={data.settings?.preset_copy_bank || ""}
+                savingToggle={pendingKey === "setting:preset_copy_enabled"}
+                savingBank={pendingKey === "setting:preset_copy_bank"}
+                onToggle={(nextEnabled) =>
+                  run(
+                    "setting",
+                    {
+                      name: "preset_copy_enabled",
+                      value: nextEnabled ? "1" : "0",
+                    },
+                    "setting:preset_copy_enabled",
+                  )
+                }
+                onSaveBank={(value) =>
+                  run(
+                    "setting",
+                    { name: "preset_copy_bank", value },
+                    "setting:preset_copy_bank",
+                  )
+                }
               />
               <article>
                 <AdminTextForm

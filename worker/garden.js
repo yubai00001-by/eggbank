@@ -1,5 +1,6 @@
 import { nonce } from "./crypto.js";
 import { fail } from "./discord.js";
+import { parsePresetBank } from "./preset-copy.js";
 const ready =
   "p.status in ('scheduled','open','paused','closed','settled') and p.opens_at<=unixepoch('subsec')*1000";
 const enabled = ready + " and json_extract(p.rules_json,'$.comments')=1";
@@ -33,7 +34,7 @@ async function loadPublicGarden(e) {
 
   const [cfgRes, wall, feed, showcase] = await db.batch([
     db.prepare(
-      "select name,value from settings where name in ('title','banner','notice','builders','visibility','playlist')",
+      "select name,value from settings where name in ('title','banner','notice','builders','visibility','playlist','preset_copy_enabled','preset_copy_bank')",
     ),
     db.prepare(`with pool_thanks as (
  select c.pool, count(*) cnt
@@ -74,6 +75,12 @@ from dedup d where n=1`),
   const config = Object.fromEntries(
     cfgRes.results.map((v) => [v.name, v.value]),
   );
+  const presetCopyEnabled = config.preset_copy_enabled === "1";
+  const presetCopies = presetCopyEnabled
+    ? parsePresetBank(config.preset_copy_bank || "")
+    : [];
+  delete config.preset_copy_enabled;
+  delete config.preset_copy_bank;
   const entries = feed.results
     .map((x) => ({
       text: safe(x.body),
@@ -91,6 +98,8 @@ from dedup d where n=1`),
   const data = {
     at: Date.now(),
     config,
+    presetCopyEnabled,
+    presetCopies,
     wall: wall.results.map((x) => ({ ...x, alias: safe(x.alias) })),
     feed: entries,
     showcase: showcase.results.map((x) => {
@@ -150,6 +159,12 @@ export async function garden(e, user = null, ids = []) {
     feed: pub.feed,
     threads,
     showcase: pub.showcase,
+    ...(user
+      ? {
+          presetCopyEnabled: pub.presetCopyEnabled,
+          presetCopies: pub.presetCopies,
+        }
+      : {}),
   };
 }
 export async function interact(e, s, p, b) {

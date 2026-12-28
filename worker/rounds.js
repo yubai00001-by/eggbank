@@ -3,6 +3,11 @@ import { fail, defaultDiscordAvatar } from "./discord.js";
 import { alert, pool as recommend } from "./policy.js";
 import { invalidateGardenCache } from "./garden.js";
 import {
+  PRESET_BANK_MAX_LEN,
+  normalizePresetBankText,
+  parsePresetBank,
+} from "./preset-copy.js";
+import {
   getBanInfo,
   adminData,
   adminLedger,
@@ -40,12 +45,16 @@ const RULE_KEYS = [
   "tea_min",
   "tea_cap",
 ];
-async function loadSettings(e) {
+const ADMIN_ONLY_SETTING_KEYS = ["preset_copy_enabled", "preset_copy_bank"];
+async function loadSettings(e, includeAdmin = false) {
+  const keys = includeAdmin
+    ? [...RULE_KEYS, ...ADMIN_ONLY_SETTING_KEYS]
+    : RULE_KEYS;
   const rows = (
     await e.DB.prepare(
-      `select name,value from settings where name in (${RULE_KEYS.map(() => "?").join(",")},'cooldown')`,
+      `select name,value from settings where name in (${keys.map(() => "?").join(",")},'cooldown')`,
     )
-      .bind(...RULE_KEYS)
+      .bind(...keys)
       .all()
   ).results;
   const map = Object.fromEntries(rows.map((x) => [x.name, x.value]));
@@ -773,7 +782,7 @@ async function businessInner(e, s, p, b, local, r) {
   if (p.claimOnly && action !== "list") fail(403, "仅限领取与反馈");
   const staff = !!p.admin,
     observe = !!p.admin;
-  const cfg = await loadSettings(e);
+  const cfg = await loadSettings(e, !!p.admin);
   const cooldown = cfg.cooldown;
   if (["list", "join", "leave", "claim", "admin_pool", "admin_ledger", "admin_user"].includes(action))
     await settleAll(e).catch((err) => {
@@ -1071,14 +1080,19 @@ async function businessInner(e, s, p, b, local, r) {
   }
   if (action === "setting") {
     requireOk(p.admin);
-    const key = b.name,
-      val = String(b.value);
+    const key = b.name;
+    let val = String(b.value ?? "");
+    if (key === "preset_copy_bank") {
+      val = normalizePresetBankText(val);
+    }
     requireOk(
       (key === "builders" &&
         val.length <= 600 &&
         !/https?:|\d{12}/i.test(val)) ||
         (key === "cooldown" && bounded(+val, 0, 1440) >= 0) ||
-        (["visibility", "stop"].includes(key) && ["0", "1"].includes(val)) ||
+        (["visibility", "stop", "preset_copy_enabled"].includes(key) &&
+          ["0", "1"].includes(val)) ||
+        (key === "preset_copy_bank" && val.length <= PRESET_BANK_MAX_LEN) ||
         (key === "playlist" &&
           val.length < 4000 &&
           val.split("\n").every((line) => {
@@ -1098,6 +1112,17 @@ async function businessInner(e, s, p, b, local, r) {
       q("insert or replace into settings values(?,?)", key, val),
       audit(q, uid, action, key),
     ]);
+    if (key === "preset_copy_enabled") {
+      return {
+        msg: val === "1" ? "留言嘴替已开启" : "留言嘴替已关闭",
+      };
+    }
+    if (key === "preset_copy_bank") {
+      const count = parsePresetBank(val).length;
+      return {
+        msg: count > 0 ? `已保存 ${count} 条` : "已清空",
+      };
+    }
   } else if (action === "delete_inventory") {
     requireOk(p.admin || p.donor, "无权操作库存");
     const ids = [
