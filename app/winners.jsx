@@ -95,6 +95,7 @@ function buildWinnerTooltip(w, { own, staff, isTea }) {
   if (isTea && own && w.myEgg) parts.push("抽中你投的蛋");
   if (own || staff) {
     parts.push(w.claimed ? "已领取" : "待领取");
+    if (w.reheated) parts.push("已回锅");
     if (w.feedback === "ok") parts.push("反馈可用");
     else if (w.feedback === "invalid") parts.push("反馈失效");
   }
@@ -604,11 +605,13 @@ function SanziNestView({
                 <span className="sanzi-pop" aria-hidden="true">
                   {w.name || "成员"}
                   {showDetail
-                    ? w.feedback === "invalid"
-                      ? " · 失效"
-                      : w.claimed
-                        ? " · 已领"
-                        : " · 待领"
+                    ? w.reheated
+                      ? " · 已回锅"
+                      : w.feedback === "invalid"
+                        ? " · 失效"
+                        : w.claimed
+                          ? " · 已领"
+                          : " · 待领"
                     : ""}
                 </span>
               </>

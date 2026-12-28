@@ -97,6 +97,7 @@ const ADMIN_READ_ACTIONS = new Set([
 const ALLOWED_ROUND_VERIFY = new Set([
   "join",
   "donate",
+  "reheat",
   "claim",
   "appeal",
   "comment",
@@ -283,7 +284,7 @@ export async function claimCheck(e, r, id, local = false) {
   const s = await session(e, r, local, false);
   const a = await q(
     e,
-    "SELECT v.id FROM vault v JOIN pools p ON p.id=v.pool WHERE v.id=? AND winner=? AND p.status='settled'",
+    "SELECT v.id FROM vault v JOIN pools p ON p.id=v.pool WHERE v.id=? AND winner=? AND p.status='settled' AND NOT EXISTS(SELECT 1 FROM events WHERE id='reheat:'||v.id)",
     id,
     s.uid,
   ).first();

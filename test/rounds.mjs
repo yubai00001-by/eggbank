@@ -1951,3 +1951,170 @@ test("settled pool winners visibility for donors/members/admins, claimOnly isola
     "list",
   );
 });
+
+test("reheat egg: regular member reheats without donor role, preserves original mom attribution, locks prior claim, wall no double-count, and unassigned returns to original mom", async () => {
+  const admin = await user("rh_adm", ["active"], {
+    admin: true,
+    donor: true,
+    member: true,
+  });
+  await admin("setting", { name: "visibility", value: "0" });
+  const mom = await user("rh_mom", ["base"], { donor: true });
+  const winnerB = await user("300000000000000001", ["active"], {
+    member: true,
+  }); // Regular member WITHOUT donor role!
+  const winnerC = await user("300000000000000002", ["active"], {
+    member: true,
+  });
+
+  const now = Date.now();
+  await DB.batch([
+    q3(
+      "insert or replace into events values('identity:300000000000000001','300000000000000001','identity','',?,?)",
+      JSON.stringify({
+        name: "吃饱群友B",
+        username: "full_b",
+        avatar: null,
+      }),
+      now,
+    ),
+    q3(
+      "insert or replace into events values('identity:300000000000000002','300000000000000002','identity','',?,?)",
+      JSON.stringify({
+        name: "捡漏群友C",
+        username: "lucky_c",
+        avatar: null,
+      }),
+      now,
+    ),
+  ]);
+
+  // 1) Mom donates 1 key with named honor wall attribution
+  await mom("donate", {
+    title: "封君好蛋",
+    kind: "flash",
+    releaseMode: "now",
+    codes: "TEST-REHEAT-9999",
+    baseUrl: "https://api.rh.example/v1",
+    modelItems: [{ model: "4C", usage: "50次" }],
+    expireLabel: "16:00到期",
+    privacy: "named",
+    alias: "原封君蛋妈",
+    honor: true,
+    comments: true,
+    screen: true,
+  });
+  const p1 = (await mom("list", { skipInventory: true })).rows.find((r) =>
+    r.title.startsWith("封君好蛋"),
+  );
+  assert.ok(p1);
+
+  await winnerB("join", { id: p1.id });
+  await admin("draw_now", { id: p1.id });
+
+  // Winner B claims plaintext, eats a little, then reheats into a normal short pool
+  const bRow1 = (await winnerB("list", { skipInventory: true })).rows.find(
+    (r) => r.id === p1.id,
+  );
+  assert.ok(bRow1.prize);
+  assert.equal((await winnerB("claim", { id: bRow1.prize })).plain, "TEST-REHEAT-9999");
+
+  const rhRes = await winnerB("reheat", {
+    id: bRow1.prize,
+    kind: "normal",
+    note: "吃了10次还剩40次",
+    anon: false,
+  });
+  assert.ok(rhRes.poolId);
+  assert.match(rhRes.msg, /原蛋妈署名保留/);
+
+  // 2) Immediately locks B out of viewing plaintext, changing feedback, or double-reheating!
+  await assert.rejects(winnerB("claim", { id: bRow1.prize }), { status: 403 });
+  await assert.rejects(
+    winnerB("feedback", { id: bRow1.prize, value: "invalid" }),
+    { status: 403 },
+  );
+  await assert.rejects(
+    winnerB("reheat", { id: bRow1.prize, kind: "flash" }),
+    { status: 409 },
+  );
+
+  // 3) Reheated pool P2 belongs to Original Mom (own=1 for mom, own=0 & myReheat=true for B)
+  const momRows = (await mom("list", { mine: true, skipInventory: true })).rows;
+  const momP2 = momRows.find((r) => r.id === rhRes.poolId);
+  assert.ok(momP2);
+  assert.equal(momP2.own, 1);
+  assert.equal(momP2.alias, "原封君蛋妈");
+  assert.equal(momP2.reheated, true);
+  assert.equal(momP2.reheatByName, "吃饱群友B");
+  assert.equal(momP2.note, "吃了10次还剩40次");
+
+  const bRows = (await winnerB("list", { mine: true, skipInventory: true })).rows;
+  const bP1After = bRows.find((r) => r.id === p1.id);
+  const bP2 = bRows.find((r) => r.id === rhRes.poolId);
+  assert.equal(bP1After.prizeReheated, true);
+  assert.ok(bP2);
+  assert.equal(bP2.own, 0);
+  assert.equal(bP2.myReheat, true);
+
+  // Neither Mom nor Reheater B can join P2
+  await assert.rejects(winnerB("join", { id: rhRes.poolId }), { status: 409 });
+
+  // 4) Honor wall does NOT inflate eggs/rounds (still 1 egg / 1 round), while public thanks on P2 credit Original Mom!
+  await interact(
+    e,
+    { uid: "300000000000000002" },
+    { member: true },
+    {
+      action: "comment",
+      id: rhRes.poolId,
+      text: "谢谢原封君蛋妈和回锅群友",
+      share: true,
+    },
+  );
+  invalidateGardenCache(e);
+  const gWall = (await garden(e)).wall.find((w) => w.alias === "原封君蛋妈");
+  assert.ok(gWall);
+  assert.equal(gWall.eggs, 1);
+  assert.equal(gWall.rounds, 1);
+  assert.equal(gWall.thanks, 1);
+
+  // 5) Winner C joins P2, wins, claims exact same key, and can anonymously reheat again; unassigned returns to Original Mom!
+  await winnerC("join", { id: rhRes.poolId });
+  await admin("draw_now", { id: rhRes.poolId });
+  const cRow2 = (await winnerC("list", { skipInventory: true })).rows.find(
+    (r) => r.id === rhRes.poolId,
+  );
+  assert.ok(cRow2.prize);
+  assert.equal(
+    (await winnerC("claim", { id: cRow2.prize })).plain,
+    "TEST-REHEAT-9999",
+  );
+
+  const rhAnon = await winnerC("reheat", {
+    id: cRow2.prize,
+    kind: "flash",
+    note: "还剩20次",
+    anon: true,
+  });
+  const bViewP3 = (await winnerB("list", { skipInventory: true })).rows.find(
+    (r) => r.id === rhAnon.poolId,
+  );
+  assert.equal(bViewP3.reheatByName, "");
+  assert.equal("reheatedBy" in bViewP3 && bViewP3.reheatedBy !== undefined, false);
+
+  // Admin pool detail still sees full lineage (origDonor + reheatedBy + fromPool) without plaintext
+  const p3Detail = await admin("admin_pool", { id: rhAnon.poolId });
+  assert.equal(p3Detail.pool.donor, "rh_mom");
+  assert.equal(p3Detail.pool.reheatedBy, "300000000000000002");
+  assert.equal(p3Detail.pool.reheaterUsername, "lucky_c");
+  assert.equal(p3Detail.pool.fromPool, rhRes.poolId);
+  assert.ok(!JSON.stringify(p3Detail).includes("TEST-REHEAT-9999"));
+
+  // Nobody joins P3 before draw -> unassigned key returns to Original Mom's inventory (0 in C's inventory)!
+  await admin("draw_now", { id: rhAnon.poolId });
+  const momInv = (await mom("list", { skipInventory: false })).inventory;
+  assert.equal(momInv.length, 1);
+  const admUserMom = await admin("admin_user", { who: "rh_mom" });
+  assert.equal(admUserMom.profile.donatedTotal, 1); // No double-count in donatedTotal!
+});

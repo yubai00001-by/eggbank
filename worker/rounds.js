@@ -284,7 +284,7 @@ export async function join(e, s, id, net, agent, local = false, answer = "") {
     q(
       `insert into tickets(pool,uid,lot,joined_at)
  select p.id,u.uid,?3,${clock} from pools p join users u on u.uid=?2 join sessions ss on ss.uid=u.uid and ss.sid=?4
- where p.id=?1 and p.donor<>u.uid and not exists(select 1 from vault where pool=p.id and donor=u.uid) and not ${clash} and p.status in ('open','scheduled') and p.closed_at is null
+ where p.id=?1 and p.donor<>u.uid and coalesce(json_extract(p.rules_json,'$.reheatedBy'),'')<>u.uid and not exists(select 1 from vault where pool=p.id and donor=u.uid) and not ${clash} and p.status in ('open','scheduled') and p.closed_at is null
  and json_extract(p.rules_json,'$.frozen') is null and p.opens_at<=${clock} and p.draw_at>${clock}
  and p.current_count<p.max_participants and ss.until>${clock} and ss.idle>${clock} and u.active=1
  and exists(select 1 from json_each(ss.access) a join json_each(?5) b on a.value=b.value)
@@ -341,6 +341,14 @@ export async function join(e, s, id, net, agent, local = false, answer = "") {
       return { msg: "已经排队，原签号不变" };
     if (await getBanInfo(e, uid))
       fail(403, "账号已被管理员限制参与，如有疑问请联系管理员");
+    if (
+      await q(
+        "select 1 from pools where id=? and json_extract(rules_json,'$.reheatedBy')=?",
+        id,
+        uid,
+      ).first()
+    )
+      fail(409, "不能报名自己放回的回锅池");
     if (
       await q(`select 1 from pools p where id=?1 and ${clash}`, id, uid).first()
     )
@@ -823,6 +831,219 @@ async function donate(e, s, b, cfg, local = false) {
     msg: baseMsg + note,
   };
 }
+
+function parseInfoModels(modelsStr) {
+  return String(modelsStr || "")
+    .split(/[,，/\n]+/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .slice(0, 6)
+    .map((part) => {
+      const m = part.match(/^(\S+)(?:\s+(.+))?$/);
+      return m
+        ? {
+            model: txt(m[1], 24),
+            usage: txt(m[2] || "", 24),
+          }
+        : null;
+    })
+    .filter((x) => x && x.model);
+}
+
+async function reheat(e, s, b, cfg) {
+  const q = sql(e),
+    uid = s.uid,
+    prizeId = txt(b.id, 100);
+  if (!prizeId) fail(400, "缺少中奖记录 ID");
+  const kind = b.kind === "normal" ? "normal" : "flash";
+  const anon = Boolean(b.anon);
+  const rawNote = txt(b.note, 120);
+
+  const v1 = await q(
+    `select v.*, p.id poolId, p.title poolTitle, p.status poolStatus, p.rules_json poolRules
+     from vault v
+     join pools p on p.id=v.pool
+     where v.id=? and v.winner=? and p.status='settled'`,
+    prizeId,
+    uid,
+  ).first();
+  requireOk(v1, "未找到可回锅的中奖记录");
+  if (v1.feedback === "invalid")
+    fail(400, "已标记失效的 Key 不能回锅");
+  if (
+    await q(
+      "select 1 from reviews where pool=? and uid=? and status in ('held','appeal')",
+      v1.poolId,
+      uid,
+    ).first()
+  )
+    fail(403, "当前奖品处于风控暂缓状态，暂不可回锅");
+  if (await q("select 1 from events where id=?", "reheat:" + v1.id).first())
+    fail(409, "这枚蛋已经回锅过了");
+
+  const origDonor = v1.donor;
+  const packed = await unwrap(e, v1);
+  const { info } = unpack(packed);
+  let srcMeta = {};
+  try {
+    srcMeta = JSON.parse(v1.poolRules || "{}");
+  } catch {}
+
+  const fromRoster = Array.isArray(srcMeta.roster)
+    ? srcMeta.roster.find((r) => r.uid === origDonor)
+    : null;
+  const isFromTea = Array.isArray(srcMeta.roster);
+
+  const parsedFromInfo = parseInfoModels(info?.models);
+  const modelItems =
+    isFromTea && parsedFromInfo.length
+      ? parsedFromInfo
+      : Array.isArray(srcMeta.modelItems) && srcMeta.modelItems.length
+        ? srcMeta.modelItems
+        : parsedFromInfo;
+  const expireLabel =
+    (isFromTea && txt(info?.validity, 32)) ||
+    txt(srcMeta.expireLabel, 32) ||
+    txt(info?.validity, 32) ||
+    "";
+
+  const baseTitle =
+    srcMeta.baseTitle &&
+    !["茶叶蛋共享池", "闪电池", "常规池"].includes(srcMeta.baseTitle)
+      ? txt(srcMeta.baseTitle, 30)
+      : kind === "flash"
+        ? "闪电池"
+        : "常规池";
+  const itemSummary = modelItems
+    .map((x) => (x.usage ? x.model + " " + x.usage : x.model))
+    .join(" / ");
+  const title = txt(
+    [baseTitle, itemSummary, expireLabel].filter(Boolean).join(" · ") ||
+      baseTitle,
+    130,
+  );
+
+  let reheatByName = "";
+  if (!anon) {
+    const idRaw = await q(
+      "select detail from events where id='identity:'||?",
+      uid,
+    ).first("detail");
+    let rawName = "";
+    if (idRaw) {
+      try {
+        rawName = JSON.parse(idRaw)?.name || "";
+      } catch {}
+    }
+    reheatByName = cleanPresetVar(rawName, "社区成员").slice(0, 24);
+  }
+  const reheatNote =
+    rawNote || (!v1.first_view ? "未拆封直接回锅" : "吃不完放回锅里");
+
+  const minutes = kind === "flash" ? cfg.flashMin : cfg.normalMin;
+  const mult = Math.max(1, Math.min(20, cfg.shortMult || 5));
+  const nowMs = Date.now();
+  const start = nowMs;
+  const end = start + minutes * 60000;
+  const newPoolId = nonce();
+  const newAsset = await wrap(
+    e,
+    "rh_" + nonce(),
+    origDonor,
+    packed,
+    "reheat:" + v1.id + ":" + nonce(8),
+  );
+
+  const meta = {
+    baseTitle,
+    modelItems,
+    expireLabel,
+    shares: 1,
+    rawKeyCount: 1,
+    named: isFromTea ? false : Boolean(srcMeta.named),
+    honor: isFromTea ? false : Boolean(srcMeta.honor),
+    avatar: isFromTea ? null : srcMeta.avatar || null,
+    note: reheatNote,
+    alias: isFromTea
+      ? fromRoster?.alias || "暖心蛋妈妈"
+      : srcMeta.alias || "暖心蛋妈妈",
+    question: "",
+    comments: isFromTea ? true : srcMeta.comments !== false,
+    screen: isFromTea
+      ? true
+      : Boolean(srcMeta.screen) && srcMeta.comments !== false,
+    ...(srcMeta.expiry && srcMeta.expiry > end
+      ? { expiry: srcMeta.expiry }
+      : {}),
+    units: mult + " 倍",
+    kind,
+    reheated: true,
+    reheatCount: (Number(srcMeta.reheatCount) || 0) + 1,
+    fromPool: v1.poolId,
+    fromAsset: v1.id,
+    reheatedBy: uid,
+    reheatAnon: anon,
+    reheatByName,
+  };
+
+  await commit(
+    e,
+    [
+      q(
+        `insert into events(id,actor,kind,target,detail,at)
+         select ?,?,'reheat',?,?,${clock}
+         where exists(select 1 from vault where id=? and winner=? and coalesce(feedback,'')<>'invalid')
+           and not exists(select 1 from reviews where pool=? and uid=? and status in ('held','appeal'))`,
+        "reheat:" + v1.id,
+        uid,
+        v1.poolId,
+        JSON.stringify({
+          toPool: newPoolId,
+          fromPool: v1.poolId,
+          origDonor,
+          note: reheatNote,
+          anon,
+        }),
+        v1.id,
+        uid,
+        v1.poolId,
+        uid,
+      ),
+      q(guard("changes()=1")),
+      q(
+        `insert into pools(id,donor,title,status,opens_at,draw_at,key_count,max_participants,full_action,duration_preset,rules_json)
+         values(?,?,?,'scheduled',?,?,1,?,?,?,?)`,
+        newPoolId,
+        origDonor,
+        title,
+        start,
+        end,
+        Math.min(5000, mult),
+        cfg.shortFullAction,
+        kind,
+        JSON.stringify(meta),
+      ),
+      q(
+        `insert into vault(id,donor,fingerprint,ciphertext,iv,key_version,pool,slot)
+         values(?,?,?,?,?,?,?,1)`,
+        newAsset.id,
+        origDonor,
+        newAsset.fingerprint,
+        newAsset.ciphertext,
+        newAsset.iv,
+        newAsset.key_version,
+        newPoolId,
+      ),
+      q(guard("(select count(*) from vault where pool=?)=1"), newPoolId),
+    ],
+    "这枚蛋已经回锅或状态已变化，请刷新核对",
+  );
+
+  return {
+    poolId: newPoolId,
+    msg: `已作为${kind === "flash" ? "闪电池" : "常规池"}回锅放出，原蛋妈署名保留`,
+  };
+}
 const READ_ONLY_BUSINESS = new Set([
   "list",
   "answers",
@@ -961,10 +1182,11 @@ async function businessInner(e, s, p, b, local, r) {
  exists(select 1 from tickets where pool=p.id and uid=?1) joined,
  (select id from vault where pool=p.id and winner=?1) prize,
  (select first_view is not null from vault where pool=p.id and winner=?1) claimed,
+ (select exists(select 1 from events where id='reheat:'||v.id) from vault v where v.pool=p.id and v.winner=?1) prizeReheated,
  (select feedback from vault where pool=p.id and winner=?1) feedback,
  (select status from reviews where pool=p.id and uid=?1) review
  from pools p where json_extract(rules_json,'$.merged') is null and ((status<>'review' and (coalesce(json_extract(rules_json,'$.hideUntilOpen'),0)=0 or opens_at<=${clock})) or donor=?1 or ?2)
- and (?3='all' or (?3='mine' and (donor=?1 or exists(select 1 from json_each(p.rules_json,'$.roster') where value->>'$.uid'=?1) or exists(select 1 from tickets where pool=p.id and uid=?1))) or (?3='claim' and exists(select 1 from vault where pool=p.id and winner=?1)))
+ and (?3='all' or (?3='mine' and (donor=?1 or coalesce(json_extract(p.rules_json,'$.reheatedBy'),'')=?1 or exists(select 1 from json_each(p.rules_json,'$.roster') where value->>'$.uid'=?1) or exists(select 1 from tickets where pool=p.id and uid=?1))) or (?3='claim' and exists(select 1 from vault where pool=p.id and winner=?1)))
  order by case when status in ('open','scheduled') and opens_at<=${clock} then 0 when status in ('open','scheduled','paused','closed') then 1 when status='review' then 2 else 3 end, case when status in ('open','scheduled') and opens_at>${clock} then opens_at when status in ('open','scheduled','paused','closed') then draw_at else -coalesce(closed_at,draw_at) end limit 50 offset ?4`,
       uid,
       +staff,
@@ -1040,9 +1262,11 @@ async function businessInner(e, s, p, b, local, r) {
     if (settledIds.length > 0) {
       const winRows = (
         await q(
-          `select v.pool, v.slot, v.winner, v.donor, v.first_view, v.feedback, ev.detail identity
+          `select v.pool, v.slot, v.winner, v.donor, v.first_view, v.feedback,
+             ev.detail identity, (evR.id is not null) reheated
            from vault v
            left join events ev on ev.id='identity:'||v.winner
+           left join events evR on evR.id='reheat:'||v.id
            where v.pool in (select value from json_each(?1)) and v.winner is not null
            order by v.pool, v.slot`,
           JSON.stringify(settledIds),
@@ -1099,6 +1323,7 @@ async function businessInner(e, s, p, b, local, r) {
             ...(isOwn || staff
               ? {
                   claimed: Boolean(w.first_view),
+                  reheated: Boolean(w.reheated),
                   feedback: w.feedback || null,
                   myEgg: w.donor === uid,
                 }
@@ -1111,11 +1336,16 @@ async function businessInner(e, s, p, b, local, r) {
               : {}),
           };
         });
+        const myReheat = Boolean(parsed.reheatedBy && parsed.reheatedBy === uid);
         return {
           ...x,
+          prizeReheated: Boolean(x.prizeReheated),
+          ...(myReheat ? { myReheat: true } : {}),
           ...(staff ? { authorName, authorUsername, authorNick } : {}),
           ...(x.status === "settled" && !p.claimOnly ? { winners } : {}),
           ...parsed,
+          reheatedBy: staff ? parsed.reheatedBy : undefined,
+          fromAsset: staff ? parsed.fromAsset : undefined,
           roster: staff ? parsed.roster : undefined,
         };
       }),
@@ -1351,6 +1581,14 @@ async function businessInner(e, s, p, b, local, r) {
     )
       fail(400, "库存格式错误");
     return donate(e, s, b, cfg, local);
+  } else if (action === "reheat") {
+    requireOk(
+      !p.claimOnly && (p.member || p.donor || p.admin),
+      "请先取得社区身份",
+    );
+    if (await getBanInfo(e, uid))
+      fail(403, "账号已被管理员限制参与，如有疑问请联系管理员");
+    return reheat(e, s, b, cfg);
   } else if (action === "join") {
     requireOk(p.member, "需持有能工智人身份组");
     const ip = r.headers.get("cf-connecting-ip") || uid;
@@ -1399,9 +1637,11 @@ async function businessInner(e, s, p, b, local, r) {
       uid,
     ).first();
     requireOk(a, "无领取权限");
+    if (await q("select 1 from events where id=?", "reheat:" + a.id).first())
+      fail(403, "这枚蛋已回锅放回奖池，无法再次查看");
     const plain = await unwrap(e, a);
     const result = await q(
-      `update vault set first_view=coalesce(first_view,${clock}) where id=? and winner=? and exists(select 1 from sessions where sid=? and until>${clock} and idle>${clock}) and not exists(select 1 from reviews where pool=vault.pool and uid=vault.winner and status in ('held','appeal'))`,
+      `update vault set first_view=coalesce(first_view,${clock}) where id=? and winner=? and exists(select 1 from sessions where sid=? and until>${clock} and idle>${clock}) and not exists(select 1 from reviews where pool=vault.pool and uid=vault.winner and status in ('held','appeal')) and not exists(select 1 from events where id='reheat:'||vault.id)`,
       id,
       uid,
       s.sid,
@@ -1413,7 +1653,7 @@ async function businessInner(e, s, p, b, local, r) {
     requireOk(
       (
         await q(
-          "update vault set feedback=? where id=? and winner=? and first_view is not null",
+          "update vault set feedback=? where id=? and winner=? and first_view is not null and not exists(select 1 from events ev where ev.id='reheat:'||vault.id)",
           b.value,
           id,
           uid,

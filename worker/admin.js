@@ -253,7 +253,7 @@ export async function adminData(e, b) {
     e.DB.prepare(
       `with donor_agg as (
         select donor uid,
-          count(*) donatedKeys,
+          sum(case when id not like 'rh_%' then 1 else 0 end) donatedKeys,
           sum(case when pool is null then 1 else 0 end) inventoryCount
         from vault
         group by donor
@@ -523,8 +523,10 @@ export async function adminLedger(e, b) {
     e.DB.prepare(
       `select v.id, v.donor, v.ciphertext, v.iv, v.key_version, v.pool, v.slot, v.winner, v.first_view, v.feedback,
         p.title poolTitle, p.status poolStatus, p.closed_at, p.draw_at,
+        coalesce(json_extract(p.rules_json,'$.reheated'),0) poolReheated,
         r.status reviewStatus, r.reason reviewReason,
         evD.detail donorIdentity, evW.detail winnerIdentity,
+        (select detail from events where id='reheat:'||v.id) reheatDetail,
         exists(select 1 from wins w where w.pool=v.pool and w.uid=v.winner) winActive
        ${baseFrom} ${where}
        order by coalesce(v.first_view, p.closed_at, p.draw_at, 0) desc, v.rowid desc
@@ -564,6 +566,11 @@ export async function adminLedger(e, b) {
         closedAt: row.closed_at || null,
         drawAt: row.draw_at || null,
         winActive: !!row.winActive,
+        reheated: Boolean(row.reheatDetail),
+        reheatToPool: row.reheatDetail
+          ? parseJson(row.reheatDetail, {}).toPool || null
+          : null,
+        isReheatPool: Boolean(row.poolReheated),
         ...desc,
       };
     }),
@@ -603,6 +610,7 @@ export async function adminPool(e, id) {
         .all(),
       e.DB.prepare(
         `select v.*, r.status reviewStatus, r.reason reviewReason,
+          (select detail from events where id='reheat:'||v.id) reheatDetail,
           exists(select 1 from wins w where w.pool=v.pool and w.uid=v.winner) winActive
          from vault v
          left join reviews r on r.pool=v.pool and r.uid=v.winner
@@ -640,6 +648,7 @@ export async function adminPool(e, id) {
   }
 
   const allUids = [pool.donor];
+  if (meta.reheatedBy) allUids.push(meta.reheatedBy);
   if (Array.isArray(meta.roster)) {
     for (const r of meta.roster) allUids.push(r.uid);
   }
@@ -711,10 +720,16 @@ export async function adminPool(e, id) {
         review: v.reviewStatus || null,
         reviewReason: v.reviewReason || "",
         winActive: !!v.winActive,
+        reheated: Boolean(v.reheatDetail),
+        reheatToPool: v.reheatDetail
+          ? parseJson(v.reheatDetail, {}).toPool || null
+          : null,
         ...desc,
       };
     }),
   );
+
+  const reheaterInfo = meta.reheatedBy ? whoOf(idMap, meta.reheatedBy) : null;
 
   return {
     pool: {
@@ -723,6 +738,13 @@ export async function adminPool(e, id) {
       donorName: donorInfo.name,
       donorUsername: donorInfo.username,
       donorAvatar: donorInfo.avatar,
+      ...(reheaterInfo
+        ? {
+            reheaterName: reheaterInfo.name,
+            reheaterUsername: reheaterInfo.username,
+            reheaterAvatar: reheaterInfo.avatar,
+          }
+        : {}),
       title: pool.title,
       status: pool.status,
       opens_at: pool.opens_at,
@@ -1086,7 +1108,7 @@ export async function adminUser(e, cfg, b) {
       e.DB.prepare(
         `select
           (select count(*) from vault where winner=?1) winsTotal,
-          (select count(*) from vault where donor=?1) donatedTotal,
+          (select count(*) from vault where donor=?1 and id not like 'rh_%') donatedTotal,
           (select count(*) from vault where donor=?1 and pool is null) invTotal`,
       )
         .bind(who)

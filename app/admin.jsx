@@ -9,6 +9,7 @@ const EVENT_LABELS = {
   approve: "手动放出",
   schedule: "定时排期",
   unschedule: "取消定时",
+  reheat: "回锅放回",
   withdraw: "撤回场次",
   delete: "删除场次",
   delete_inventory: "清理库存",
@@ -543,6 +544,9 @@ export function AdminLedger({
                   ) : (
                     <span className="chip badge-done">个人未发库存</span>
                   )}
+                  {x.isReheatPool && (
+                    <span className="chip badge-wait">回锅池</span>
+                  )}
                   <code>{x.masked}</code>
                   {x.models && <span className="chip badge-done">{x.models}</span>}
                 </div>
@@ -570,6 +574,18 @@ export function AdminLedger({
                       {x.feedback === "ok" ? "可用" : "失效"}
                     </span>
                   )}
+                  {x.reheated &&
+                    (x.reheatToPool ? (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => onOpenPool?.(x.reheatToPool)}
+                      >
+                        已回锅 →
+                      </button>
+                    ) : (
+                      <span className="chip badge-wait">已回锅</span>
+                    ))}
                   {x.review && (
                     <span className="chip badge-err">
                       {REVIEW_LABELS[x.review] || x.review}

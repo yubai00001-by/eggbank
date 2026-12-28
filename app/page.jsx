@@ -1348,6 +1348,15 @@ export default function Page() {
     setModal({ kind: "schedule", ...opts });
   }, []);
 
+  const askReheat = useCallback((opts) => {
+    setModal({
+      kind: "reheat",
+      title: "回锅放回奖池",
+      message: "原蛋妈署名保持不变；放回后你将无法再次查看这枚 Key。",
+      ...opts,
+    });
+  }, []);
+
   const load = useCallback(
     async (
       user = me,
@@ -1963,6 +1972,7 @@ export default function Page() {
         (x) =>
           x.prize &&
           !x.claimed &&
+          !x.prizeReheated &&
           !["held", "appeal"].includes(x.review),
       ),
     [data.rows],
@@ -2373,9 +2383,14 @@ export default function Page() {
                         expireLabel={x.expireLabel}
                       />
                     </b>
-                    <span className={"chip " + (x.done ? "badge-done" : "badge-open")}>
-                      {x.done ? "已开奖" : "进行中"}
-                    </span>
+                    <div className="tag-row">
+                      {Boolean(x.reheated) && (
+                        <span className="chip badge-wait">回锅蛋</span>
+                      )}
+                      <span className={"chip " + (x.done ? "badge-done" : "badge-open")}>
+                        {x.done ? "已开奖" : "进行中"}
+                      </span>
+                    </div>
                   </div>
                   <p>
                     {x.shares > 1 && x.rawKeyCount > 0
@@ -3188,6 +3203,9 @@ export default function Page() {
                         <span className={"chip " + meta.badge}>
                           {POOL_KINDS[x.kind]} · {state}
                         </span>
+                        {Boolean(x.reheated) && (
+                          <span className="chip badge-wait">回锅蛋</span>
+                        )}
                         {admin && tab === "后台" && x.author && (
                           <button
                             type="button"
@@ -3231,7 +3249,20 @@ export default function Page() {
                         expireLabel={x.expireLabel}
                       />
                     </h2>
-                    {x.note && <p style={{ fontSize: 14.5 }}>{x.note}</p>}
+                    {x.reheated ? (
+                      <p style={{ fontSize: 14.5 }}>
+                        {x.note || "吃不完放回锅里"}{" "}
+                        <small className="muted">
+                          （
+                          {x.reheatByName
+                            ? `由 ${x.reheatByName} 回锅`
+                            : "群友回锅"}
+                          ）
+                        </small>
+                      </p>
+                    ) : (
+                      x.note && <p style={{ fontSize: 14.5 }}>{x.note}</p>
+                    )}
                     {pending && x.autoTeaNote && (
                       <small className="err-text" style={{ display: "block", marginBottom: 4 }}>
                         定时未能自动合入：{x.autoTeaNote}
@@ -3259,9 +3290,11 @@ export default function Page() {
                         {fmtTime(x.closed_at || x.draw_at)} 已开奖
                         {x.own
                           ? " · 我的投蛋"
-                          : x.joined
-                            ? " · 本轮未中"
-                            : ""}
+                          : x.myReheat
+                            ? " · 我放回的回锅蛋"
+                            : x.joined
+                              ? " · 本轮未中"
+                              : ""}
                       </small>
                     ) : (
                       <>
@@ -3330,6 +3363,7 @@ export default function Page() {
 
                     {state === "可报名" &&
                       !x.own &&
+                      !x.myReheat &&
                       !x.joined &&
                       !!x.conflict && (
                         <small className="muted" style={{ display: "block", marginTop: 6 }}>
@@ -3342,6 +3376,7 @@ export default function Page() {
                         <div className="card-actions-left">
                           {state === "可报名" &&
                             !x.own &&
+                            !x.myReheat &&
                             !x.joined &&
                             !x.conflict && (
                               <button
@@ -3386,21 +3421,26 @@ export default function Page() {
                               </button>
                             )}
 
-                          {Boolean(x.own || x.joined) && !compactSettled && (
-                            <>
-                              <b>
-                                {x.own
-                                  ? "我的投蛋"
-                                  : x.prize
-                                    ? x.claimed
-                                      ? "🎉 已中奖（已领）"
-                                      : "🎉 恭喜中奖"
-                                    : settled
-                                      ? "本轮未中"
-                                      : x.status === "withdrawn"
-                                        ? "场次已撤回"
-                                        : "✓ 已入队"}
-                              </b>
+                          {Boolean(x.own || x.myReheat || x.joined) &&
+                            !compactSettled && (
+                              <>
+                                <b>
+                                  {x.own
+                                    ? "我的投蛋"
+                                    : x.myReheat
+                                      ? "我放回的回锅蛋"
+                                      : x.prize
+                                        ? x.prizeReheated
+                                          ? "已回锅放回"
+                                          : x.claimed
+                                            ? "🎉 已中奖（已领）"
+                                            : "🎉 恭喜中奖"
+                                        : settled
+                                          ? "本轮未中"
+                                          : x.status === "withdrawn"
+                                            ? "场次已撤回"
+                                            : "✓ 已入队"}
+                                </b>
                               {canLeave && (
                                 <button
                                   type="button"
@@ -3426,7 +3466,9 @@ export default function Page() {
                           )}
 
                           {Boolean(x.prize) &&
-                            (["held", "appeal"].includes(x.review) ? (
+                            (x.prizeReheated ? null : ["held", "appeal"].includes(
+                                x.review,
+                              ) ? (
                               <button
                                 type="button"
                                 className="btn-sm"
@@ -3491,6 +3533,30 @@ export default function Page() {
                                       </button>
                                     ))}
                                   </div>
+                                )}
+                                {x.feedback !== "invalid" && (
+                                  <button
+                                    type="button"
+                                    className="lite btn-sm"
+                                    disabled={pendingKey === "reheat:" + x.prize}
+                                    onClick={() =>
+                                      askReheat({
+                                        claimed: Boolean(x.claimed),
+                                        flashMin: rules.flashMin,
+                                        normalMin: rules.normalMin,
+                                        onConfirm: (payload) =>
+                                          run(
+                                            "reheat",
+                                            { id: x.prize, ...payload },
+                                            "reheat:" + x.prize,
+                                          ),
+                                      })
+                                    }
+                                  >
+                                    {pendingKey === "reheat:" + x.prize
+                                      ? "回锅中…"
+                                      : "回锅"}
+                                  </button>
                                 )}
                               </>
                             ))}

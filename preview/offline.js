@@ -211,7 +211,12 @@ function settle() {
     inventory.push(
       ...x.codes
         .slice(j)
-        .map((code, i) => ({ donor: x.owners[j + i], id: "i" + ++id, code })),
+        .map((code, i) => ({
+          donor: x.owners[j + i],
+          id: "i" + ++id,
+          code,
+          reheated: Boolean(x.reheated),
+        })),
     );
   }
   for (const x of [...rounds]) {
@@ -310,13 +315,19 @@ function garden() {
       return { title: x.title, text: m.body, alias: x.honor ? x.alias : "" };
     });
   const wall = live
-    .filter((x) => x.honor)
+    .filter((x) => x.honor && !x.reheated)
     .map((x) => ({
       alias: x.alias,
       eggs: x.key_count,
       rounds: 1,
-      thanks: threads.filter((m) => m.pool === x.id && m.share && x.screen)
-        .length,
+      thanks: threads.filter(
+        (m) =>
+          (m.pool === x.id ||
+            live.some(
+              (rx) => rx.id === m.pool && rx.reheated && rx.fromPool === x.id && rx.screen,
+            )) &&
+          m.share,
+      ).length,
     }));
   const {
     preset_copy_enabled,
@@ -340,6 +351,7 @@ function garden() {
       modelItems: x.modelItems,
       expireLabel: x.expireLabel,
       kind: x.kind,
+      reheated: Boolean(x.reheated),
       shares: x.shares,
       rawKeyCount: x.rawKeyCount,
       total: Object.keys(x.tickets).length,
@@ -790,12 +802,16 @@ export async function simulate(path, b = {}) {
               (!y.hideUntilOpen || y.opens_at <= now())) ||
               manager() ||
               owns(y)) &&
-            (!b.mine || owns(y) || who in y.tickets),
+            (!b.mine ||
+              owns(y) ||
+              y.reheatedBy === who ||
+              who in y.tickets),
         )
         .slice(b.page * 50, b.page * 50 + 50)
         .map((y) => {
           const isOwn = owns(y);
           const isStaff = manager();
+          const reheatedMap = y.reheatedMap || {};
           const winners =
             y.status === "settled"
               ? (y.awarded || []).map((a) => {
@@ -808,6 +824,7 @@ export async function simulate(path, b = {}) {
                     ...(isOwn || isStaff
                       ? {
                           claimed: !!y.seen[a.winner],
+                          reheated: !!reheatedMap[a.winner],
                           feedback: y.feedbacks[a.winner] || null,
                           myEgg: a.donor === who,
                         }
@@ -821,13 +838,17 @@ export async function simulate(path, b = {}) {
                   };
                 })
               : undefined;
+          const myReheat = Boolean(y.reheatedBy && y.reheatedBy === who);
           return {
             ...Object.fromEntries(
               Object.entries(y).filter(
-                ([k]) => !["codes", "winners", "awarded"].includes(k),
+                ([k]) =>
+                  !["codes", "winners", "awarded", "reheatedMap"].includes(k),
               ),
             ),
             ...(winners !== undefined ? { winners } : {}),
+            reheatedBy: isStaff ? y.reheatedBy : undefined,
+            ...(myReheat ? { myReheat: true } : {}),
             own: isOwn,
             author: isStaff ? y.author : undefined,
             authorName: isStaff ? demoProfile(y.author).name : undefined,
@@ -837,6 +858,7 @@ export async function simulate(path, b = {}) {
             joined: who in y.tickets,
             prize: y.winners[who] ? y.id : null,
             claimed: !!y.seen[who],
+            prizeReheated: !!reheatedMap[who],
             feedback: y.feedbacks[who],
             review: findReview(y.id, who)?.status || null,
             current_count: Object.keys(y.tickets).length,
@@ -863,8 +885,10 @@ export async function simulate(path, b = {}) {
           winsTotal: rounds.filter((r) => r.winners[u]).length,
           winsToday: history(u, now()).today,
           donatedKeys:
-            inventory.filter((v) => v.donor === u).length +
-            rounds.reduce((n, r) => n + r.owners.filter((o) => o === u).length, 0),
+            inventory.filter((v) => v.donor === u && !v.reheated).length +
+            rounds
+              .filter((r) => !r.reheated)
+              .reduce((n, r) => n + r.owners.filter((o) => o === u).length, 0),
           inventoryCount: inventory.filter((v) => v.donor === u).length,
           flagged: reviews.some((rv) => rv.uid === u && rv.status !== "released"),
           createdAt: now(),
@@ -982,6 +1006,9 @@ export async function simulate(path, b = {}) {
             closedAt: r.closed_at || null,
             drawAt: r.draw_at || null,
             winActive: !clearedWins.has(r.id + ":" + a.winner),
+            reheated: Boolean(r.reheatedMap?.[a.winner]),
+            reheatToPool: r.reheatedTo?.[a.winner] || null,
+            isReheatPool: Boolean(r.reheated),
             ...describeCode(a.code),
           });
         }
@@ -1008,6 +1035,9 @@ export async function simulate(path, b = {}) {
             closedAt: null,
             drawAt: r.draw_at || null,
             winActive: false,
+            reheated: false,
+            reheatToPool: null,
+            isReheatPool: Boolean(r.reheated),
             ...describeCode(code),
           });
         });
@@ -1116,6 +1146,13 @@ export async function simulate(path, b = {}) {
         donorName: demoProfile(x.author).name,
         donorUsername: demoProfile(x.author).username,
         donorAvatar: null,
+        ...(x.reheatedBy
+          ? {
+              reheaterName: demoProfile(x.reheatedBy).name,
+              reheaterUsername: demoProfile(x.reheatedBy).username,
+              reheaterAvatar: null,
+            }
+          : {}),
         current_count: Object.keys(x.tickets).length,
         roster,
         canKick:
@@ -1272,8 +1309,10 @@ export async function simulate(path, b = {}) {
         cooldownEnd,
         inCooldown: cooldownEnd > now(),
         donatedTotal:
-          inventory.filter((v) => v.donor === u).length +
-          rounds.reduce((n, r) => n + r.owners.filter((o) => o === u).length, 0),
+          inventory.filter((v) => v.donor === u && !v.reheated).length +
+          rounds
+            .filter((r) => !r.reheated)
+            .reduce((n, r) => n + r.owners.filter((o) => o === u).length, 0),
         inventoryCount: inventory.filter((v) => v.donor === u).length,
       },
       participations: rounds
@@ -1817,8 +1856,106 @@ export async function simulate(path, b = {}) {
             : "已存入鸡蛋留存处，可随时放出或设定时",
     );
   }
+  if (act === "reheat") {
+    if (!who) fail("请先切换身份");
+    if (bans[who]) fail("账号已被管理员限制参与，如有疑问请联系管理员");
+    if (!x || x.status !== "settled" || !x.winners[who])
+      fail("未找到可回锅的中奖记录");
+    if (x.feedbacks[who] === "invalid") fail("已标记失效的 Key 不能回锅");
+    const rv = findReview(x.id, who);
+    if (rv && ["held", "appeal"].includes(rv.status))
+      fail("当前奖品处于风控暂缓状态，暂不可回锅");
+    x.reheatedMap ??= {};
+    x.reheatedTo ??= {};
+    if (x.reheatedMap[who]) fail("这枚蛋已经回锅过了");
+    const awardedEntry = (x.awarded || []).find((a) => a.winner === who);
+    const origDonor = awardedEntry?.donor || x.author;
+    const code = awardedEntry?.code || x.winners[who];
+    const kind = b.kind === "normal" ? "normal" : "flash";
+    const rCfg = getRules();
+    const dur = (kind === "flash" ? rCfg.flashMin : rCfg.normalMin) * 60000;
+    const start = now();
+    const isFromTea = x.kind === "tea";
+    const baseTitle =
+      x.baseTitle &&
+      !["茶叶蛋共享池", "闪电池", "常规池"].includes(x.baseTitle)
+        ? x.baseTitle
+        : kind === "flash"
+          ? "闪电池"
+          : "常规池";
+    const modelItems = Array.isArray(x.modelItems) ? x.modelItems : [];
+    const expireLabel = x.expireLabel || "";
+    const itemSummary = modelItems
+      .map((m) => (m.usage ? m.model + " " + m.usage : m.model))
+      .join(" / ");
+    const title = [baseTitle, itemSummary, expireLabel]
+      .filter(Boolean)
+      .join(" · ")
+      .slice(0, 130);
+    const anon = Boolean(b.anon);
+    const reheatByName = anon ? "" : demoProfile(who).name;
+    const reheatNote =
+      String(b.note || "").trim().slice(0, 120) ||
+      (!x.seen[who] ? "未拆封直接回锅" : "吃不完放回锅里");
+    const donorIdx = x.owners.indexOf(origDonor);
+    const origAlias =
+      isFromTea && donorIdx >= 0
+        ? x.names[donorIdx] || "暖心蛋妈妈"
+        : x.alias || "暖心蛋妈妈";
+    const newId = "r" + ++id;
+    x.reheatedMap[who] = true;
+    x.reheatedTo[who] = newId;
+    rounds.unshift({
+      id: newId,
+      author: origDonor,
+      title,
+      baseTitle,
+      modelItems,
+      expireLabel,
+      shares: 1,
+      rawKeyCount: 1,
+      kind,
+      duration_preset: kind,
+      codes: [code],
+      owners: [origDonor],
+      names: [origAlias],
+      key_count: 1,
+      full_action: rCfg.shortFullAction,
+      max_participants: rCfg.shortMult,
+      units: rCfg.shortMult + " 倍",
+      status: "scheduled",
+      opens_at: start,
+      draw_at: start + dur,
+      tickets: {},
+      ticketAt: {},
+      answers: {},
+      winners: {},
+      awarded: [],
+      unassignedCount: 0,
+      feedbacks: {},
+      seen: {},
+      note: reheatNote,
+      question: "",
+      alias: origAlias,
+      comments: isFromTea ? true : !!x.comments,
+      screen: isFromTea ? true : !!x.screen,
+      named: isFromTea ? false : !!x.named,
+      honor: isFromTea ? false : !!x.honor,
+      reheated: true,
+      reheatCount: (Number(x.reheatCount) || 0) + 1,
+      fromPool: x.id,
+      reheatedBy: who,
+      reheatAnon: anon,
+      reheatByName,
+    });
+    logAudit("reheat", x.id, newId);
+    return ok(
+      `已作为${kind === "flash" ? "闪电池" : "常规池"}回锅放出，原蛋妈署名保留`,
+    );
+  }
   if (act === "join") {
     if (bans[who]) fail("账号已被管理员限制参与，如有疑问请联系管理员");
+    if (x?.reheatedBy === who) fail("不能报名自己放回的回锅池");
     if (clash(x)) fail("本轮长短池互斥");
     if (
       !rights().member ||
@@ -1858,6 +1995,7 @@ export async function simulate(path, b = {}) {
     return ok("已取消报名，名额已释放");
   }
   if (act === "claim" && x.winners[who]) {
+    if (x.reheatedMap?.[who]) fail("这枚蛋已回锅放回奖池，无法再次查看");
     const rv = findReview(x.id, who);
     if (rv && ["held", "appeal"].includes(rv.status))
       fail("领取暂缓，可申请复核");
@@ -1865,7 +2003,7 @@ export async function simulate(path, b = {}) {
     return { ...unpack(x.winners[who]), msg: "演示码仅在当前页面有效" };
   }
   if (act === "feedback") {
-    if (!x.seen[who]) fail("请先领取");
+    if (!x.seen[who] || x.reheatedMap?.[who]) fail("请先领取或该奖品已回锅");
     x.feedbacks[who] = b.value;
   } else if (act === "comment") {
     if (bans[who]) fail("账号已被管理员限制参与，如有疑问请联系管理员");

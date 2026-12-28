@@ -404,6 +404,7 @@ function PoolInspector({
   pendingKey,
   askConfirm,
   askInput,
+  onOpenPool,
   onOpenUser,
   onMutated,
 }) {
@@ -510,6 +511,7 @@ function PoolInspector({
               {POOL_KIND_LABELS[pool.kind] || pool.duration_preset} ·{" "}
               {POOL_STATUS_LABELS[pool.status] || pool.status}
             </span>{" "}
+            {pool.reheated && <span className="chip badge-wait">回锅池</span>}{" "}
             {pool.frozen && <span className="chip badge-err">已冻结</span>}
           </div>
           <small>ID: {pool.id}</small>
@@ -527,6 +529,40 @@ function PoolInspector({
           </button>
           <small>· 前台显示：{pool.alias}</small>
         </div>
+        {pool.reheated && (
+          <div className="tag-row" style={{ marginTop: 4 }}>
+            <small>回锅经手人：</small>
+            {pool.reheatedBy ? (
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => onOpenUser(pool.reheatedBy)}
+              >
+                <Avatar src={pool.reheaterAvatar} uid={pool.reheatedBy} size={16} />
+                {fmtUserLabel(
+                  pool.reheaterName,
+                  pool.reheaterUsername,
+                  pool.reheatedBy,
+                )}{" "}
+                ({pool.reheatedBy})
+              </button>
+            ) : (
+              <small>-</small>
+            )}
+            <small>
+              · 前台：{pool.reheatAnon ? "匿名" : pool.reheatByName || "成员"}
+            </small>
+            {pool.fromPool && onOpenPool && (
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => onOpenPool(pool.fromPool)}
+              >
+                查看原场次 →
+              </button>
+            )}
+          </div>
+        )}
         {Array.isArray(pool.roster) && pool.roster.length > 0 && (
           <div className="tag-row" style={{ marginTop: 4 }}>
             <small>共享池明细：</small>
@@ -759,6 +795,18 @@ function PoolInspector({
                             {v.feedback === "ok" ? "反馈可用" : "反馈失效"}
                           </span>
                         )}
+                        {v.reheated &&
+                          (v.reheatToPool && onOpenPool ? (
+                            <button
+                              type="button"
+                              className="link-btn"
+                              onClick={() => onOpenPool(v.reheatToPool)}
+                            >
+                              已回锅 →
+                            </button>
+                          ) : (
+                            <span className="chip badge-wait">已回锅</span>
+                          ))}
                         {v.review && (
                           <span className="chip badge-err">
                             {REVIEW_LABELS[v.review] || v.review}
@@ -1689,6 +1737,7 @@ export function AdminInspectorModal({
             pendingKey={pendingKey}
             askConfirm={askConfirm}
             askInput={askInput}
+            onOpenPool={onOpenPool}
             onOpenUser={onOpenUser}
             onMutated={onMutated}
           />

@@ -119,6 +119,8 @@ function quickScheduleDt(preset) {
 export function ActionModal({ modal, onClose }) {
   const [val, setVal] = useState("");
   const [hidePreview, setHidePreview] = useState(false);
+  const [reheatKind, setReheatKind] = useState("flash");
+  const [reheatAnon, setReheatAnon] = useState(false);
   const [schedErr, setSchedErr] = useState("");
   const [copied, setCopied] = useState(false);
   const inputRef = useRef(null);
@@ -135,6 +137,10 @@ export function ActionModal({ modal, onClose }) {
       );
       setHidePreview(Boolean(modal.defaultHide));
       setSchedErr("");
+    } else if (modal.kind === "reheat") {
+      setReheatKind("flash");
+      setReheatAnon(false);
+      setVal(modal.claimed ? "" : "一口没动，直接回锅");
     } else {
       setVal(modal.defaultValue ?? "");
     }
@@ -313,6 +319,77 @@ export function ActionModal({ modal, onClose }) {
               </button>
               <button type="submit" className="on">
                 {modal.confirmLabel || "确认定时"}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {modal.kind === "reheat" && (
+          <form
+            onSubmit={(ev) => {
+              ev.preventDefault();
+              const cb = modal.onConfirm;
+              close();
+              cb?.({
+                kind: reheatKind,
+                note: typeof val === "string" ? val.trim() : "",
+                anon: reheatAnon,
+              });
+            }}
+          >
+            <div className="filters" style={{ marginTop: 8 }}>
+              {[
+                ["flash", `闪电池（${modal.flashMin || 1} 分钟）`],
+                ["normal", `常规池（${modal.normalMin || 3} 分钟）`],
+              ].map(([k, label]) => (
+                <button
+                  type="button"
+                  key={k}
+                  className={reheatKind === k ? "on" : "lite"}
+                  onClick={() => setReheatKind(k)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="filters" style={{ marginTop: 4 }}>
+              {["一口没动", "还剩大半", "还剩一半", "快到期抓紧吃"].map(
+                (preset) => (
+                  <button
+                    type="button"
+                    key={preset}
+                    className="lite"
+                    onClick={() => setVal(preset)}
+                  >
+                    {preset}
+                  </button>
+                ),
+              )}
+            </div>
+            <input
+              ref={inputRef}
+              type="text"
+              maxLength={120}
+              placeholder="补充剩余次数或说明（如：还剩约 30 次）"
+              value={val}
+              onChange={(ev) => setVal(ev.target.value)}
+            />
+            <p style={{ margin: "4px 0 4px" }}>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={reheatAnon}
+                  onChange={(ev) => setReheatAnon(ev.target.checked)}
+                />{" "}
+                匿名回锅
+              </label>
+            </p>
+            <div className="modal-actions">
+              <button type="button" className="lite" onClick={close}>
+                取消
+              </button>
+              <button type="submit" className="on">
+                放入奖池
               </button>
             </div>
           </form>

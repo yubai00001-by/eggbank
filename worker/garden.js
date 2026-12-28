@@ -47,13 +47,14 @@ async function loadPublicGarden(e) {
  group by c.pool
 )
 select json_extract(p.rules_json,'$.alias') alias,
- sum(p.key_count) eggs,
- count(*) rounds,
+ sum(case when coalesce(json_extract(p.rules_json,'$.reheated'),0)=1 then 0 else p.key_count end) eggs,
+ sum(case when coalesce(json_extract(p.rules_json,'$.reheated'),0)=1 then 0 else 1 end) rounds,
  coalesce(sum(pt.cnt),0) thanks
 from pools p
 left join pool_thanks pt on pt.pool=p.id
 where ${ready} and json_extract(p.rules_json,'$.honor')=1
 group by p.donor,json_extract(p.rules_json,'$.alias')
+having sum(case when coalesce(json_extract(p.rules_json,'$.reheated'),0)=1 then 0 else 1 end)>0
 order by max(p.opens_at) desc limit 100`),
     db.prepare(`with top300 as (
  select c.id,c.uid,c.body,c.at,p.title,json_extract(p.rules_json,'$.alias') alias,json_extract(p.rules_json,'$.honor') honor
@@ -69,7 +70,7 @@ select body,title,alias,honor,
  (select count(*) from comments cc join likes l on cc.id=l.comment where cc.uid=d.uid and cc.hidden=0) hearts
 from dedup d where n=1`),
     db.prepare(
-      `select p.title,p.current_count total,p.key_count eggs,p.max_participants cap,coalesce(p.closed_at,p.draw_at) ends,p.status='settled' done,json_extract(p.rules_json,'$.kind') kind,json_extract(p.rules_json,'$.shares') shares,json_extract(p.rules_json,'$.rawKeyCount') rawKeyCount,json_extract(p.rules_json,'$.baseTitle') baseTitle,json_extract(p.rules_json,'$.modelItems') modelItems,json_extract(p.rules_json,'$.expireLabel') expireLabel from pools p where ${ready} and json_extract(p.rules_json,'$.frozen') is null order by done,p.draw_at desc limit 12`,
+      `select p.title,p.current_count total,p.key_count eggs,p.max_participants cap,coalesce(p.closed_at,p.draw_at) ends,p.status='settled' done,json_extract(p.rules_json,'$.kind') kind,json_extract(p.rules_json,'$.reheated') reheated,json_extract(p.rules_json,'$.shares') shares,json_extract(p.rules_json,'$.rawKeyCount') rawKeyCount,json_extract(p.rules_json,'$.baseTitle') baseTitle,json_extract(p.rules_json,'$.modelItems') modelItems,json_extract(p.rules_json,'$.expireLabel') expireLabel from pools p where ${ready} and json_extract(p.rules_json,'$.frozen') is null order by done,p.draw_at desc limit 12`,
     ),
   ]);
   const config = Object.fromEntries(
