@@ -250,6 +250,7 @@ export const comments = sqliteTable(
     uid: person(),
     body: s(),
     share: i(),
+    anon: i().default(0),
     pinned: i().default(0),
     hidden: i().default(0),
     at: i(),

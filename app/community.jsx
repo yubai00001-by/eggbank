@@ -618,6 +618,7 @@ export function Thread({
 }) {
   const [text, setText] = useState("");
   const [share, setShare] = useState(false);
+  const [anon, setAnon] = useState(false);
   const [presetOpen, setPresetOpen] = useState(false);
   const [presetPick, setPresetPick] = useState({ items: [], indices: [] });
   const [rollSpin, setRollSpin] = useState(0);
@@ -691,10 +692,24 @@ export function Thread({
           {rows.map((v) => (
             <div key={v.id} className={"letter " + (v.pinned ? "pinned" : "")}>
               <div className="letter-head">
-                <small>
-                  {v.pinned ? "♥ 妈妈翻牌　" : ""}
-                  {v.mine ? "我的留言" : "参与者"} ·{" "}
-                  {new Date(v.at).toLocaleDateString()}
+                <small style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                  {v.pinned ? <span>♥ 妈妈翻牌</span> : null}
+                  {!v.anon && v.authorAvatar && (
+                    <img
+                      src={v.authorAvatar}
+                      width="18"
+                      height="18"
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      style={{ borderRadius: "50%", flexShrink: 0 }}
+                      onError={(ev) => {
+                        ev.currentTarget.style.display = "none";
+                      }}
+                    />
+                  )}
+                  <b>{v.anon ? "匿名" : v.authorName || "社区成员"}</b>
+                  {!!v.mine && <span>(我)</span>}
+                  <span>· {new Date(v.at).toLocaleDateString()}</span>
                 </small>
                 <div className="letter-actions">
                   <button
@@ -776,12 +791,13 @@ export function Thread({
               if (!text.trim() || tooLong) return;
               const ok = await change(
                 "comment",
-                { text: text.trim(), share: !!x.screen && share },
+                { text: text.trim(), share: !!x.screen && share, anon },
                 "comment:" + x.id,
               );
               if (ok) {
                 setText("");
                 setShare(false);
+                setAnon(false);
                 setPresetOpen(false);
               }
             }}
@@ -861,18 +877,26 @@ export function Thread({
               placeholder="留一句感谢吧，每人每场最多 3 条（不用抽奖也能感谢）"
             />
             <div className="row">
-              {!!x.screen ? (
+              <div className="check-row" style={{ margin: 0 }}>
                 <label>
                   <input
                     type="checkbox"
-                    checked={share}
-                    onChange={(ev) => setShare(ev.target.checked)}
+                    checked={anon}
+                    onChange={(ev) => setAnon(ev.target.checked)}
                   />
-                  同意公开飘屏和感谢墙引用
+                  匿名留言
                 </label>
-              ) : (
-                <span />
-              )}
+                {!!x.screen && (
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={share}
+                      onChange={(ev) => setShare(ev.target.checked)}
+                    />
+                    允许飘屏与感谢墙引用
+                  </label>
+                )}
+              </div>
               <small className={tooLong ? "err-text" : undefined}>
                 {text.length}/{PRESET_COMMENT_MAX_LEN}
               </small>

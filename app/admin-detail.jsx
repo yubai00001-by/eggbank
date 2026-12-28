@@ -35,6 +35,14 @@ function fmtFull(t) {
   });
 }
 
+function fmtUserLabel(name, username, uid = "") {
+  const n = String(name || uid || "").trim();
+  const u = String(username || "").trim();
+  if (!u) return n;
+  if (!n || n.toLowerCase() === u.toLowerCase()) return "@" + u;
+  return `${n} (@${u})`;
+}
+
 function toDatetimeLocal(ms) {
   if (!ms) return "";
   const d = new Date(ms);
@@ -445,8 +453,10 @@ function PoolInspector({
       v.models,
       v.baseUrl,
       v.donorName,
+      v.donorUsername ? "@" + v.donorUsername : "",
       v.donor,
       v.winnerName || "未分配",
+      v.winnerUsername ? "@" + v.winnerUsername : "",
       v.winner || "",
       v.firstView ? fmtFull(v.firstView) : v.winner ? "未领取" : "-",
       v.feedback === "ok" ? "可用" : v.feedback === "invalid" ? "失效" : "",
@@ -461,10 +471,12 @@ function PoolInspector({
         "脱敏Key",
         "模型",
         "接口地址",
-        "真实投蛋人",
-        "投蛋UID",
-        "中奖人",
-        "中奖UID",
+        "真实投蛋昵称",
+        "投蛋Username",
+        "投蛋DiscordID",
+        "中奖昵称",
+        "中奖Username",
+        "中奖DiscordID",
         "领取状态",
         "反馈",
         "风控",
@@ -495,7 +507,7 @@ function PoolInspector({
             onClick={() => onOpenUser(pool.donor)}
           >
             <Avatar src={pool.donorAvatar} uid={pool.donor} size={18} />
-            {pool.donorName} ({pool.donor})
+            {fmtUserLabel(pool.donorName, pool.donorUsername, pool.donor)} ({pool.donor})
           </button>
           <small>· 前台显示：{pool.alias}</small>
         </div>
@@ -507,10 +519,11 @@ function PoolInspector({
                 key={r.uid + "-" + i}
                 type="button"
                 className="link-btn"
+                title={`Discord ID: ${r.uid}`}
                 onClick={() => onOpenUser(r.uid)}
               >
                 <Avatar src={r.avatar} uid={r.uid} size={16} />
-                {r.realName} ×{r.n}
+                {fmtUserLabel(r.realName, r.username, r.uid)} ×{r.n}
               </button>
             ))}
           </div>
@@ -620,7 +633,7 @@ function PoolInspector({
                       onClick={() => onOpenUser(t.uid)}
                     >
                       <Avatar src={t.avatar} uid={t.uid} size={20} />
-                      {t.name} ({t.uid})
+                      {fmtUserLabel(t.name, t.username, t.uid)} ({t.uid})
                     </button>
                     {t.won && <span className="chip badge-open">已中奖</span>}
                     {t.banned && <span className="chip badge-err">已拉黑</span>}
@@ -737,10 +750,11 @@ function PoolInspector({
                   <button
                     type="button"
                     className="link-btn"
+                    title={`Discord ID: ${v.donor}`}
                     onClick={() => onOpenUser(v.donor)}
                   >
                     <Avatar src={v.donorAvatar} uid={v.donor} size={16} />
-                    {v.donorName}
+                    {fmtUserLabel(v.donorName, v.donorUsername, v.donor)}
                   </button>
                   {v.winner && (
                     <>
@@ -751,7 +765,7 @@ function PoolInspector({
                         onClick={() => onOpenUser(v.winner)}
                       >
                         <Avatar src={v.winnerAvatar} uid={v.winner} size={16} />
-                        {v.winnerName} ({v.winner})
+                        {fmtUserLabel(v.winnerName, v.winnerUsername, v.winner)} ({v.winner})
                       </button>
                     </>
                   )}
@@ -930,6 +944,12 @@ function UserInspector({
             <div>
               <div>
                 <b>{p.name}</b>{" "}
+                {p.username && (
+                  <code style={{ fontSize: 13 }}>@{p.username}</code>
+                )}{" "}
+                {p.nick && p.nick !== p.name && p.nick !== p.username && (
+                  <small className="muted">（群名片：{p.nick}）</small>
+                )}{" "}
                 {p.online && (
                   <span className="chip badge-open">
                     在线 ({p.sessionCount} 会话)
@@ -943,7 +963,7 @@ function UserInspector({
                 )}
               </div>
               <small>
-                UID: {p.uid}
+                Discord ID: {p.uid}
                 {p.createdAt ? ` · 建档：${fmtFull(p.createdAt)}` : ""}
               </small>
             </div>
@@ -1175,7 +1195,7 @@ function UserInspector({
                     onClick={() => onOpenUser(w.donor)}
                   >
                     <Avatar src={w.donorAvatar} uid={w.donor} size={16} />
-                    {w.donorName} ({w.donor})
+                    {fmtUserLabel(w.donorName, w.donorUsername, w.donor)} ({w.donor})
                   </button>
                   <code>{w.masked}</code>
                   {w.models && <span className="chip badge-done">{w.models}</span>}
@@ -1315,7 +1335,7 @@ function UserInspector({
                         onClick={() => onOpenUser(d.winner)}
                       >
                         <Avatar src={d.winnerAvatar} uid={d.winner} size={16} />
-                        {d.winnerName} ({d.winner})
+                        {fmtUserLabel(d.winnerName, d.winnerUsername, d.winner)} ({d.winner})
                       </button>
                     </>
                   ) : (
@@ -1383,9 +1403,10 @@ function UserInspector({
                   <button
                     type="button"
                     className="link-btn"
+                    title={`Discord ID: ${x.donor}`}
                     onClick={() => onOpenUser(x.donor)}
                   >
-                    {x.donorName}
+                    {fmtUserLabel(x.donorName, x.donorUsername, x.donor)}
                   </button>
                   <small>· 报名于 {fmtFull(x.joinedAt)}</small>
                 </div>
@@ -1417,7 +1438,7 @@ function UserInspector({
                       onClick={() => onOpenUser(r.uid)}
                     >
                       <Avatar src={r.avatar} uid={r.uid} size={20} />
-                      {r.name} ({r.uid})
+                      {fmtUserLabel(r.name, r.username, r.uid)} ({r.uid})
                     </button>
                     {r.banned && <span className="chip badge-err">已拉黑</span>}
                     {r.sameDeviceHits > 0 && (

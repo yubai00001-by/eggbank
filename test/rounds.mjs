@@ -1390,3 +1390,386 @@ test("preset copy: placeholders, no-repeat draw, admin switch & draft isolation"
   assert.equal(admListAfterOff.settings.preset_copy_bank, draftBank);
   assert.equal(admListAfterOff.settings.preset_copy_enabled, "0");
 });
+
+test("scheduled release: direct/scheduled short pools, hideUntilOpen, reschedule, unschedule, and scheduled tea auto-merge", async () => {
+  const donor = await user("sch_donor", ["base"], { donor: true });
+  const mem = await user("sch_mem", ["active"], { member: true });
+  const admin = await user("sch_adm", ["active"], {
+    admin: true,
+    donor: true,
+    member: true,
+  });
+
+  // 1) Reject past timestamp for releaseMode="schedule"
+  await assert.rejects(
+    donor("donate", {
+      title: "sch_past",
+      kind: "flash",
+      releaseMode: "schedule",
+      when: Date.now() - 5000,
+      codes: "TEST-SCH-PAST",
+      baseUrl: "https://api.sch.example/v1",
+      modelItems: [{ model: "4C", usage: "10次" }],
+      expireLabel: "长期有效",
+    }),
+    { status: 400 },
+  );
+
+  // 2) Scheduled short pool with hideUntilOpen=true is hidden from regular members until opens_at
+  const futureOpen = Date.now() + 600000;
+  await donor("donate", {
+    title: "sch_secret",
+    kind: "normal",
+    releaseMode: "schedule",
+    when: futureOpen,
+    hideUntilOpen: true,
+    codes: "TEST-SCH-1",
+    baseUrl: "https://api.sch.example/v1",
+    modelItems: [{ model: "4C", usage: "20次" }],
+    expireLabel: "长期有效",
+  });
+  const donorRow = (await donor("list", { skipInventory: true })).rows.find(
+    (r) => r.title.startsWith("sch_secret"),
+  );
+  assert.ok(donorRow);
+  assert.equal(donorRow.status, "scheduled");
+  assert.equal(donorRow.opens_at, futureOpen);
+  assert.equal(donorRow.hideUntilOpen, true);
+
+  // Member cannot see it while unopened & hidden, and cannot join by ID either
+  const memRowsHidden = (await mem("list", { skipInventory: true })).rows;
+  assert.equal(
+    memRowsHidden.some((r) => r.id === donorRow.id),
+    false,
+  );
+  await assert.rejects(mem("join", { id: donorRow.id }), { status: 409 });
+
+  // Donor reschedules and turns off hideUntilOpen -> member sees preview but still cannot join early
+  const nextFuture = Date.now() + 900000;
+  await donor("approve", {
+    id: donorRow.id,
+    when: nextFuture,
+    hideUntilOpen: false,
+  });
+  const memPreviewRow = (await mem("list", { skipInventory: true })).rows.find(
+    (r) => r.id === donorRow.id,
+  );
+  assert.ok(memPreviewRow);
+  assert.equal(memPreviewRow.opens_at, nextFuture);
+  await assert.rejects(mem("join", { id: donorRow.id }), { status: 409 });
+
+  // Donor cancels schedule -> returns cleanly to 鸡蛋留存处 ("review")
+  await donor("unschedule", { id: donorRow.id });
+  const backInReview = (await donor("list", { skipInventory: true })).rows.find(
+    (r) => r.id === donorRow.id,
+  );
+  assert.equal(backInReview.status, "review");
+  assert.equal(
+    (await mem("list", { skipInventory: true })).rows.some(
+      (r) => r.id === donorRow.id,
+    ),
+    false,
+  );
+
+  // Donor schedules again with hideUntilOpen=true, then time arrives -> automatically visible & joinable!
+  await donor("approve", {
+    id: donorRow.id,
+    when: Date.now() + 300000,
+    hideUntilOpen: true,
+  });
+  await q3(
+    "update pools set opens_at=?, draw_at=? where id=?",
+    Date.now() - 1000,
+    Date.now() + 180000,
+    donorRow.id,
+  ).run();
+  const openedForMem = (await mem("list", { skipInventory: true })).rows.find(
+    (r) => r.id === donorRow.id,
+  );
+  assert.ok(openedForMem);
+  await mem("join", { id: donorRow.id });
+  // Once open/joined, unschedule is rejected
+  await assert.rejects(donor("unschedule", { id: donorRow.id }), {
+    status: 403,
+  });
+
+  // 3) Direct immediate release ("now") for short pool opens immediately without extra approve step
+  const mem2 = await user("sch_mem2", ["active"], { member: true });
+  await donor("donate", {
+    title: "sch_now",
+    kind: "flash",
+    releaseMode: "now",
+    codes: "TEST-SCH-NOW",
+    baseUrl: "https://api.sch.example/v1",
+    modelItems: [{ model: "4N", usage: "10次" }],
+    expireLabel: "长期有效",
+  });
+  const nowRow = (await mem2("list", { skipInventory: true })).rows.find((r) =>
+    r.title.startsWith("sch_now"),
+  );
+  assert.ok(nowRow);
+  await mem2("join", { id: nowRow.id });
+
+  // 4) Scheduled tea egg stays in review until autoTeaAt, then settleAll auto-publishes into shared tea pool
+  // Ensure clean tea slate first
+  await q3(
+    "update pools set status='withdrawn' where duration_preset='slow' and status in ('open','scheduled','paused')",
+  ).run();
+  const teaFuture = Date.now() + 600000;
+  await donor("donate", {
+    title: "sch_tea",
+    kind: "tea",
+    releaseMode: "schedule",
+    when: teaFuture,
+    codes: "TEST-SCH-TEA",
+    baseUrl: "https://api.sch.example/v1",
+    modelItems: [{ model: "4C", usage: "30次" }],
+    expireLabel: "长期有效",
+  });
+  const pendingTea = (await donor("list", { skipInventory: true })).rows.find(
+    (r) => r.title.startsWith("sch_tea"),
+  );
+  assert.equal(pendingTea.status, "review");
+  assert.equal(pendingTea.autoTeaAt, teaFuture);
+  // Not published prematurely
+  await settleAll(e);
+  assert.equal(
+    await q3("select status from pools where id=?", pendingTea.id).first(
+      "status",
+    ),
+    "review",
+  );
+  // Fast-forward autoTeaAt to past -> settleAll auto-publishes it!
+  const updatedMeta = JSON.parse(
+    await q3("select rules_json from pools where id=?", pendingTea.id).first(
+      "rules_json",
+    ),
+  );
+  updatedMeta.autoTeaAt = Date.now() - 500;
+  await q3(
+    "update pools set rules_json=? where id=?",
+    JSON.stringify(updatedMeta),
+    pendingTea.id,
+  ).run();
+  await settleAll(e);
+  const activeTeaAfter = (
+    await admin("list", { skipInventory: true })
+  ).rows.find((r) => r.id === pendingTea.id);
+  assert.equal(activeTeaAfter.status, "scheduled");
+  assert.equal(activeTeaAfter.autoTeaAt, undefined);
+
+  // 5) Back-to-back scheduled tea: when previous tea pool is due at the same moment, settle() finishes it FIRST so scheduled tea starts a fresh round cleanly
+  await q3(
+    "update pools set opens_at=?, draw_at=? where id=?",
+    Date.now() - 18001000,
+    Date.now() - 1000,
+    pendingTea.id,
+  ).run();
+  await donor("donate", {
+    title: "sch_tea_next",
+    kind: "tea",
+    releaseMode: "schedule",
+    when: Date.now() + 600000,
+    codes: "TEST-SCH-TEA-NEXT",
+    baseUrl: "https://api.sch.example/v1",
+    modelItems: [{ model: "4N", usage: "20次" }],
+    expireLabel: "长期有效",
+  });
+  const nextTea = (await donor("list", { skipInventory: true })).rows.find((r) =>
+    r.title.startsWith("sch_tea_next"),
+  );
+  const nextTeaMeta = JSON.parse(
+    await q3("select rules_json from pools where id=?", nextTea.id).first(
+      "rules_json",
+    ),
+  );
+  nextTeaMeta.autoTeaAt = Date.now() - 500;
+  await q3(
+    "update pools set rules_json=? where id=?",
+    JSON.stringify(nextTeaMeta),
+    nextTea.id,
+  ).run();
+  await settleAll(e);
+  assert.equal(
+    await q3("select status from pools where id=?", pendingTea.id).first(
+      "status",
+    ),
+    "settled",
+  );
+  assert.equal(
+    await q3("select status from pools where id=?", nextTea.id).first("status"),
+    "scheduled",
+  );
+
+  // 6) If active tea is paused when scheduled tea arrives, Stop error gracefully keeps it in review with Chinese autoTeaNote
+  await admin("pause", { id: nextTea.id });
+  await donor("donate", {
+    title: "sch_tea_blocked",
+    kind: "tea",
+    releaseMode: "schedule",
+    when: Date.now() + 600000,
+    codes: "TEST-SCH-TEA-BLK",
+    baseUrl: "https://api.sch.example/v1",
+    modelItems: [{ model: "4C", usage: "10次" }],
+    expireLabel: "长期有效",
+  });
+  const blkTea = (await donor("list", { skipInventory: true })).rows.find((r) =>
+    r.title.startsWith("sch_tea_blocked"),
+  );
+  const blkMeta = JSON.parse(
+    await q3("select rules_json from pools where id=?", blkTea.id).first(
+      "rules_json",
+    ),
+  );
+  blkMeta.autoTeaAt = Date.now() - 500;
+  await q3(
+    "update pools set rules_json=? where id=?",
+    JSON.stringify(blkMeta),
+    blkTea.id,
+  ).run();
+  await settleAll(e);
+  const blkAfter = (await donor("list", { skipInventory: true })).rows.find(
+    (r) => r.id === blkTea.id,
+  );
+  assert.equal(blkAfter.status, "review");
+  assert.equal(blkAfter.autoTeaAt, undefined);
+  assert.match(blkAfter.autoTeaNote, /暂不可追加/);
+});
+
+test("duplicate display names are disambiguated and searchable by @username, guild nick, and Discord ID", async () => {
+  const admin = await user("dup_adm", ["active"], {
+    admin: true,
+    donor: true,
+    member: true,
+  });
+  const m1 = await user("100000000000000001", ["active"], { member: true });
+  const m2 = await user("100000000000000002", ["active"], { member: true });
+
+  // Both users share the exact same display name "momo", but have unique @username and nick
+  const now = Date.now();
+  await DB.batch([
+    q3(
+      "insert or replace into events values('identity:100000000000000001','100000000000000001','identity','',?,?)",
+      JSON.stringify({
+        name: "momo",
+        username: "momo_first",
+        nick: "一号小号",
+        avatar: null,
+      }),
+      now,
+    ),
+    q3(
+      "insert or replace into events values('identity:100000000000000002','100000000000000002','identity','',?,?)",
+      JSON.stringify({
+        name: "momo",
+        username: "momo_second",
+        nick: "二号本尊",
+        avatar: null,
+      }),
+      now,
+    ),
+  ]);
+
+  // 1) Searching "momo" finds both, searching "@momo_second" or "momo_second" or "二号本尊" uniquely finds m2
+  const bothRes = await admin("admin_data", { query: "momo" });
+  assert.equal(bothRes.users.length, 2);
+
+  const byAtHandle = await admin("admin_data", { query: "@momo_second" });
+  assert.equal(byAtHandle.users.length, 1);
+  assert.equal(byAtHandle.users[0].uid, "100000000000000002");
+  assert.equal(byAtHandle.users[0].username, "momo_second");
+  assert.equal(byAtHandle.users[0].nick, "二号本尊");
+
+  const byNick = await admin("admin_data", { query: "一号小号" });
+  assert.equal(byNick.users.length, 1);
+  assert.equal(byNick.users[0].uid, "100000000000000001");
+
+  // 2) Ledger, comments, and user profile also search & expose @username cleanly
+  await admin("donate", {
+    title: "uname_pool",
+    kind: "flash",
+    releaseMode: "now",
+    codes: "TEST-UNAME-1",
+    baseUrl: "https://api.uname.example/v1",
+    modelItems: [{ model: "4C", usage: "10次" }],
+    expireLabel: "长期有效",
+  });
+  const poolRow = (await admin("list", { skipInventory: true })).rows.find((r) =>
+    r.title.startsWith("uname_pool"),
+  );
+  await m2("join", { id: poolRow.id });
+  await interact(
+    e,
+    { uid: "100000000000000002" },
+    { member: true },
+    { action: "comment", id: poolRow.id, text: "重名测试感谢", share: true },
+  );
+  await admin("draw_now", { id: poolRow.id });
+
+  const ledgerByHandle = await admin("admin_ledger", {
+    query: "@momo_second",
+    side: "winner",
+  });
+  assert.equal(ledgerByHandle.items.length, 1);
+  assert.equal(ledgerByHandle.items[0].winner, "100000000000000002");
+  assert.equal(ledgerByHandle.items[0].winnerUsername, "momo_second");
+
+  const commentsByHandle = await admin("admin_comments", {
+    query: "@momo_second",
+  });
+  assert.equal(commentsByHandle.items.length, 1);
+  assert.equal(commentsByHandle.items[0].authorUsername, "momo_second");
+
+  const userProfile = await admin("admin_user", {
+    who: "100000000000000002",
+  });
+  assert.equal(userProfile.profile.name, "momo");
+  assert.equal(userProfile.profile.username, "momo_second");
+  assert.equal(userProfile.profile.nick, "二号本尊");
+
+  // 3) Legacy cached identity (only $.name, no $.username yet) still matches "@name" searches
+  await user("100000000000000003", ["active"], { member: true });
+  await q3(
+    "insert or replace into events values('identity:100000000000000003','100000000000000003','identity','',?,?)",
+    JSON.stringify({ name: "legacy_handle", avatar: null }),
+    now,
+  ).run();
+  const legacyHit = await admin("admin_data", { query: "@legacy_handle" });
+  assert.equal(legacyHit.users.length, 1);
+  assert.equal(legacyHit.users[0].uid, "100000000000000003");
+
+  // 4) Comments show author name/avatar by default, and hide author completely from threads when anon=true
+  await interact(
+    e,
+    { uid: "100000000000000001" },
+    { member: true },
+    { action: "comment", id: poolRow.id, text: "实名夸夸", share: false },
+  );
+  await interact(
+    e,
+    { uid: "100000000000000001" },
+    { member: true },
+    {
+      action: "comment",
+      id: poolRow.id,
+      text: "害羞匿名夸",
+      share: false,
+      anon: true,
+    },
+  );
+  const gViewer = await garden(e, { uid: "100000000000000002" }, [poolRow.id]);
+  const namedMsg = gViewer.threads.find((t) => t.body === "实名夸夸");
+  const anonMsg = gViewer.threads.find((t) => t.body === "害羞匿名夸");
+  assert.equal(namedMsg.anon, 0);
+  assert.equal(namedMsg.authorName, "momo");
+  assert.match(namedMsg.authorAvatar, /embed\/avatars/);
+  assert.equal(anonMsg.anon, 1);
+  assert.equal(anonMsg.authorName, "");
+  assert.equal(anonMsg.authorAvatar, null);
+  assert.equal("authorUid" in anonMsg, false);
+  // Admin comment console still sees true author + anon badge
+  const admCms = await admin("admin_comments", { query: "害羞匿名夸" });
+  assert.equal(admCms.items.length, 1);
+  assert.equal(admCms.items[0].anon, true);
+  assert.equal(admCms.items[0].authorUsername, "momo_first");
+});

@@ -3,6 +3,17 @@ import React, { useEffect, useState, useRef } from "react";
 
 export function formatDuration(totalSec) {
   const s = Math.max(0, Math.floor(totalSec || 0));
+  if (s >= 86400) {
+    const d = Math.floor(s / 86400);
+    const hms = [
+      Math.floor((s % 86400) / 3600),
+      Math.floor(s / 60) % 60,
+      s % 60,
+    ]
+      .map((n) => String(n).padStart(2, "0"))
+      .join(":");
+    return `${d}天 ${hms}`;
+  }
   return [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60]
     .map((n) => String(n).padStart(2, "0"))
     .join(":");
@@ -76,8 +87,39 @@ export function ToastBanner({ toast, onClose }) {
   );
 }
 
+function toLocalDt(ts) {
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, "0");
+  return (
+    d.getFullYear() +
+    "-" +
+    pad(d.getMonth() + 1) +
+    "-" +
+    pad(d.getDate()) +
+    "T" +
+    pad(d.getHours()) +
+    ":" +
+    pad(d.getMinutes())
+  );
+}
+
+function quickScheduleDt(preset) {
+  const base = Date.now();
+  if (preset === "hour") {
+    const d = new Date(base);
+    d.setSeconds(0, 0);
+    d.setMinutes(0);
+    d.setHours(d.getHours() + 1);
+    if (d.getTime() - base < 5 * 60000) d.setHours(d.getHours() + 1);
+    return toLocalDt(d.getTime());
+  }
+  return toLocalDt(base + Number(preset) * 60000);
+}
+
 export function ActionModal({ modal, onClose }) {
   const [val, setVal] = useState("");
+  const [hidePreview, setHidePreview] = useState(false);
+  const [schedErr, setSchedErr] = useState("");
   const [copied, setCopied] = useState(false);
   const inputRef = useRef(null);
   const onCloseRef = useRef(onClose);
@@ -85,7 +127,17 @@ export function ActionModal({ modal, onClose }) {
 
   useEffect(() => {
     if (!modal) return;
-    setVal(modal.defaultValue ?? "");
+    if (modal.kind === "schedule") {
+      setVal(
+        modal.defaultTs && modal.defaultTs > Date.now() + 60000
+          ? toLocalDt(modal.defaultTs)
+          : quickScheduleDt(30),
+      );
+      setHidePreview(Boolean(modal.defaultHide));
+      setSchedErr("");
+    } else {
+      setVal(modal.defaultValue ?? "");
+    }
     setCopied(false);
     const id = requestAnimationFrame(() =>
       inputRef.current?.focus({ preventScroll: true }),
@@ -176,6 +228,91 @@ export function ActionModal({ modal, onClose }) {
               </button>
               <button type="submit" className={modal.danger ? "danger" : "on"}>
                 {modal.confirmLabel || "确认"}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {modal.kind === "schedule" && (
+          <form
+            onSubmit={(ev) => {
+              ev.preventDefault();
+              const ts = val ? new Date(val).getTime() : 0;
+              const now = Date.now();
+              if (!Number.isFinite(ts) || ts <= now) {
+                setSchedErr("请选择晚于当前的时间");
+                return;
+              }
+              if (ts > now + 30 * 86400000) {
+                setSchedErr("仅支持 30 天内的时间");
+                return;
+              }
+              const cb = modal.onConfirm;
+              close();
+              cb?.({
+                when: ts,
+                hideUntilOpen: modal.isTea ? false : hidePreview,
+              });
+            }}
+          >
+            <div className="filters" style={{ marginTop: 8 }}>
+              {[
+                [10, "10分钟后"],
+                [30, "30分钟后"],
+                [60, "1小时后"],
+                ["hour", "下个整点"],
+              ].map(([p, label]) => (
+                <button
+                  type="button"
+                  key={p}
+                  className="lite"
+                  onClick={() => {
+                    setVal(quickScheduleDt(p));
+                    setSchedErr("");
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <input
+              ref={inputRef}
+              type="datetime-local"
+              required
+              value={val}
+              onClick={(ev) => {
+                try {
+                  ev.currentTarget.showPicker?.();
+                } catch {}
+              }}
+              onChange={(ev) => {
+                setVal(ev.target.value);
+                setSchedErr("");
+              }}
+            />
+            {!modal.isTea && (
+              <p style={{ margin: "6px 0 4px" }}>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={hidePreview}
+                    onChange={(ev) => setHidePreview(ev.target.checked)}
+                  />{" "}
+                  到点前不在大厅展示预告
+                </label>
+              </p>
+            )}
+            {schedErr && (
+              <small className="err-text" style={{ display: "block" }}>
+                {schedErr}
+              </small>
+            )}
+            <div className="modal-actions">
+              <button type="button" className="lite" onClick={close}>
+                取消
+              </button>
+              <button type="submit" className="on">
+                {modal.confirmLabel || "确认定时"}
               </button>
             </div>
           </form>

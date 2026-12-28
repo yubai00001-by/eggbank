@@ -11,6 +11,7 @@ import { permissions } from "./policy.js";
 import {
   discord,
   discordAvatar,
+  extractDiscordIdentity,
   member,
   headers,
   token,
@@ -49,6 +50,7 @@ const HUMAN_WINDOW_MS = 3600 * 1000;
 
 const PRIVILEGED_ACTIONS = new Set([
   "approve",
+  "unschedule",
   "freeze",
   "restore",
   "void",
@@ -336,7 +338,7 @@ async function check(e, s, local, manage, send) {
       const checkedAt = Date.now();
       const p = permissions(e, s.uid, roles);
       const keep = p.donor || p.member;
-      await e.DB.batch([
+      const syncOps = [
         q(
           e,
           "UPDATE sessions SET access=?,checked=?,lease=0 WHERE sid=?",
@@ -351,7 +353,20 @@ async function check(e, s, local, manage, send) {
           +keep,
           s.uid,
         ),
-      ]);
+      ];
+      if (roles?.profile) {
+        syncOps.push(
+          q(
+            e,
+            "INSERT OR REPLACE INTO events VALUES(?,?,'identity','',?,?)",
+            "identity:" + s.uid,
+            s.uid,
+            JSON.stringify(roles.profile),
+            checkedAt,
+          ),
+        );
+      }
+      await e.DB.batch(syncOps);
       if (!keep) {
         roles = null;
         await q(
@@ -627,14 +642,14 @@ export async function api(r, e, local = false, send = fetch) {
       const user = await discord("users/@me", headers(t), send);
       const roles = await member(e, user.id, t, send);
       const cookie = await issue(e, user.id, roles, t);
-      if (user.username) {
-        const avatar = discordAvatar(user);
+      const identity = extractDiscordIdentity(user, roles?.profile?.nick);
+      if (identity) {
         await q(
           e,
           "insert or replace into events values(?,?,'identity','',?,?)",
           "identity:" + user.id,
           user.id,
-          JSON.stringify({ name: user.global_name || user.username, avatar }),
+          JSON.stringify(identity),
           Date.now(),
         ).run();
       }

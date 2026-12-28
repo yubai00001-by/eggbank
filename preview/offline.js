@@ -77,11 +77,35 @@ function describeCode(raw) {
 function findReview(pool, u) {
   return reviews.find((r) => r.pool === pool && r.uid === u) || null;
 }
+const DEMO_PROFILES = {
+  member: { name: "momo", username: "momo_alpha", nick: "群友甲" },
+  guest2: { name: "momo", username: "momo_beta", nick: "群友乙" },
+  guest3: { name: "成员C", username: "guest_three", nick: "" },
+  donor: { name: "热心蛋妈", username: "egg_mama", nick: "首席投蛋员" },
+  both: { name: "双组老哥", username: "dual_role", nick: "" },
+  admin: { name: "管理员", username: "bank_admin", nick: "" },
+};
+function demoProfile(u) {
+  return DEMO_PROFILES[u] || { name: u, username: u, nick: "" };
+}
+function matchUserSearch(u, qStr) {
+  if (!qStr) return true;
+  const p = demoProfile(u);
+  const h = qStr.replace(/^@+/, "");
+  return (
+    String(u).toLowerCase().includes(qStr) ||
+    p.name.toLowerCase().includes(qStr) ||
+    (p.nick && p.nick.toLowerCase().includes(qStr)) ||
+    (h && p.username && p.username.toLowerCase().includes(h))
+  );
+}
 function logAudit(kind, target, detail = "") {
+  const p = demoProfile(who);
   auditLogs.unshift({
     id: "e" + ++id,
     actor: who,
-    actorName: who,
+    actorName: p.name,
+    actorUsername: p.username,
     kind,
     target: target || "",
     detail: detail || "",
@@ -123,7 +147,10 @@ function label(x) {
 function publish(x) {
   const r = getRules();
   const y = rounds.find(
-    (v) => v !== x && v.kind === "tea" && ["open", "paused"].includes(v.status),
+    (v) =>
+      v !== x &&
+      v.kind === "tea" &&
+      ["open", "scheduled", "paused"].includes(v.status),
   );
   if (y) {
     if (
@@ -143,12 +170,18 @@ function publish(x) {
     x.status = "open";
     x.opens_at = now();
     x.draw_at = x.opens_at + r.teaMin * 60000;
+    delete x.autoTeaAt;
+    delete x.autoTeaNote;
     label(x);
   }
 }
 function settle() {
   for (const x of [...rounds].sort((a, b) => a.draw_at - b.draw_at)) {
-    if (!["open", "paused"].includes(x.status) || x.frozen || now() < x.draw_at)
+    if (
+      !["open", "scheduled", "paused"].includes(x.status) ||
+      x.frozen ||
+      now() < x.draw_at
+    )
       continue;
     x.status = "settled";
     x.closed_at = x.draw_at;
@@ -179,6 +212,22 @@ function settle() {
         .slice(j)
         .map((code, i) => ({ donor: x.owners[j + i], id: "i" + ++id, code })),
     );
+  }
+  for (const x of [...rounds]) {
+    if (
+      x.status === "review" &&
+      x.kind === "tea" &&
+      x.autoTeaAt &&
+      now() >= x.autoTeaAt
+    ) {
+      delete x.autoTeaAt;
+      delete x.autoTeaNote;
+      try {
+        publish(x);
+      } catch (err) {
+        x.autoTeaNote = err?.message || "共享池暂不可合并，已保留在留存处";
+      }
+    }
   }
 }
 function add(b, codes, direct) {
@@ -211,9 +260,11 @@ function add(b, codes, direct) {
     full_action: b.kind === "tea" || b.quick ? "draw" : r.shortFullAction,
     max_participants: b.fixed || k * (b.mult || r.shortMult),
     units: b.fixed ? "固定人数" : (b.mult || r.shortMult) + " 倍",
-    status: direct ? "open" : "review",
+    status: b.initStatus || (direct ? "open" : "review"),
     opens_at: start,
     draw_at: start + dur,
+    hideUntilOpen: Boolean(b.hideUntilOpen),
+    autoTeaAt: b.autoTeaAt || 0,
     duration_preset: b.kind === "tea" ? "slow" : b.kind || "normal",
     tickets: {},
     ticketAt: {},
@@ -243,6 +294,9 @@ function garden() {
     .filter((m) => !m.hidden && live.some((x) => x.id === m.pool && x.comments))
     .map((m) => ({
       ...m,
+      anon: m.anon ? 1 : 0,
+      authorName: m.anon ? "" : demoProfile(m.by).name,
+      authorAvatar: null,
       hearts: m.likes.length,
       liked: m.likes.includes(who),
       mine: m.by === who,
@@ -549,7 +603,8 @@ export async function simulate(path, b = {}) {
       {
         id: "sg" + ++id,
         uid: "member",
-        authorName: "member",
+        authorName: demoProfile("member").name,
+        authorUsername: demoProfile("member").username,
         status: "open",
         cat: "bug",
         body: "刚才那场 4C 的 Key 提示额度已用完，希望能补回冷却时间。",
@@ -558,7 +613,8 @@ export async function simulate(path, b = {}) {
       {
         id: "sg" + ++id,
         uid: "guest2",
-        authorName: "guest2",
+        authorName: demoProfile("guest2").name,
+        authorUsername: demoProfile("guest2").username,
         status: "done",
         cat: "feature",
         body: "深色模式夜晚看很舒服，赞一个！",
@@ -647,7 +703,8 @@ export async function simulate(path, b = {}) {
         ? reviews.map((rv) => ({
             ...rv,
             title: rounds.find((y) => y.id === rv.pool)?.title || rv.pool,
-            userName: rv.uid,
+            userName: demoProfile(rv.uid).name,
+            userUsername: demoProfile(rv.uid).username,
             feedback: rounds.find((y) => y.id === rv.pool)?.feedbacks?.[rv.uid] || null,
           }))
         : [],
@@ -700,7 +757,10 @@ export async function simulate(path, b = {}) {
             ),
             queued: rounds.reduce(
               (n, y) =>
-                n + (["paused", "open"].includes(y.status) ? y.key_count : 0),
+                n +
+                (["paused", "open", "scheduled"].includes(y.status)
+                  ? y.key_count
+                  : 0),
               0,
             ),
             awarded: rounds.reduce(
@@ -719,7 +779,10 @@ export async function simulate(path, b = {}) {
       rows: rounds
         .filter(
           (y) =>
-            (y.status !== "review" || manager() || owns(y)) &&
+            ((y.status !== "review" &&
+              (!y.hideUntilOpen || y.opens_at <= now())) ||
+              manager() ||
+              owns(y)) &&
             (!b.mine || owns(y) || who in y.tickets),
         )
         .slice(b.page * 50, b.page * 50 + 50)
@@ -731,7 +794,9 @@ export async function simulate(path, b = {}) {
           ),
           own: owns(y),
           author: manager() ? y.author : undefined,
-          authorName: manager() ? y.author : undefined,
+          authorName: manager() ? demoProfile(y.author).name : undefined,
+          authorUsername: manager() ? demoProfile(y.author).username : undefined,
+          authorNick: manager() ? demoProfile(y.author).nick : undefined,
           conflict: clash(y),
           joined: who in y.tickets,
           prize: y.winners[who] ? y.id : null,
@@ -747,22 +812,27 @@ export async function simulate(path, b = {}) {
     const qStr = String(b.query || "").trim().toLowerCase();
     const uFlt = b.userFilter || "all";
     const demoUsers = ["member", "guest2", "guest3", "donor", "both", "admin"].map(
-      (u) => ({
-        uid: u,
-        name: u,
-        avatar: null,
-        online: u === who,
-        banned: !!bans[u],
-        banReason: bans[u]?.reason || "",
-        winsTotal: rounds.filter((r) => r.winners[u]).length,
-        winsToday: history(u, now()).today,
-        donatedKeys:
-          inventory.filter((v) => v.donor === u).length +
-          rounds.reduce((n, r) => n + r.owners.filter((o) => o === u).length, 0),
-        inventoryCount: inventory.filter((v) => v.donor === u).length,
-        flagged: reviews.some((rv) => rv.uid === u && rv.status !== "released"),
-        createdAt: now(),
-      }),
+      (u) => {
+        const p = demoProfile(u);
+        return {
+          uid: u,
+          name: p.name,
+          username: p.username,
+          nick: p.nick,
+          avatar: null,
+          online: u === who,
+          banned: !!bans[u],
+          banReason: bans[u]?.reason || "",
+          winsTotal: rounds.filter((r) => r.winners[u]).length,
+          winsToday: history(u, now()).today,
+          donatedKeys:
+            inventory.filter((v) => v.donor === u).length +
+            rounds.reduce((n, r) => n + r.owners.filter((o) => o === u).length, 0),
+          inventoryCount: inventory.filter((v) => v.donor === u).length,
+          flagged: reviews.some((rv) => rv.uid === u && rv.status !== "released"),
+          createdAt: now(),
+        };
+      },
     );
     const invalidKeys = rounds.reduce(
       (n, r) =>
@@ -788,7 +858,9 @@ export async function simulate(path, b = {}) {
           lastAt: Math.max(...list.map((s) => s.at)),
           members: uids.map((u) => ({
             uid: u,
-            name: u,
+            name: demoProfile(u).name,
+            username: demoProfile(u).username,
+            nick: demoProfile(u).nick,
             avatar: null,
             winsTotal: rounds.filter((r) => r.winners[u]).length,
             banned: !!bans[u],
@@ -805,7 +877,8 @@ export async function simulate(path, b = {}) {
         onlineSessions: who ? 1 : 0,
         totalUsers: demoUsers.length,
         openPools: rounds.filter(
-          (r) => ["open", "paused"].includes(r.status) && !r.frozen,
+          (r) =>
+            ["open", "scheduled", "paused"].includes(r.status) && !r.frozen,
         ).length,
         unreadNotices: 0,
         openSuggestions: suggestions.filter((s) => s.status !== "done").length,
@@ -817,7 +890,7 @@ export async function simulate(path, b = {}) {
         if (uFlt === "online" && !u.online) return false;
         if (uFlt === "banned" && !u.banned) return false;
         if (uFlt === "flagged" && !u.flagged) return false;
-        if (qStr && !u.uid.includes(qStr) && !u.name.includes(qStr)) return false;
+        if (!matchUserSearch(u.uid, qStr)) return false;
         return true;
       }),
       logs: auditLogs.slice(0, 50),
@@ -832,9 +905,11 @@ export async function simulate(path, b = {}) {
           pool: v.pool,
           poolTitle: rounds.find((r) => r.id === v.pool)?.title || v.pool,
           uid: v.by,
-          authorName: v.by,
+          authorName: demoProfile(v.by).name,
+          authorUsername: demoProfile(v.by).username,
           body: v.body,
           share: !!v.share,
+          anon: !!v.anon,
           pinned: !!v.pinned,
           hidden: !!v.hidden,
           at: v.at,
@@ -856,10 +931,12 @@ export async function simulate(path, b = {}) {
             poolStatus: r.status,
             slot: a.slot,
             donor: a.donor,
-            donorName: a.donor,
+            donorName: demoProfile(a.donor).name,
+            donorUsername: demoProfile(a.donor).username,
             donorAvatar: null,
             winner: a.winner,
-            winnerName: a.winner,
+            winnerName: demoProfile(a.winner).name,
+            winnerUsername: demoProfile(a.winner).username,
             winnerAvatar: null,
             firstView: r.seen[a.winner] ? r.closed_at : null,
             feedback: r.feedbacks[a.winner] || null,
@@ -880,10 +957,12 @@ export async function simulate(path, b = {}) {
             poolStatus: r.status,
             slot: idx + 1,
             donor: r.owners[idx],
-            donorName: r.owners[idx],
+            donorName: demoProfile(r.owners[idx]).name,
+            donorUsername: demoProfile(r.owners[idx]).username,
             donorAvatar: null,
             winner: null,
             winnerName: "",
+            winnerUsername: "",
             winnerAvatar: null,
             firstView: null,
             feedback: null,
@@ -905,10 +984,12 @@ export async function simulate(path, b = {}) {
         poolStatus: null,
         slot: null,
         donor: v.donor,
-        donorName: v.donor,
+        donorName: demoProfile(v.donor).name,
+        donorUsername: demoProfile(v.donor).username,
         donorAvatar: null,
         winner: null,
         winnerName: "",
+        winnerUsername: "",
         winnerAvatar: null,
         firstView: null,
         feedback: null,
@@ -937,14 +1018,17 @@ export async function simulate(path, b = {}) {
           return false;
       }
       if (qStr) {
-        const hay =
+        const poolHit = [it.poolTitle, it.pool].some((v) =>
+          String(v || "").toLowerCase().includes(qStr),
+        );
+        const userHit =
           side === "winner"
-            ? [it.winner, it.poolTitle, it.pool]
+            ? it.winner && matchUserSearch(it.winner, qStr)
             : side === "donor"
-              ? [it.donor, it.poolTitle, it.pool]
-              : [it.donor, it.winner, it.poolTitle, it.pool];
-        if (!hay.some((v) => String(v || "").toLowerCase().includes(qStr)))
-          return false;
+              ? it.donor && matchUserSearch(it.donor, qStr)
+              : (it.donor && matchUserSearch(it.donor, qStr)) ||
+                (it.winner && matchUserSearch(it.winner, qStr));
+        if (!poolHit && !userHit) return false;
       }
       if (st === "unclaimed" && !(it.winner && !it.firstView)) return false;
       if (st === "claimed" && !(it.winner && it.firstView)) return false;
@@ -974,8 +1058,9 @@ export async function simulate(path, b = {}) {
       x.kind === "tea"
         ? [...rosterMap.entries()].map(([u, n]) => ({
             uid: u,
-            alias: u,
-            realName: u,
+            alias: demoProfile(u).name,
+            realName: demoProfile(u).name,
+            username: demoProfile(u).username,
             avatar: null,
             n,
           }))
@@ -991,12 +1076,15 @@ export async function simulate(path, b = {}) {
           Object.entries(x).filter(([k]) => !["codes", "winners"].includes(k)),
         ),
         donor: x.author,
-        donorName: x.author,
+        donorName: demoProfile(x.author).name,
+        donorUsername: demoProfile(x.author).username,
         donorAvatar: null,
         current_count: Object.keys(x.tickets).length,
         roster,
         canKick:
-          ["open", "paused"].includes(x.status) && !x.frozen && now() < x.draw_at,
+          ["open", "scheduled", "paused"].includes(x.status) &&
+          !x.frozen &&
+          now() < x.draw_at,
       },
       tickets: Object.keys(x.tickets).map((u) => {
         const rv = findReview(x.id, u);
@@ -1004,7 +1092,9 @@ export async function simulate(path, b = {}) {
         const sharedNetCount = sg ? netCount.get(sg.net) || 1 : 1;
         return {
           uid: u,
-          name: u,
+          name: demoProfile(u).name,
+          username: demoProfile(u).username,
+          nick: demoProfile(u).nick,
           avatar: null,
           joinedAt: x.ticketAt?.[u] || x.opens_at,
           answer: x.answers[u] || "",
@@ -1025,7 +1115,7 @@ export async function simulate(path, b = {}) {
     if (!x) fail("场次不存在或已删除");
     if (x.status === "withdrawn") fail("已撤回的场次不可编辑");
     const isTea = x.kind === "tea";
-    const isActive = ["review", "open", "paused"].includes(x.status);
+    const isActive = ["review", "scheduled", "open", "paused"].includes(x.status);
     if (
       b.baseTitle !== undefined ||
       b.expireLabel !== undefined ||
@@ -1091,6 +1181,9 @@ export async function simulate(path, b = {}) {
       x.full_action = nextFull;
       x.opens_at = nextOpens;
       x.draw_at = nextDraw;
+      if (isTea && x.status === "review" && x.autoTeaAt && b.opensAt) {
+        x.autoTeaAt = nextOpens;
+      }
     }
     logAudit("edit_pool", x.id, "offline");
     return ok("场次配置已保存");
@@ -1101,7 +1194,7 @@ export async function simulate(path, b = {}) {
     if (
       !x ||
       !(target in x.tickets) ||
-      !["open", "paused"].includes(x.status) ||
+      !["open", "scheduled", "paused"].includes(x.status) ||
       x.frozen ||
       now() >= x.draw_at
     )
@@ -1120,11 +1213,14 @@ export async function simulate(path, b = {}) {
     const cooldownEnd =
       h.last && rCfg.cooldown > 0 ? h.last + rCfg.cooldown * 60000 : 0;
     const ledger = allLedgerItems();
+    const prof = demoProfile(u);
     return {
       profile: {
         uid: u,
         exists: true,
-        name: u,
+        name: prof.name,
+        username: prof.username,
+        nick: prof.nick,
         avatar: null,
         online: u === who,
         sessionCount: u === who ? 1 : 0,
@@ -1154,13 +1250,16 @@ export async function simulate(path, b = {}) {
           drawAt: r.draw_at,
           closedAt: r.closed_at || null,
           donor: r.author,
-          donorName: r.author,
+          donorName: demoProfile(r.author).name,
+          donorUsername: demoProfile(r.author).username,
           answer: r.answers[u] || "",
           won: !!r.winners[u],
           claimed: !!r.seen[u],
           feedback: r.feedbacks[u] || null,
           canKick:
-            ["open", "paused"].includes(r.status) && !r.frozen && now() < r.draw_at,
+            ["open", "scheduled", "paused"].includes(r.status) &&
+            !r.frozen &&
+            now() < r.draw_at,
         })),
       wonKeys: ledger.filter((it) => it.winner === u),
       donatedFlows: ledger.filter((it) => it.donor === u && it.pool),
@@ -1193,7 +1292,8 @@ export async function simulate(path, b = {}) {
         }
         return [...peers.entries()].map(([peerUid, rec]) => ({
           uid: peerUid,
-          name: peerUid,
+          name: demoProfile(peerUid).name,
+          username: demoProfile(peerUid).username,
           avatar: null,
           banned: !!bans[peerUid],
           winsTotal: rounds.filter((r) => r.winners[peerUid]).length,
@@ -1319,7 +1419,8 @@ export async function simulate(path, b = {}) {
       if (kind !== "all" && l.kind !== kind) return false;
       if (
         qStr &&
-        ![l.actor, l.actorName, l.target, l.detail, l.kind].some((v) =>
+        !matchUserSearch(l.actor, qStr) &&
+        ![l.actorName, l.target, l.detail, l.kind].some((v) =>
           String(v || "").toLowerCase().includes(qStr),
         )
       )
@@ -1344,9 +1445,11 @@ export async function simulate(path, b = {}) {
         pool: v.pool,
         poolTitle: rounds.find((r) => r.id === v.pool)?.title || v.pool,
         uid: v.by,
-        authorName: v.by,
+        authorName: demoProfile(v.by).name,
+        authorUsername: demoProfile(v.by).username,
         body: v.body,
         share: !!v.share,
+        anon: !!v.anon,
         pinned: !!v.pinned,
         hidden: !!v.hidden,
         at: v.at,
@@ -1357,7 +1460,8 @@ export async function simulate(path, b = {}) {
         if (flt === "hidden" && !c.hidden) return false;
         if (
           qStr &&
-          ![c.body, c.poolTitle, c.uid, c.authorName].some((v) =>
+          !matchUserSearch(c.uid, qStr) &&
+          ![c.body, c.poolTitle, c.authorName].some((v) =>
             String(v || "").toLowerCase().includes(qStr),
           )
         )
@@ -1602,7 +1706,32 @@ export async function simulate(path, b = {}) {
     if (b.hours && b.hours * 60 <= minutes * parts)
       fail("预计超过刷新时间，请调整");
 
-    const direct = b.kind === "tea";
+    const releaseMode = ["hold", "now", "schedule"].includes(b.releaseMode)
+      ? b.releaseMode
+      : b.kind === "tea"
+        ? "now"
+        : "hold";
+    const nowTs = now();
+    const rawWhen = b.when ? Number(b.when) : 0;
+    if (
+      rawWhen &&
+      (!Number.isFinite(rawWhen) || rawWhen > nowTs + 30 * 86400000)
+    )
+      fail("排期时间无效，仅支持 30 天内");
+    if (releaseMode === "schedule" && (!rawWhen || rawWhen <= nowTs))
+      fail("定时放出时间需晚于当前时间");
+    const baseStart =
+      releaseMode === "schedule"
+        ? rawWhen
+        : releaseMode === "now"
+          ? nowTs
+          : Math.max(nowTs, rawWhen || 0);
+    const direct = releaseMode === "now" && b.kind === "tea";
+    const scheduleShort =
+      b.kind !== "tea" &&
+      (releaseMode === "now" || releaseMode === "schedule");
+    const scheduleTea = b.kind === "tea" && releaseMode === "schedule";
+
     for (let i = 0; i < parts; i++)
       add(
         {
@@ -1613,7 +1742,13 @@ export async function simulate(path, b = {}) {
           expireLabel,
           shares,
           rawKeyCount: rawCodes.length,
-          when: (b.when || now()) + i * minutes * 60000,
+          initStatus: scheduleShort ? "scheduled" : "review",
+          hideUntilOpen:
+            releaseMode === "schedule" &&
+            b.kind !== "tea" &&
+            Boolean(b.hideUntilOpen),
+          autoTeaAt: scheduleTea ? baseStart : 0,
+          when: baseStart + i * minutes * 60000,
           fixed: fixed
             ? Math.floor(fixed / parts) +
               (i >= parts - (fixed % parts) ? 1 : 0)
@@ -1638,7 +1773,11 @@ export async function simulate(path, b = {}) {
     return ok(
       direct
         ? "已验证通过并直接放出到茶叶蛋共享池"
-        : "已存入鸡蛋留存处，可由本人或管理员手动放出",
+        : releaseMode === "schedule"
+          ? "已设好定时，到点将自动放出"
+          : releaseMode === "now"
+            ? "已放出并开放报名"
+            : "已存入鸡蛋留存处，可随时放出或设定时",
     );
   }
   if (act === "join") {
@@ -1647,7 +1786,7 @@ export async function simulate(path, b = {}) {
     if (
       !rights().member ||
       owns(x) ||
-      x.status !== "open" ||
+      !["open", "scheduled"].includes(x.status) ||
       x.frozen ||
       x.opens_at > now() ||
       settings.stop === "1" ||
@@ -1656,6 +1795,7 @@ export async function simulate(path, b = {}) {
     )
       fail("当前无法报名");
     if (x.question && !b.answer) fail("请先回答问题");
+    x.status = "open";
     x.tickets[who] ??= Math.random();
     x.ticketAt[who] ??= now();
     x.answers[who] = b.answer;
@@ -1671,7 +1811,7 @@ export async function simulate(path, b = {}) {
     if (
       !x ||
       !(who in x.tickets) ||
-      !["open", "paused"].includes(x.status) ||
+      !["open", "scheduled", "paused"].includes(x.status) ||
       x.frozen ||
       now() >= x.draw_at
     )
@@ -1706,6 +1846,7 @@ export async function simulate(path, b = {}) {
       at: now(),
       likes: [],
       share: b.share,
+      anon: !!b.anon,
       pinned: false,
     });
     return ok("感谢已送达");
@@ -1808,17 +1949,67 @@ export async function simulate(path, b = {}) {
     });
   else if (act === "approve") {
     if (!x || !(who === "admin" || owns(x)))
-      fail("仅管理员或投蛋人可手动放出");
+      fail("仅管理员或投蛋人可放出");
+    const reqWhen = b.when ? Number(b.when) : 0;
+    const curNow = now();
+    if (reqWhen && (!Number.isFinite(reqWhen) || reqWhen > curNow + 30 * 86400000))
+      fail("排期时间无效，仅支持 30 天内");
     if (x.kind === "tea") {
+      if (x.status !== "review") fail("该场次已放出");
+      if (reqWhen > curNow) {
+        x.opens_at = reqWhen;
+        x.draw_at = reqWhen + getRules().teaMin * 60000;
+        x.autoTeaAt = reqWhen;
+        delete x.autoTeaNote;
+        logAudit("schedule", x.id, String(reqWhen));
+        return ok("已设好定时，到点将自动放入茶叶蛋共享池");
+      }
+      delete x.autoTeaAt;
+      delete x.autoTeaNote;
       publish(x);
       return ok("已加入共享池");
     }
+    const unopened =
+      x.status === "scheduled" &&
+      curNow < x.opens_at &&
+      Object.keys(x.tickets).length === 0;
+    if (x.status !== "review" && !unopened)
+      fail("场次已开放，无法重新排期");
     const d = x.draw_at - x.opens_at;
-    x.opens_at = Math.max(b.when || x.opens_at, now());
+    x.opens_at = reqWhen > curNow ? reqWhen : curNow;
     x.draw_at = x.opens_at + d;
-    x.status = "open";
+    x.hideUntilOpen =
+      reqWhen > curNow
+        ? b.hideUntilOpen !== undefined
+          ? Boolean(b.hideUntilOpen)
+          : Boolean(x.hideUntilOpen)
+        : false;
+    x.status = "scheduled";
+    logAudit(x.opens_at > curNow ? "schedule" : "approve", x.id);
+    return ok(
+      x.opens_at > curNow ? "已设好定时，到点自动开放" : "已放出并开放报名",
+    );
+  } else if (act === "unschedule") {
+    if (!x || !(who === "admin" || owns(x)))
+      fail("仅管理员或投蛋人可取消定时");
+    const curNow = now();
+    const canShort =
+      x.kind !== "tea" &&
+      x.status === "scheduled" &&
+      curNow < x.opens_at &&
+      Object.keys(x.tickets).length === 0 &&
+      !x.frozen;
+    const canTea = x.kind === "tea" && x.status === "review" && Boolean(x.autoTeaAt);
+    if (!canShort && !canTea) fail("场次已开放或无法取消定时");
+    x.status = "review";
+    x.hideUntilOpen = false;
+    delete x.autoTeaAt;
+    delete x.autoTeaNote;
+    logAudit("unschedule", x.id);
+    return ok("已取消定时并退回鸡蛋留存处");
   } else if (act === "pause") x.status = "paused";
-  else if (act === "resume") x.status = "open";
+  else if (act === "resume")
+    x.status = x.opens_at > now() ? "scheduled" : "open";
   else if (act === "answers") {
     const list = Object.values(x.answers).filter(Boolean);
     return { msg: list.join(" · ") || "暂无回答", answers: list };

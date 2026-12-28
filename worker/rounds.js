@@ -1,5 +1,5 @@
 import { nonce, tag, wrap, unwrap } from "./crypto.js";
-import { fail, defaultDiscordAvatar } from "./discord.js";
+import { fail, defaultDiscordAvatar, Stop } from "./discord.js";
 import { alert, pool as recommend } from "./policy.js";
 import { invalidateGardenCache } from "./garden.js";
 import {
@@ -162,10 +162,50 @@ async function loadAdminStats(e, cooldown) {
   }
   return raw ? { ...raw, cooldown } : null;
 }
+async function releaseDueTea(e) {
+  const q = sql(e);
+  const row = await e.DB.prepare(
+    `select * from pools where status='review' and duration_preset='slow' and json_extract(rules_json,'$.autoTeaAt')<=${clock} order by json_extract(rules_json,'$.autoTeaAt'),id limit 1`,
+  ).first();
+  if (!row) return false;
+  const meta = JSON.parse(row.rules_json || "{}");
+  delete meta.autoTeaAt;
+  delete meta.autoTeaNote;
+  const teaRow = await e.DB.prepare(
+    "select cast(value as integer) v from settings where name='tea_min'",
+  ).first();
+  const teaMin =
+    teaRow && Number.isInteger(teaRow.v) && teaRow.v >= 10 && teaRow.v <= 1440
+      ? teaRow.v
+      : 300;
+  try {
+    const ops = [];
+    await publishTea(e, ops, row.id, row.donor, row.key_count, meta, teaMin);
+    await e.DB.batch(ops);
+    return true;
+  } catch (err) {
+    if (err instanceof Stop) {
+      meta.autoTeaNote =
+        err.message || "共享池暂不可合并，已保留在留存处等待手动放出";
+      await q(
+        "update pools set rules_json=? where id=? and status='review' and rules_json=?",
+        JSON.stringify(meta),
+        row.id,
+        row.rules_json,
+      ).run();
+      return true;
+    }
+    return false;
+  }
+}
 async function runSettleLoop(e, max) {
   let settledAny = false;
   for (let i = 0; i < max; i++) {
     if (!(await settle(e))) break;
+    settledAny = true;
+  }
+  for (let i = 0; i < max; i++) {
+    if (!(await releaseDueTea(e))) break;
     settledAny = true;
   }
   if (settledAny) {
@@ -599,19 +639,36 @@ async function donate(e, s, b, cfg, local = false) {
   if (kind === "tea") {
     b.fixed = cfg.teaCap;
     b.parts = 1;
-    b.when = 0;
     if (k > cfg.teaCap) fail(400, `茶叶蛋每轮最多 ${cfg.teaCap} 枚`);
   }
   const mult = bounded(b.mult || cfg.shortMult, 1, 20);
   const count = b.fixed
     ? bounded(b.fixed, k, 5000)
     : Math.min(5000, k * mult);
-  const direct = kind === "tea";
+  const releaseMode = ["hold", "now", "schedule"].includes(b.releaseMode)
+    ? b.releaseMode
+    : kind === "tea"
+      ? "now"
+      : "hold";
   const nowMs = Date.now();
   const rawWhen = b.when ? Number(b.when) : 0;
-  if (rawWhen && (!Number.isFinite(rawWhen) || rawWhen > nowMs + 30 * 86400000))
+  if (
+    rawWhen &&
+    (!Number.isFinite(rawWhen) || rawWhen > nowMs + 30 * 86400000)
+  )
     fail(400, "排期时间无效，仅支持 30 天内");
-  const when = Math.max(nowMs, rawWhen || 0);
+  if (releaseMode === "schedule" && (!rawWhen || rawWhen <= nowMs))
+    fail(400, "定时放出时间需晚于当前时间");
+  const when =
+    releaseMode === "schedule"
+      ? rawWhen
+      : releaseMode === "now"
+        ? nowMs
+        : Math.max(nowMs, rawWhen || 0);
+  const direct = releaseMode === "now" && kind === "tea";
+  const scheduleShort =
+    kind !== "tea" && (releaseMode === "now" || releaseMode === "schedule");
+  const scheduleTea = kind === "tea" && releaseMode === "schedule";
   const expiry = h ? nowMs + h * 3600000 : null;
   if (expiry && expiry <= when + minutes * 60000)
     fail(400, "预计开奖晚于刷新，请调整池型或排期");
@@ -654,6 +711,10 @@ async function donate(e, s, b, cfg, local = false) {
     expiry,
     units: b.fixed ? "固定人数" : mult + " 倍",
     kind,
+    ...(releaseMode === "schedule" && kind !== "tea" && b.hideUntilOpen
+      ? { hideUntilOpen: true }
+      : {}),
+    ...(scheduleTea ? { autoTeaAt: when } : {}),
   };
   const info = bundle(b, (msg) => fail(400, msg));
   if (kind === "tea") {
@@ -700,7 +761,7 @@ async function donate(e, s, b, cfg, local = false) {
         id,
         uid,
         title + (parts > 1 ? " · " + (j + 1) + "/" + parts : ""),
-        direct && kind !== "tea" ? "scheduled" : "review",
+        scheduleShort ? "scheduled" : "review",
         start,
         end,
         size,
@@ -749,11 +810,15 @@ async function donate(e, s, b, cfg, local = false) {
       ? `（已自动校验前 ${verify.checked} 枚，其余 ${verify.skipped} 枚未校验）`
       : `（本批 ${verify.skipped} 枚未自动校验）`
     : "";
+  const baseMsg = direct
+    ? "已验证通过并直接放出到茶叶蛋共享池"
+    : releaseMode === "schedule"
+      ? "已设好定时，到点将自动放出"
+      : releaseMode === "now"
+        ? "已放出并开放报名"
+        : "已存入鸡蛋留存处，可随时放出或设定时";
   return {
-    msg:
-      (direct
-        ? "已验证通过并直接放出到茶叶蛋共享池"
-        : "已存入鸡蛋留存处，可由本人或管理员手动放出") + note,
+    msg: baseMsg + note,
   };
 }
 const READ_ONLY_BUSINESS = new Set([
@@ -896,9 +961,9 @@ async function businessInner(e, s, p, b, local, r) {
  (select first_view is not null from vault where pool=p.id and winner=?1) claimed,
  (select feedback from vault where pool=p.id and winner=?1) feedback,
  (select status from reviews where pool=p.id and uid=?1) review
- from pools p where json_extract(rules_json,'$.merged') is null and (status<>'review' or donor=?1 or ?2)
+ from pools p where json_extract(rules_json,'$.merged') is null and ((status<>'review' and (coalesce(json_extract(rules_json,'$.hideUntilOpen'),0)=0 or opens_at<=${clock})) or donor=?1 or ?2)
  and (?3='all' or (?3='mine' and (donor=?1 or exists(select 1 from json_each(p.rules_json,'$.roster') where value->>'$.uid'=?1) or exists(select 1 from tickets where pool=p.id and uid=?1))) or (?3='claim' and exists(select 1 from vault where pool=p.id and winner=?1)))
- order by case when status in ('open','scheduled') then 0 when status in ('paused','closed') then 1 when status='review' then 2 else 3 end, case when status in ('open','scheduled','paused','closed') then draw_at else -coalesce(closed_at,draw_at) end limit 50 offset ?4`,
+ order by case when status in ('open','scheduled') and opens_at<=${clock} then 0 when status in ('open','scheduled','paused','closed') then 1 when status='review' then 2 else 3 end, case when status in ('open','scheduled') and opens_at>${clock} then opens_at when status in ('open','scheduled','paused','closed') then draw_at else -coalesce(closed_at,draw_at) end limit 50 offset ?4`,
       uid,
       +staff,
       p.claimOnly ? "claim" : b.mine ? "mine" : "all",
@@ -949,10 +1014,15 @@ async function businessInner(e, s, p, b, local, r) {
           ).all()
         ).results.map(({ userIdentity, ...rv }) => {
           let userName = rv.uid;
+          let userUsername = "";
           try {
-            if (userIdentity) userName = JSON.parse(userIdentity).name || rv.uid;
+            if (userIdentity) {
+              const idObj = JSON.parse(userIdentity);
+              userName = idObj.name || rv.uid;
+              userUsername = idObj.username || "";
+            }
           } catch {}
-          return { ...rv, userName };
+          return { ...rv, userName, userUsername };
         })
       : [];
     const stats = observe ? await loadAdminStats(e, cooldown) : null;
@@ -965,14 +1035,19 @@ async function businessInner(e, s, p, b, local, r) {
       rows: results.map(({ rules_json, authorIdentity, ...x }) => {
         const parsed = JSON.parse(rules_json);
         let authorName = x.author || undefined;
+        let authorUsername;
+        let authorNick;
         if (staff && authorIdentity) {
           try {
-            authorName = JSON.parse(authorIdentity).name || x.author;
+            const idObj = JSON.parse(authorIdentity);
+            authorName = idObj.name || x.author;
+            authorUsername = idObj.username || undefined;
+            authorNick = idObj.nick || undefined;
           } catch {}
         }
         return {
           ...x,
-          ...(staff ? { authorName } : {}),
+          ...(staff ? { authorName, authorUsername, authorNick } : {}),
           ...parsed,
           roster: staff ? parsed.roster : undefined,
         };
@@ -1365,6 +1440,36 @@ async function businessInner(e, s, p, b, local, r) {
       a.status === "review"
     ) {
       requireOk(staff || a.donor === uid, "仅管理员或投蛋人可放出");
+      const nowTea = Date.now();
+      const reqWhen = b.when ? Number(b.when) : 0;
+      if (
+        reqWhen &&
+        (!Number.isFinite(reqWhen) || reqWhen > nowTea + 30 * 86400000)
+      )
+        fail(400, "排期时间无效，仅支持 30 天内");
+      const mTea = JSON.parse(a.rules_json);
+      delete mTea.autoTeaAt;
+      delete mTea.autoTeaNote;
+      if (reqWhen > nowTea) {
+        mTea.autoTeaAt = reqWhen;
+        await commit(
+          e,
+          [
+            q(
+              "update pools set opens_at=?,draw_at=?,rules_json=? where id=? and status='review' and rules_json=?",
+              reqWhen,
+              reqWhen + cfg.teaMin * 60000,
+              JSON.stringify(mTea),
+              id,
+              a.rules_json,
+            ),
+            q(guard("changes()=1")),
+            audit(q, uid, "schedule", id, String(reqWhen)),
+          ],
+          "场次状态已变化，请刷新后重试",
+        );
+        return { msg: "已设好定时，到点将自动放入茶叶蛋共享池" };
+      }
       const ops = [audit(q, uid, action, id)];
       await publishTea(
         e,
@@ -1372,11 +1477,50 @@ async function businessInner(e, s, p, b, local, r) {
         id,
         a.donor,
         a.key_count,
-        JSON.parse(a.rules_json),
+        mTea,
         cfg.teaMin,
       );
       await commit(e, ops, "共享池状态已变化，请刷新后重试");
       return { msg: "已加入茶叶蛋共享池" };
+    }
+    if (action === "unschedule") {
+      requireOk(staff || (!roster && a.donor === uid), "仅管理员或投蛋人可取消定时");
+      const mUn = JSON.parse(a.rules_json);
+      const nowUn = Date.now();
+      const canUnscheduleShort =
+        a.duration_preset !== "slow" &&
+        a.status === "scheduled" &&
+        a.current_count === 0 &&
+        a.opens_at > nowUn &&
+        !mUn.frozen;
+      const canUnscheduleTea =
+        a.duration_preset === "slow" &&
+        a.status === "review" &&
+        Boolean(mUn.autoTeaAt);
+      requireOk(
+        canUnscheduleShort || canUnscheduleTea,
+        "场次已开放或无法取消定时",
+      );
+      delete mUn.hideUntilOpen;
+      delete mUn.autoTeaAt;
+      delete mUn.autoTeaNote;
+      await commit(
+        e,
+        [
+          q(
+            `update pools set status='review',rules_json=? where id=? and status=? and rules_json=? and current_count=0 and (? or opens_at>${clock})`,
+            JSON.stringify(mUn),
+            id,
+            a.status,
+            a.rules_json,
+            +canUnscheduleTea,
+          ),
+          q(guard("changes()=1")),
+          audit(q, uid, "unschedule", id),
+        ],
+        "场次已开放或状态已变化，请刷新核对",
+      );
+      return { msg: "已取消定时并退回鸡蛋留存处" };
     }
     if (action === "draw_now") {
       requireOk(p.admin, "仅管理员可手动提前开奖");
@@ -1432,14 +1576,26 @@ async function businessInner(e, s, p, b, local, r) {
         "已封盘",
       );
       if (action === "approve") {
-        requireOk((staff || a.donor === uid) && state === "review", "仅管理员或投蛋人可手动放出留存场次");
+        const unopenedScheduled =
+          state === "scheduled" && now < a.opens_at && a.current_count === 0;
+        requireOk(
+          (staff || a.donor === uid) &&
+            (state === "review" || unopenedScheduled),
+          "仅管理员或投蛋人可放出或调整未开放场次",
+        );
         const dur = end - start;
         const reqWhen = b.when ? Number(b.when) : 0;
         if (reqWhen && (!Number.isFinite(reqWhen) || reqWhen > now + 30 * 86400000))
           fail(400, "排期时间无效，仅支持 30 天内");
-        start = Math.max(now, reqWhen || start);
+        start = reqWhen > now ? reqWhen : now;
         end = start + dur;
         requireOk(!m.expiry || end < m.expiry, "超过刷新时间，需重新投蛋");
+        if (reqWhen > now && b.hideUntilOpen !== undefined) {
+          if (b.hideUntilOpen) m.hideUntilOpen = true;
+          else delete m.hideUntilOpen;
+        } else if (reqWhen <= now) {
+          delete m.hideUntilOpen;
+        }
         state = "scheduled";
       } else if (action === "note") m.note = txt(b.note, 200);
       else if (action === "pause" && ["scheduled", "open"].includes(state))
@@ -1450,7 +1606,7 @@ async function businessInner(e, s, p, b, local, r) {
     }
     const ops = [
       q(
-        `update pools set status=?,opens_at=?,draw_at=?,closed_at=?,rules_json=? where id=? and status=? and rules_json=? and opens_at=? and draw_at=? and ( ? or draw_at>${clock})`,
+        `update pools set status=?,opens_at=?,draw_at=?,closed_at=?,rules_json=? where id=? and status=? and rules_json=? and opens_at=? and draw_at=? and (? or draw_at>${clock}) and (? or (current_count=0 and opens_at>${clock}))`,
         state,
         start,
         end,
@@ -1462,9 +1618,16 @@ async function businessInner(e, s, p, b, local, r) {
         a.opens_at,
         a.draw_at,
         +(!!frozen || action === "freeze" || a.status === "review"),
+        +(action !== "approve" || a.status === "review"),
       ),
       q(guard("changes()=1")),
-      audit(q, uid, action, id, txt(b.reason)),
+      audit(
+        q,
+        uid,
+        action === "approve" && start > now ? "schedule" : action,
+        id,
+        action === "approve" && start > now ? String(start) : txt(b.reason),
+      ),
     ];
     if (state === "withdrawn")
       ops.push(
@@ -1474,6 +1637,11 @@ async function businessInner(e, s, p, b, local, r) {
         ),
       );
     await commit(e, ops, "场次状态已变化或已封盘，请刷新核对");
+    if (action === "approve") {
+      return {
+        msg: start > now ? "已设好定时，到点自动开放" : "已放出并开放报名",
+      };
+    }
   }
   return { msg: "操作已保存" };
 }

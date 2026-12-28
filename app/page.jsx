@@ -16,6 +16,7 @@ import {
   AdminMembersAndLogs,
   AdminRulesForm,
   AdminPresetCopy,
+  fmtUserLabel,
 } from "./admin.jsx";
 import { AdminInspectorModal } from "./admin-detail.jsx";
 
@@ -174,6 +175,9 @@ function PoolTitleBadge({
 
 const INITIAL_DRAFT = {
   kind: "normal",
+  releaseMode: "default",
+  scheduleAt: "",
+  hideUntilOpen: false,
   shares: 1,
   modelItems: [],
   customModel: "",
@@ -202,20 +206,17 @@ function fmtTime(t) {
   });
 }
 
-function defaultDateTimeLocal(minutesAhead = 10) {
-  const d = new Date(Date.now() + minutesAhead * 60000);
-  const pad = (n) => String(n).padStart(2, "0");
-  return (
-    d.getFullYear() +
-    "-" +
-    pad(d.getMonth() + 1) +
-    "-" +
-    pad(d.getDate()) +
-    "T" +
-    pad(d.getHours()) +
-    ":" +
-    pad(d.getMinutes())
-  );
+function scheduleQuickValue(preset) {
+  const now = Date.now();
+  if (preset === "hour") {
+    const d = new Date(now);
+    d.setSeconds(0, 0);
+    d.setMinutes(0);
+    d.setHours(d.getHours() + 1);
+    if (d.getTime() - now < 5 * 60000) d.setHours(d.getHours() + 1);
+    return toLocalInputValue(d);
+  }
+  return toLocalInputValue(new Date(now + Number(preset) * 60000));
 }
 
 async function call(path, data) {
@@ -263,8 +264,12 @@ async function call(path, data) {
 
 function getPoolState(x, nowTs) {
   if (x.frozen) return { label: "异常冻结", badge: "badge-err", group: "other" };
-  if (x.status === "review")
+  if (x.status === "review") {
+    if (x.autoTeaAt && x.autoTeaAt > nowTs) {
+      return { label: "定时待放", badge: "badge-wait", group: "review" };
+    }
     return { label: "鸡蛋留存处", badge: "badge-wait", group: "review" };
+  }
   if (x.status === "settled")
     return { label: "已开奖", badge: "badge-done", group: "settled" };
   if (x.status === "withdrawn")
@@ -274,7 +279,11 @@ function getPoolState(x, nowTs) {
   if (x.status === "paused")
     return { label: "暂停报名", badge: "badge-wait", group: "active" };
   if (x.opens_at > nowTs)
-    return { label: "未开放", badge: "badge-wait", group: "active" };
+    return {
+      label: x.hideUntilOpen ? "定时待开 · 到点公开" : "定时待开",
+      badge: "badge-wait",
+      group: "active",
+    };
   if (x.current_count >= x.max_participants)
     return { label: "已满员", badge: "badge-wait", group: "active" };
   return { label: "可报名", badge: "badge-open", group: "joinable" };
@@ -431,8 +440,26 @@ function DonateForm({
     update({ modelItems: next, customModel: "" });
   };
 
+  const effectiveRelease =
+    draft.releaseMode === "default" || !draft.releaseMode
+      ? draft.kind === "tea"
+        ? "now"
+        : "hold"
+      : draft.releaseMode;
+  const scheduledTs =
+    effectiveRelease === "schedule" && draft.scheduleAt
+      ? new Date(draft.scheduleAt).getTime()
+      : 0;
+  const nowRender = Date.now();
+  const invalidSchedule =
+    effectiveRelease === "schedule" &&
+    (!Number.isFinite(scheduledTs) ||
+      scheduledTs <= nowRender ||
+      scheduledTs > nowRender + 30 * 86400000);
+
   const hasValidationError =
     missingSpec ||
+    invalidSchedule ||
     parsed.total === 0 ||
     parsed.tooLong > 0 ||
     parsed.nonTest > 0 ||
@@ -450,6 +477,14 @@ function DonateForm({
       .slice(0, 200);
     const payload = {
       kind: draft.kind,
+      releaseMode: effectiveRelease,
+      ...(effectiveRelease === "schedule"
+        ? {
+            when: scheduledTs,
+            hideUntilOpen:
+              draft.kind !== "tea" && Boolean(draft.hideUntilOpen),
+          }
+        : {}),
       title: previewBaseTitle,
       modelItems: normalizedItems,
       expireLabel: resolvedExpire,
@@ -495,7 +530,13 @@ function DonateForm({
               type="button"
               className={draft.kind === k ? "on" : "lite"}
               key={k}
-              onClick={() => update({ kind: k })}
+              onClick={() =>
+                update({
+                  kind: k,
+                  releaseMode:
+                    draft.releaseMode === "schedule" ? "schedule" : "default",
+                })
+              }
             >
               {v}
             </button>
@@ -503,9 +544,98 @@ function DonateForm({
         </div>
         <p className="muted">
           {draft.kind === "tea"
-            ? `共享同一轮，${teaCap} 个报名位，满员即开，最长 ${teaMin >= 60 && teaMin % 60 === 0 ? teaMin / 60 + " 小时" : teaMin + " 分钟"}。验证 Key 通过后直接放出到当前共享池。`
-            : `验证 Key 通过后存入「鸡蛋留存处」，可由你本人或管理员手动放出；放出后 ${draft.kind === "flash" ? flashMin : normalMin} 分钟开奖，${shortFullAction === "draw" ? "满员立刻开奖" : "满员锁定等截止"}。`}
+            ? `共享同一轮，${teaCap} 个报名位，满员即开，最长 ${teaMin >= 60 && teaMin % 60 === 0 ? teaMin / 60 + " 小时" : teaMin + " 分钟"}。`
+            : `放出后 ${draft.kind === "flash" ? flashMin : normalMin} 分钟开奖，${shortFullAction === "draw" ? "满员立刻开奖" : "满员锁定等截止"}。`}
         </p>
+
+        <div style={{ margin: "12px 0 8px" }}>
+          <b>放出时间</b>
+          <div className="filters">
+            {(draft.kind === "tea"
+              ? [
+                  ["now", "立即放入共享池"],
+                  ["schedule", "定时放入"],
+                  ["hold", "先存留存处"],
+                ]
+              : [
+                  ["hold", "先存留存处"],
+                  ["schedule", "定时放出"],
+                  ["now", "立即放出"],
+                ]
+            ).map(([val, label]) => (
+              <button
+                type="button"
+                key={val}
+                className={effectiveRelease === val ? "on" : "lite"}
+                onClick={() =>
+                  update({
+                    releaseMode: val,
+                    scheduleAt:
+                      val === "schedule" && !draft.scheduleAt
+                        ? scheduleQuickValue(30)
+                        : draft.scheduleAt,
+                  })
+                }
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {effectiveRelease === "schedule" && (
+            <div>
+              <div className="filters" style={{ alignItems: "center" }}>
+                {[
+                  [10, "10分钟后"],
+                  [30, "30分钟后"],
+                  [60, "1小时后"],
+                  ["hour", "下个整点"],
+                ].map(([preset, label]) => (
+                  <button
+                    type="button"
+                    key={preset}
+                    className="lite"
+                    onClick={() =>
+                      update({ scheduleAt: scheduleQuickValue(preset) })
+                    }
+                  >
+                    {label}
+                  </button>
+                ))}
+                <input
+                  type="datetime-local"
+                  className="compact-dt"
+                  required
+                  value={draft.scheduleAt}
+                  onClick={(ev) => {
+                    try {
+                      ev.currentTarget.showPicker?.();
+                    } catch {}
+                  }}
+                  onChange={(ev) => update({ scheduleAt: ev.target.value })}
+                />
+              </div>
+              {draft.kind !== "tea" && (
+                <p style={{ margin: "4px 0 4px" }}>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.hideUntilOpen)}
+                      onChange={(ev) =>
+                        update({ hideUntilOpen: ev.target.checked })
+                      }
+                    />
+                    到点前不在大厅展示预告
+                  </label>
+                </p>
+              )}
+              {invalidSchedule && (
+                <small className="err-text" style={{ display: "block" }}>
+                  请选择晚于当前且在 30 天内的放出时间
+                </small>
+              )}
+            </div>
+          )}
+        </div>
 
         <div style={{ margin: "12px 0 8px" }}>
           <b>署名方式</b>
@@ -1029,7 +1159,13 @@ function DonateForm({
             className="on"
             disabled={submitting || hasValidationError}
           >
-            {submitting ? "正在验证 Key 并提交…" : "确认投蛋"}
+            {submitting
+              ? "正在验证 Key 并提交…"
+              : effectiveRelease === "schedule"
+                ? "确认定时投蛋"
+                : effectiveRelease === "now"
+                  ? "确认并立即放出"
+                  : "确认投蛋"}
           </button>
           {(draft.codes || draft.baseUrl || pick.length > 0) && (
             <button
@@ -1204,6 +1340,10 @@ export default function Page() {
 
   const askInput = useCallback((opts) => {
     setModal({ kind: "input", ...opts });
+  }, []);
+
+  const askSchedule = useCallback((opts) => {
+    setModal({ kind: "schedule", ...opts });
   }, []);
 
   const load = useCallback(
@@ -1473,8 +1613,19 @@ export default function Page() {
     let soonest = Infinity;
     let soonestKey = "";
     for (const x of data.rows) {
-      if (x.frozen || x.status === "settled" || x.status === "withdrawn" || x.status === "review")
+      if (x.frozen || x.status === "settled" || x.status === "withdrawn")
         continue;
+      if (x.status === "review") {
+        if (!x.autoTeaAt) continue;
+        const k = x.id + ":" + x.autoTeaAt + ":autotea";
+        if (x.autoTeaAt <= nowTs) {
+          schedulePoolRefresh(k);
+        } else if (x.autoTeaAt < soonest) {
+          soonest = x.autoTeaAt;
+          soonestKey = k;
+        }
+        continue;
+      }
       const target = x.opens_at > nowTs ? x.opens_at : x.closed_at || x.draw_at;
       const k = x.id + ":" + target + ":" + x.status;
       if (target <= nowTs) {
@@ -1915,6 +2066,9 @@ export default function Page() {
           x.baseTitle,
           x.alias,
           x.authorName,
+          x.authorUsername,
+          x.authorUsername ? "@" + x.authorUsername : "",
+          x.authorNick,
           x.author,
           x.note,
           x.expireLabel,
@@ -2460,7 +2614,7 @@ export default function Page() {
                           className="link-btn"
                           onClick={() => openUserDetail(v.uid)}
                         >
-                          {v.userName || v.uid} ({v.uid})
+                          {fmtUserLabel(v.userName, v.userUsername, v.uid)} ({v.uid})
                         </button>
                       </div>
                       <span className="chip badge-wait">
@@ -2475,7 +2629,7 @@ export default function Page() {
                       </span>
                     </div>
                     <p className="muted">
-                      UID：{v.uid} · 原因：{v.reason}
+                      Discord ID：{v.uid} · 原因：{v.reason}
                       {v.feedback
                         ? " · " +
                           { ok: "反馈正常", invalid: "反馈失效" }[v.feedback]
@@ -2943,13 +3097,20 @@ export default function Page() {
                 const id = x.id;
                 const state = meta.label;
                 const pending = x.status === "review";
+                const scheduledTea = Boolean(
+                  pending && x.autoTeaAt && x.autoTeaAt > nowTs,
+                );
                 const settled = x.status === "settled";
                 const paused = x.status === "paused";
                 const waiting = x.opens_at > nowTs;
                 const shared = x.kind === "tea" && !pending;
-                const timerTarget = waiting ? x.opens_at : x.draw_at;
+                const timerTarget = scheduledTea
+                  ? x.autoTeaAt
+                  : waiting
+                    ? x.opens_at
+                    : x.draw_at;
                 const showTimer =
-                  !pending &&
+                  (!pending || scheduledTea) &&
                   !settled &&
                   !x.frozen &&
                   x.status !== "withdrawn" &&
@@ -3007,9 +3168,9 @@ export default function Page() {
                             type="button"
                             className="link-btn"
                             onClick={() => openUserDetail(x.author)}
-                            title="查看真实发蛋人画像"
+                            title={`查看真实发蛋人画像 (Discord ID: ${x.author})`}
                           >
-                            真实：{x.authorName || x.author}
+                            真实：{fmtUserLabel(x.authorName, x.authorUsername, x.author)}
                           </button>
                         )}
                       </div>
@@ -3046,14 +3207,26 @@ export default function Page() {
                       />
                     </h2>
                     {x.note && <p style={{ fontSize: 14.5 }}>{x.note}</p>}
-
-                    {Boolean(x.comments) &&
-                    g.threads?.some((v) => v.pool === x.id) ? (
-                      <small>
-                        来自队伍的感谢 ·{" "}
-                        {g.threads.find((v) => v.pool === x.id).body}
+                    {pending && x.autoTeaNote && (
+                      <small className="err-text" style={{ display: "block", marginBottom: 4 }}>
+                        定时未能自动合入：{x.autoTeaNote}
                       </small>
-                    ) : null}
+                    )}
+
+                    {(() => {
+                      const firstMsg = Boolean(x.comments)
+                        ? g.threads?.find((v) => v.pool === x.id)
+                        : null;
+                      if (!firstMsg) return null;
+                      const whoLabel = firstMsg.anon
+                        ? "匿名"
+                        : firstMsg.authorName || "成员";
+                      return (
+                        <small>
+                          {whoLabel}：{firstMsg.body}
+                        </small>
+                      );
+                    })()}
 
                     {compactSettled ? (
                       <small style={{ display: "block", marginTop: 4 }}>
@@ -3075,10 +3248,20 @@ export default function Page() {
                             <Countdown
                               target={timerTarget}
                               offset={offset}
-                              prefix={waiting ? "距开放 " : ""}
+                              prefix={
+                                scheduledTea
+                                  ? "距放出 "
+                                  : waiting
+                                    ? "距开放 "
+                                    : ""
+                              }
                               onExpire={() =>
                                 schedulePoolRefresh(
-                                  id + ":" + timerTarget + ":" + x.status,
+                                  id +
+                                    ":" +
+                                    timerTarget +
+                                    ":" +
+                                    (scheduledTea ? "autotea" : x.status),
                                 )
                               }
                             />
@@ -3285,36 +3468,111 @@ export default function Page() {
                               >
                                 {pendingKey === "approve:" + id
                                   ? "放出中…"
-                                  : "手动放出"}
+                                  : "立即放出"}
                               </button>
-                              {admin && x.kind !== "tea" && (
+                              <button
+                                type="button"
+                                className="lite btn-sm"
+                                disabled={pendingKey === "approve:" + id}
+                                onClick={() =>
+                                  askSchedule({
+                                    title: scheduledTea
+                                      ? "修改定时放入时间"
+                                      : "定时放出场次",
+                                    message:
+                                      x.kind === "tea"
+                                        ? "到点将自动合入当时的茶叶蛋共享池（无活跃轮则自动开新轮）。"
+                                        : "到点将自动开放报名并开始倒计时。",
+                                    isTea: x.kind === "tea",
+                                    defaultTs: scheduledTea ? x.autoTeaAt : 0,
+                                    defaultHide: Boolean(x.hideUntilOpen),
+                                    confirmLabel: "确认定时",
+                                    onConfirm: ({ when, hideUntilOpen }) =>
+                                      change(
+                                        "approve",
+                                        { when, hideUntilOpen },
+                                        "approve:" + id,
+                                      ),
+                                  })
+                                }
+                              >
+                                {scheduledTea ? "改定时" : "定时放出"}
+                              </button>
+                              {scheduledTea && (
+                                <button
+                                  type="button"
+                                  className="lite btn-sm"
+                                  disabled={pendingKey === "unschedule:" + id}
+                                  onClick={() =>
+                                    change("unschedule", {}, "unschedule:" + id)
+                                  }
+                                >
+                                  {pendingKey === "unschedule:" + id
+                                    ? "取消中…"
+                                    : "取消定时"}
+                                </button>
+                              )}
+                            </>
+                          )}
+
+                          {(staff || Boolean(x.own)) &&
+                            !pending &&
+                            !shared &&
+                            waiting &&
+                            !settled &&
+                            !x.frozen &&
+                            x.status === "scheduled" &&
+                            x.current_count === 0 && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="on btn-sm"
+                                  disabled={pendingKey === "approve:" + id}
+                                  onClick={() =>
+                                    change("approve", {}, "approve:" + id)
+                                  }
+                                >
+                                  {pendingKey === "approve:" + id
+                                    ? "放出中…"
+                                    : "立即放出"}
+                                </button>
                                 <button
                                   type="button"
                                   className="lite btn-sm"
                                   disabled={pendingKey === "approve:" + id}
                                   onClick={() =>
-                                    askInput({
-                                      title: "排期放出场次",
-                                      message:
-                                        "选择未来开放时间（30天内），留空则立刻开放。",
-                                      inputType: "datetime-local",
-                                      confirmLabel: "确认排期放出",
-                                      onConfirm: (val) => {
-                                        const ts = val ? new Date(val).getTime() : 0;
+                                    askSchedule({
+                                      title: "修改定时开放时间",
+                                      message: "场次尚未开放报名，可随时调整开放时间。",
+                                      isTea: false,
+                                      defaultTs: x.opens_at,
+                                      defaultHide: Boolean(x.hideUntilOpen),
+                                      confirmLabel: "保存时间",
+                                      onConfirm: ({ when, hideUntilOpen }) =>
                                         change(
                                           "approve",
-                                          ts > Date.now() ? { when: ts } : {},
+                                          { when, hideUntilOpen },
                                           "approve:" + id,
-                                        );
-                                      },
+                                        ),
                                     })
                                   }
                                 >
-                                  排期放出
+                                  改定时
                                 </button>
-                              )}
-                            </>
-                          )}
+                                <button
+                                  type="button"
+                                  className="lite btn-sm"
+                                  disabled={pendingKey === "unschedule:" + id}
+                                  onClick={() =>
+                                    change("unschedule", {}, "unschedule:" + id)
+                                  }
+                                >
+                                  {pendingKey === "unschedule:" + id
+                                    ? "退回中…"
+                                    : "取消定时"}
+                                </button>
+                              </>
+                            )}
 
                           {Boolean(shared) &&
                             !!x.own &&
@@ -3407,7 +3665,7 @@ export default function Page() {
                         {(canManageActive || showAdminDelete) && (
                           <div className="manage-bar">
                             <div className="manage-group">
-                              {canManageActive && !pending && (
+                              {canManageActive && !pending && (!waiting || paused) && (
                                 <button
                                   type="button"
                                   className="lite"
@@ -3447,7 +3705,7 @@ export default function Page() {
                                   改说明
                                 </button>
                               )}
-                              {canManageActive && admin && !pending && (
+                              {canManageActive && admin && !pending && !waiting && (
                                 <button
                                   type="button"
                                   className="on"

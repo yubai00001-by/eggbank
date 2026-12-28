@@ -1,5 +1,5 @@
 import { nonce } from "./crypto.js";
-import { fail } from "./discord.js";
+import { fail, defaultDiscordAvatar } from "./discord.js";
 import { parsePresetBank } from "./preset-copy.js";
 const ready =
   "p.status in ('scheduled','open','paused','closed','settled') and p.opens_at<=unixepoch('subsec')*1000";
@@ -147,11 +147,45 @@ export async function garden(e, user = null, ids = []) {
   if (user && Array.isArray(ids) && ids.length > 0) {
     const uid = user.uid || "";
     const res = await e.DB.prepare(
-      `with board as (select c.pool,c.id,c.body,c.at,c.pinned,c.share,c.uid=?1 mine,(select count(*) from likes where comment=c.id) hearts, exists(select 1 from likes where comment=c.id and uid=?1) liked,row_number() over(partition by c.pool order by c.pinned desc,c.at desc) n from comments c join pools p on p.id=c.pool where c.hidden=0 and ${enabled} and c.pool in (select value from json_each(?2))) select * from board where n<=20 order by pinned desc,at desc`,
+      `with board as (
+        select c.pool,c.id,c.body,c.at,c.pinned,c.share,c.anon,c.uid=?1 mine,
+          case when c.anon=0 then ev.detail end authorIdentity,
+          case when c.anon=0 then c.uid end authorUid,
+          (select count(*) from likes where comment=c.id) hearts,
+          exists(select 1 from likes where comment=c.id and uid=?1) liked,
+          row_number() over(partition by c.pool order by c.pinned desc,c.at desc) n
+        from comments c
+        join pools p on p.id=c.pool
+        left join events ev on ev.id='identity:'||c.uid and c.anon=0
+        where c.hidden=0 and ${enabled} and c.pool in (select value from json_each(?2))
+      )
+      select * from board where n<=20 order by pinned desc,at desc`,
     )
       .bind(uid, JSON.stringify(ids))
       .all();
-    threads = res.results;
+    threads = res.results.map(({ authorIdentity, authorUid, ...row }) => {
+      if (row.anon) {
+        return { ...row, anon: 1, authorName: "", authorAvatar: null };
+      }
+      let authorName = "";
+      let authorAvatar = null;
+      if (authorIdentity) {
+        try {
+          const obj = JSON.parse(authorIdentity);
+          authorName = obj.name || "";
+          authorAvatar = obj.avatar || null;
+        } catch {}
+      }
+      if (!authorAvatar && authorUid) {
+        authorAvatar = defaultDiscordAvatar(authorUid);
+      }
+      return {
+        ...row,
+        anon: 0,
+        authorName: safe(authorName) || "社区成员",
+        authorAvatar,
+      };
+    });
   }
   return {
     config: pub.config,
@@ -196,11 +230,12 @@ async function interactInner(e, s, p, b) {
     if (!text || text.length > 120 || text !== safe(text))
       fail(400, "请写 1–120 字，不含链接、联系方式或长号码");
     result = await q(
-      `insert into comments(id,pool,uid,body,share,at) select ?,p.id,?,?,?,? from pools p where p.id=? and ${enabled} and (select count(*) from comments where pool=p.id and uid=?)<3`,
+      `insert into comments(id,pool,uid,body,share,anon,at) select ?,p.id,?,?,?,?,? from pools p where p.id=? and ${enabled} and (select count(*) from comments where pool=p.id and uid=?)<3`,
       nonce(),
       uid,
       text,
       +!!b.share,
+      +!!b.anon,
       Date.now(),
       id,
       uid,

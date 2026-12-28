@@ -54,6 +54,16 @@ export const token = (e, args, send) =>
 export const headers = (t) => ({
   headers: { Authorization: "Bearer " + t.access_token },
 });
+export function extractDiscordIdentity(user, nick = "") {
+  if (!user?.username) return null;
+  const cleanNick = typeof nick === "string" ? nick.trim().slice(0, 40) : "";
+  return {
+    name: user.global_name || user.username,
+    username: user.username,
+    ...(cleanNick ? { nick: cleanNick } : {}),
+    avatar: discordAvatar(user),
+  };
+}
 export async function member(e, id, t, send) {
   const m = await discord(
     "users/@me/guilds/" + e.REQUIRED_GUILD_ID + "/member",
@@ -62,7 +72,10 @@ export async function member(e, id, t, send) {
   );
   if ((m.user && m.user.id !== id) || !Array.isArray(m.roles))
     fail(503, "成员信息异常");
-  return m.pending ? [] : m.roles;
+  const roles = m.pending ? [] : m.roles;
+  const profile = extractDiscordIdentity(m.user, m.nick);
+  if (profile) roles.profile = profile;
+  return roles;
 }
 export function defaultDiscordAvatar(uid, discriminator) {
   if (

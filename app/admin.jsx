@@ -7,6 +7,8 @@ import {
 
 const EVENT_LABELS = {
   approve: "手动放出",
+  schedule: "定时排期",
+  unschedule: "取消定时",
   withdraw: "撤回场次",
   delete: "删除场次",
   delete_inventory: "清理库存",
@@ -65,6 +67,14 @@ function fmtShort(t) {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+export function fmtUserLabel(name, username, uid = "") {
+  const n = String(name || uid || "").trim();
+  const u = String(username || "").trim();
+  if (!u) return n;
+  if (!n || n.toLowerCase() === u.toLowerCase()) return "@" + u;
+  return `${n} (@${u})`;
 }
 
 function downloadCsv(filename, headers, rows) {
@@ -290,10 +300,11 @@ export function AdminClusters({ clusters = [], onOpenUser, onOpenPool }) {
                     key={m.uid}
                     type="button"
                     className="link-btn"
+                    title={m.uid ? `Discord ID: ${m.uid}` : undefined}
                     onClick={() => onOpenUser?.(m.uid)}
                   >
                     <AvatarImg src={m.avatar} uid={m.uid} size={16} />
-                    {m.name}
+                    {fmtUserLabel(m.name, m.username, m.uid)}
                     {m.winsTotal > 0 ? ` (中${m.winsTotal})` : ""}
                     {m.banned ? " [封]" : ""}
                   </button>
@@ -381,8 +392,10 @@ export function AdminLedger({
       x.models,
       x.baseUrl,
       x.donorName,
+      x.donorUsername ? "@" + x.donorUsername : "",
       x.donor,
       x.winnerName || "",
+      x.winnerUsername ? "@" + x.winnerUsername : "",
       x.winner || "",
       x.firstView ? fmtShort(x.firstView) : x.winner ? "未领取" : x.pool ? "待抽" : "退回库存",
       x.feedback === "ok" ? "可用" : x.feedback === "invalid" ? "失效" : "",
@@ -397,10 +410,12 @@ export function AdminLedger({
         "脱敏Key",
         "模型",
         "接口地址",
-        "投蛋人",
-        "投蛋UID",
-        "中奖人",
-        "中奖UID",
+        "投蛋昵称",
+        "投蛋Username",
+        "投蛋DiscordID",
+        "中奖昵称",
+        "中奖Username",
+        "中奖DiscordID",
         "状态",
         "反馈",
         "风控",
@@ -445,7 +460,7 @@ export function AdminLedger({
         }}
       >
         <input
-          placeholder="搜昵称 / UID / 场次标题 / 场次 ID…"
+          placeholder="搜 @username / 昵称 / Discord ID / 场次标题或 ID…"
           value={query}
           onChange={(ev) => setQuery(ev.target.value)}
         />
@@ -568,10 +583,11 @@ export function AdminLedger({
                 <button
                   type="button"
                   className="link-btn"
+                  title={`Discord ID: ${x.donor}`}
                   onClick={() => onOpenUser?.(x.donor)}
                 >
                   <AvatarImg src={x.donorAvatar} uid={x.donor} size={16} />
-                  {x.donorName}
+                  {fmtUserLabel(x.donorName, x.donorUsername, x.donor)}
                 </button>
                 {x.winner && (
                   <>
@@ -579,10 +595,11 @@ export function AdminLedger({
                     <button
                       type="button"
                       className="link-btn"
+                      title={`Discord ID: ${x.winner}`}
                       onClick={() => onOpenUser?.(x.winner)}
                     >
                       <AvatarImg src={x.winnerAvatar} uid={x.winner} size={16} />
-                      {x.winnerName} ({x.winner})
+                      {fmtUserLabel(x.winnerName, x.winnerUsername, x.winner)} ({x.winner})
                     </button>
                   </>
                 )}
@@ -752,9 +769,10 @@ export function AdminSuggestions({
                     <button
                       type="button"
                       className="link-btn"
+                      title={`Discord ID: ${s.uid}`}
                       onClick={() => onOpenUser?.(s.uid)}
                     >
-                      {s.authorName} ({s.uid})
+                      {fmtUserLabel(s.authorName, s.authorUsername, s.uid)} ({s.uid})
                     </button>
                     <small>· {fmtShort(s.at)}</small>
                   </div>
@@ -901,7 +919,7 @@ export function AdminComments({
         }}
       >
         <input
-          placeholder="搜留言内容 / 场次 / 成员昵称或 UID…"
+          placeholder="搜留言内容 / 场次 / @username / 昵称 / Discord ID…"
           value={query}
           onChange={(ev) => setQuery(ev.target.value)}
         />
@@ -940,9 +958,10 @@ export function AdminComments({
                   <button
                     type="button"
                     className="link-btn"
+                    title={`Discord ID: ${c.uid}`}
                     onClick={() => onOpenUser?.(c.uid)}
                   >
-                    {c.authorName}
+                    {fmtUserLabel(c.authorName, c.authorUsername, c.uid)}
                   </button>
                   <button
                     type="button"
@@ -954,6 +973,7 @@ export function AdminComments({
                   <small>{fmtShort(c.at)}</small>
                 </div>
                 <div className="tag-row">
+                  {c.anon && <span className="chip badge-done">匿名</span>}
                   {c.hidden && <span className="chip badge-err">已隐藏</span>}
                   {c.share && !c.hidden && (
                     <span className="chip badge-open">飘屏</span>
@@ -1182,7 +1202,7 @@ export function AdminMembersAndLogs({
           }}
         >
           <input
-            placeholder="按 Discord 昵称或数字 UID 搜索…"
+            placeholder="搜 @username / 昵称 / 群名片 / Discord ID…"
             value={query}
             onChange={(ev) => setQuery(ev.target.value)}
           />
@@ -1230,8 +1250,13 @@ export function AdminMembersAndLogs({
                           className="link-btn"
                           onClick={() => onOpenUser?.(u.uid)}
                         >
-                          {u.name}
+                          {fmtUserLabel(u.name, u.username, u.uid)}
                         </button>
+                        {u.nick &&
+                          u.nick !== u.name &&
+                          u.nick !== u.username && (
+                            <small className="muted">群名片：{u.nick}</small>
+                          )}
                         {u.online && (
                           <span className="chip badge-open">在线</span>
                         )}
@@ -1244,7 +1269,7 @@ export function AdminMembersAndLogs({
                       </div>
                       <div>
                         <small>
-                          UID: {u.uid}
+                          Discord ID: {u.uid}
                           {u.banReason ? ` · 拉黑：${u.banReason}` : ""}
                         </small>
                       </div>
@@ -1343,7 +1368,7 @@ export function AdminMembersAndLogs({
             ))}
           </select>
           <input
-            placeholder="搜操作人 / 目标 ID / 详情…"
+            placeholder="搜 @username / 操作人 / 目标 ID / 详情…"
             value={logQuery}
             onChange={(ev) => setLogQuery(ev.target.value)}
           />
@@ -1366,9 +1391,10 @@ export function AdminMembersAndLogs({
                     <button
                       type="button"
                       className="link-btn"
+                      title={`Discord ID: ${l.actor}`}
                       onClick={() => onOpenUser?.(l.actor)}
                     >
-                      {l.actorName}
+                      {fmtUserLabel(l.actorName, l.actorUsername, l.actor)}
                     </button>
                   </div>
                   <small>{fmtShort(l.at)}</small>

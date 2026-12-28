@@ -78,6 +78,16 @@ async function describeVaultRow(e, row) {
   }
 }
 
+function parseIdentityObj(raw, uid) {
+  const obj = parseJson(raw, {});
+  return {
+    name: obj.name || uid || "",
+    username: obj.username || "",
+    nick: obj.nick || "",
+    avatar: uid ? obj.avatar || defaultDiscordAvatar(uid) : null,
+  };
+}
+
 async function loadIdentityMap(e, uids) {
   const unique = [...new Set(uids.filter(Boolean))];
   const map = new Map();
@@ -89,20 +99,21 @@ async function loadIdentityMap(e, uids) {
     .bind(JSON.stringify(ids))
     .all();
   for (const r of results) {
-    const obj = parseJson(r.detail, {});
-    map.set(r.actor, {
-      name: obj.name || r.actor,
-      avatar: obj.avatar || defaultDiscordAvatar(r.actor),
-    });
+    map.set(r.actor, parseIdentityObj(r.detail, r.actor));
   }
   return map;
 }
 
 function whoOf(map, uid) {
-  if (!uid) return { name: "", avatar: null };
+  if (!uid) return { name: "", username: "", nick: "", avatar: null };
   const hit = map.get(uid);
   if (hit) return hit;
-  return { name: uid, avatar: defaultDiscordAvatar(uid) };
+  return {
+    name: uid,
+    username: "",
+    nick: "",
+    avatar: defaultDiscordAvatar(uid),
+  };
 }
 
 async function loadSignalClusters(e) {
@@ -174,6 +185,8 @@ async function loadSignalClusters(e) {
         return {
           uid: u,
           name: info.name,
+          username: info.username,
+          nick: info.nick,
           avatar: info.avatar,
           winsTotal: winMap.get(u) || 0,
           banned: banSet.has(u),
@@ -207,11 +220,13 @@ export async function adminData(e, b) {
   }
   if (search) {
     const like = "%" + search + "%";
+    const handleSearch = search.replace(/^@+/, "");
+    const handleLike = "%" + (handleSearch || search) + "%";
     const pIdx = userParams.length + 1;
     userConds.push(
-      `(lower(u.uid) like ?${pIdx} or lower(coalesce(json_extract(ev.detail,'$.name'),'')) like ?${pIdx + 1})`,
+      `(lower(u.uid) like ?${pIdx} or lower(coalesce(json_extract(ev.detail,'$.name'),'')) like ?${pIdx + 1} or lower(coalesce(json_extract(ev.detail,'$.nick'),'')) like ?${pIdx} or lower(coalesce(json_extract(ev.detail,'$.username'),'')) like ?${pIdx + 1})`,
     );
-    userParams.push(like, like);
+    userParams.push(like, handleLike);
   }
   const userWhere = userConds.length ? "where " + userConds.join(" and ") : "";
   const [
@@ -296,7 +311,7 @@ export async function adminData(e, b) {
        order by e.at desc limit 50`,
     ).all(),
     e.DB.prepare(
-      `select c.id, c.pool, c.uid, c.body, c.share, c.pinned, c.hidden, c.at,
+      `select c.id, c.pool, c.uid, c.body, c.share, c.anon, c.pinned, c.hidden, c.at,
         p.title poolTitle, ev.detail authorIdentity
        from comments c
        join pools p on p.id=c.pool
@@ -316,14 +331,17 @@ export async function adminData(e, b) {
     loadSignalClusters(e),
   ]);
 
+  const handleSearch = search.replace(/^@+/, "");
   const users = usersRes.results
     .map((u) => {
-      const idObj = parseJson(u.identity, {});
+      const idObj = parseIdentityObj(u.identity, u.uid);
       const banObj = u.banDetail ? parseJson(u.banDetail, {}) : null;
       return {
         uid: u.uid,
-        name: idObj.name || u.uid,
-        avatar: idObj.avatar || defaultDiscordAvatar(u.uid),
+        name: idObj.name,
+        username: idObj.username,
+        nick: idObj.nick,
+        avatar: idObj.avatar,
         online: !!u.online,
         banned: !!banObj,
         banReason: banObj?.reason || "",
@@ -342,18 +360,25 @@ export async function adminData(e, b) {
       if (
         search &&
         !u.uid.toLowerCase().includes(search) &&
-        !u.name.toLowerCase().includes(search)
+        !u.name.toLowerCase().includes(search) &&
+        !(u.nick && u.nick.toLowerCase().includes(search)) &&
+        !(
+          handleSearch &&
+          (u.name.toLowerCase().includes(handleSearch) ||
+            (u.username && u.username.toLowerCase().includes(handleSearch)))
+        )
       )
         return false;
       return true;
     });
 
   const logs = logsRes.results.map((l) => {
-    const idObj = parseJson(l.actorIdentity, {});
+    const idObj = parseIdentityObj(l.actorIdentity, l.actor);
     return {
       id: l.id,
       actor: l.actor,
-      actorName: idObj.name || l.actor,
+      actorName: idObj.name,
+      actorUsername: idObj.username,
       kind: l.kind,
       target: l.target,
       detail: l.detail,
@@ -362,15 +387,17 @@ export async function adminData(e, b) {
   });
 
   const recentComments = commentsRes.results.map((c) => {
-    const idObj = parseJson(c.authorIdentity, {});
+    const idObj = parseIdentityObj(c.authorIdentity, c.uid);
     return {
       id: c.id,
       pool: c.pool,
       poolTitle: c.poolTitle,
       uid: c.uid,
-      authorName: idObj.name || c.uid,
+      authorName: idObj.name,
+      authorUsername: idObj.username,
       body: c.body,
       share: !!c.share,
+      anon: !!c.anon,
       pinned: !!c.pinned,
       hidden: !!c.hidden,
       at: c.at,
@@ -378,12 +405,13 @@ export async function adminData(e, b) {
   });
 
   const suggestions = suggestionsRes.results.map((item) => {
-    const idObj = parseJson(item.actorIdentity, {});
+    const idObj = parseIdentityObj(item.actorIdentity, item.actor);
     const payload = parseJson(item.detail, {});
     return {
       id: item.id,
       uid: item.actor,
-      authorName: idObj.name || item.actor,
+      authorName: idObj.name,
+      authorUsername: idObj.username,
       status: item.status === "done" ? "done" : "open",
       cat: payload.cat || "other",
       body: payload.body || "",
@@ -435,29 +463,38 @@ export async function adminLedger(e, b) {
   }
   if (query) {
     const like = "%" + query + "%";
+    const hLike = "%" + (query.replace(/^@+/, "") || query) + "%";
     if (side === "winner") {
       push(
-        "(lower(coalesce(v.winner,'')) like ? or lower(coalesce(json_extract(evW.detail,'$.name'),'')) like ? or lower(coalesce(p.title,'')) like ? or lower(coalesce(v.pool,'')) like ?)",
+        "(lower(coalesce(v.winner,'')) like ? or lower(coalesce(json_extract(evW.detail,'$.name'),'')) like ? or lower(coalesce(json_extract(evW.detail,'$.nick'),'')) like ? or lower(coalesce(json_extract(evW.detail,'$.username'),'')) like ? or lower(coalesce(p.title,'')) like ? or lower(coalesce(v.pool,'')) like ?)",
         like,
+        hLike,
         like,
+        hLike,
         like,
         like,
       );
     } else if (side === "donor") {
       push(
-        "(lower(v.donor) like ? or lower(coalesce(json_extract(evD.detail,'$.name'),'')) like ? or lower(coalesce(p.title,'')) like ? or lower(coalesce(v.pool,'')) like ?)",
+        "(lower(v.donor) like ? or lower(coalesce(json_extract(evD.detail,'$.name'),'')) like ? or lower(coalesce(json_extract(evD.detail,'$.nick'),'')) like ? or lower(coalesce(json_extract(evD.detail,'$.username'),'')) like ? or lower(coalesce(p.title,'')) like ? or lower(coalesce(v.pool,'')) like ?)",
         like,
+        hLike,
         like,
+        hLike,
         like,
         like,
       );
     } else {
       push(
-        "(lower(v.donor) like ? or lower(coalesce(json_extract(evD.detail,'$.name'),'')) like ? or lower(coalesce(v.winner,'')) like ? or lower(coalesce(json_extract(evW.detail,'$.name'),'')) like ? or lower(coalesce(p.title,'')) like ? or lower(coalesce(v.pool,'')) like ?)",
+        "(lower(v.donor) like ? or lower(coalesce(json_extract(evD.detail,'$.name'),'')) like ? or lower(coalesce(json_extract(evD.detail,'$.nick'),'')) like ? or lower(coalesce(json_extract(evD.detail,'$.username'),'')) like ? or lower(coalesce(v.winner,'')) like ? or lower(coalesce(json_extract(evW.detail,'$.name'),'')) like ? or lower(coalesce(json_extract(evW.detail,'$.nick'),'')) like ? or lower(coalesce(json_extract(evW.detail,'$.username'),'')) like ? or lower(coalesce(p.title,'')) like ? or lower(coalesce(v.pool,'')) like ?)",
         like,
+        hLike,
         like,
+        hLike,
         like,
+        hLike,
         like,
+        hLike,
         like,
         like,
       );
@@ -502,8 +539,10 @@ export async function adminLedger(e, b) {
   const items = await Promise.all(
     slice.map(async (row) => {
       const desc = await describeVaultRow(e, row);
-      const dObj = parseJson(row.donorIdentity, {});
-      const wObj = parseJson(row.winnerIdentity, {});
+      const dObj = parseIdentityObj(row.donorIdentity, row.donor);
+      const wObj = row.winner
+        ? parseIdentityObj(row.winnerIdentity, row.winner)
+        : null;
       return {
         id: row.id,
         pool: row.pool,
@@ -511,13 +550,13 @@ export async function adminLedger(e, b) {
         poolStatus: row.poolStatus || null,
         slot: row.slot,
         donor: row.donor,
-        donorName: dObj.name || row.donor,
-        donorAvatar: dObj.avatar || defaultDiscordAvatar(row.donor),
+        donorName: dObj.name,
+        donorUsername: dObj.username,
+        donorAvatar: dObj.avatar,
         winner: row.winner || null,
-        winnerName: row.winner ? wObj.name || row.winner : "",
-        winnerAvatar: row.winner
-          ? wObj.avatar || defaultDiscordAvatar(row.winner)
-          : null,
+        winnerName: wObj ? wObj.name : "",
+        winnerUsername: wObj ? wObj.username : "",
+        winnerAvatar: wObj ? wObj.avatar : null,
         firstView: row.first_view || null,
         feedback: row.feedback || null,
         review: row.reviewStatus || null,
@@ -618,6 +657,7 @@ export async function adminPool(e, id) {
         return {
           ...r,
           realName: info.name,
+          username: info.username,
           avatar: info.avatar,
         };
       })
@@ -636,6 +676,8 @@ export async function adminPool(e, id) {
     return {
       uid: t.uid,
       name: info.name,
+      username: info.username,
+      nick: info.nick,
       avatar: info.avatar,
       joinedAt: t.joined_at,
       answer: answerMap.get(t.uid) || "",
@@ -658,9 +700,11 @@ export async function adminPool(e, id) {
         slot: v.slot,
         donor: v.donor,
         donorName: dInfo.name,
+        donorUsername: dInfo.username,
         donorAvatar: dInfo.avatar,
         winner: v.winner || null,
         winnerName: v.winner ? wInfo.name : "",
+        winnerUsername: v.winner ? wInfo.username : "",
         winnerAvatar: v.winner ? wInfo.avatar : null,
         firstView: v.first_view || null,
         feedback: v.feedback || null,
@@ -677,6 +721,7 @@ export async function adminPool(e, id) {
       id: pool.id,
       donor: pool.donor,
       donorName: donorInfo.name,
+      donorUsername: donorInfo.username,
       donorAvatar: donorInfo.avatar,
       title: pool.title,
       status: pool.status,
@@ -815,6 +860,9 @@ export async function adminEditPool(e, uid, b) {
       const ov = Number(b.opensAt);
       if (!Number.isFinite(ov) || ov <= 0) fail(400, "开放时间格式无效");
       nextOpens = Math.round(ov);
+      if (isTea && a.status === "review" && m.autoTeaAt) {
+        m.autoTeaAt = nextOpens;
+      }
       changes.push("opens");
     }
     if (b.drawAt !== undefined && b.drawAt !== null && b.drawAt !== "") {
@@ -1045,7 +1093,7 @@ export async function adminUser(e, cfg, b) {
         .first(),
     ]);
 
-  const idObj = parseJson(idRow?.detail, {});
+  const idObj = parseIdentityObj(idRow?.detail, who);
   const lastWinAt = winHist?.lastAt || 0;
   const cooldownEnd =
     lastWinAt && cfg.cooldown > 0 ? lastWinAt + cfg.cooldown * 60000 : 0;
@@ -1063,6 +1111,7 @@ export async function adminUser(e, cfg, b) {
       closedAt: x.closed_at,
       donor: x.donor,
       donorName: dInfo.name,
+      donorUsername: dInfo.username,
       answer: x.answer || "",
       won: !!x.wonId,
       claimed: !!x.firstView,
@@ -1086,6 +1135,7 @@ export async function adminUser(e, cfg, b) {
         closedAt: v.closed_at || v.draw_at || null,
         donor: v.donor,
         donorName: dInfo.name,
+        donorUsername: dInfo.username,
         donorAvatar: dInfo.avatar,
         firstView: v.first_view || null,
         feedback: v.feedback || null,
@@ -1109,6 +1159,7 @@ export async function adminUser(e, cfg, b) {
         slot: v.slot,
         winner: v.winner || null,
         winnerName: v.winner ? wInfo.name : "",
+        winnerUsername: v.winner ? wInfo.username : "",
         winnerAvatar: v.winner ? wInfo.avatar : null,
         firstView: v.first_view || null,
         feedback: v.feedback || null,
@@ -1135,6 +1186,7 @@ export async function adminUser(e, cfg, b) {
     return {
       uid: r.uid,
       name: info.name,
+      username: info.username,
       avatar: info.avatar,
       banned: relBanSet.has(r.uid),
       winsTotal: relWinMap.get(r.uid) || 0,
@@ -1155,8 +1207,10 @@ export async function adminUser(e, cfg, b) {
     profile: {
       uid: who,
       exists: !!userRow,
-      name: idObj.name || who,
-      avatar: idObj.avatar || defaultDiscordAvatar(who),
+      name: idObj.name,
+      username: idObj.username,
+      nick: idObj.nick,
+      avatar: idObj.avatar,
       online: (sessRow?.n || 0) > 0,
       sessionCount: sessRow?.n || 0,
       banned: !!banInfo,
@@ -1345,10 +1399,11 @@ export async function adminLogs(e, b) {
   }
   if (query) {
     const like = "%" + query + "%";
+    const hLike = "%" + (query.replace(/^@+/, "") || query) + "%";
     conds.push(
-      "(lower(e.actor) like ? or lower(coalesce(json_extract(ev.detail,'$.name'),'')) like ? or lower(e.target) like ? or lower(e.detail) like ? or lower(e.kind) like ?)",
+      "(lower(e.actor) like ? or lower(coalesce(json_extract(ev.detail,'$.name'),'')) like ? or lower(coalesce(json_extract(ev.detail,'$.nick'),'')) like ? or lower(coalesce(json_extract(ev.detail,'$.username'),'')) like ? or lower(e.target) like ? or lower(e.detail) like ? or lower(e.kind) like ?)",
     );
-    params.push(like, like, like, like, like);
+    params.push(like, hLike, like, hLike, like, like, like);
   }
   const { results } = await e.DB.prepare(
     `select e.id, e.actor, e.kind, e.target, e.detail, e.at, ev.detail actorIdentity
@@ -1362,11 +1417,12 @@ export async function adminLogs(e, b) {
     .all();
   const hasMore = results.length > 50;
   const items = results.slice(0, 50).map((l) => {
-    const idObj = parseJson(l.actorIdentity, {});
+    const idObj = parseIdentityObj(l.actorIdentity, l.actor);
     return {
       id: l.id,
       actor: l.actor,
-      actorName: idObj.name || l.actor,
+      actorName: idObj.name,
+      actorUsername: idObj.username,
       kind: l.kind,
       target: l.target,
       detail: l.detail,
@@ -1389,14 +1445,15 @@ export async function adminComments(e, b) {
   else if (filter === "hidden") conds.push("c.hidden = 1");
   if (query) {
     const like = "%" + query + "%";
+    const hLike = "%" + (query.replace(/^@+/, "") || query) + "%";
     conds.push(
-      "(lower(c.body) like ? or lower(p.title) like ? or lower(c.uid) like ? or lower(coalesce(json_extract(ev.detail,'$.name'),'')) like ?)",
+      "(lower(c.body) like ? or lower(p.title) like ? or lower(c.uid) like ? or lower(coalesce(json_extract(ev.detail,'$.name'),'')) like ? or lower(coalesce(json_extract(ev.detail,'$.nick'),'')) like ? or lower(coalesce(json_extract(ev.detail,'$.username'),'')) like ?)",
     );
-    params.push(like, like, like, like);
+    params.push(like, like, like, hLike, like, hLike);
   }
   const where = conds.length ? "where " + conds.join(" and ") : "";
   const { results } = await e.DB.prepare(
-    `select c.id, c.pool, c.uid, c.body, c.share, c.pinned, c.hidden, c.at,
+    `select c.id, c.pool, c.uid, c.body, c.share, c.anon, c.pinned, c.hidden, c.at,
       p.title poolTitle, ev.detail authorIdentity
      from comments c
      join pools p on p.id=c.pool
@@ -1409,15 +1466,17 @@ export async function adminComments(e, b) {
     .all();
   const hasMore = results.length > 50;
   const items = results.slice(0, 50).map((c) => {
-    const idObj = parseJson(c.authorIdentity, {});
+    const idObj = parseIdentityObj(c.authorIdentity, c.uid);
     return {
       id: c.id,
       pool: c.pool,
       poolTitle: c.poolTitle,
       uid: c.uid,
-      authorName: idObj.name || c.uid,
+      authorName: idObj.name,
+      authorUsername: idObj.username,
       body: c.body,
       share: !!c.share,
+      anon: !!c.anon,
       pinned: !!c.pinned,
       hidden: !!c.hidden,
       at: c.at,

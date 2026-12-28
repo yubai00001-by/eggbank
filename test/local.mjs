@@ -146,7 +146,41 @@ test("OAuth denial, no records, one-use state, split roles, production mock off"
   // Role-less admin still records Discord identity on callback, and idle TTL < session TTL
   const adminId = await q("SELECT detail FROM events WHERE id='identity:admin'").first("detail");
   assert.equal(JSON.parse(adminId).name, "u_admin");
+  assert.equal(JSON.parse(adminId).username, "u_admin");
   assert.equal(JSON.parse(adminId).avatar, null);
+
+  // Periodic role refresh check() automatically backfills @username & guild nick for existing sessions without re-login
+  const refreshCookie = cookie(await login("legacy_u", ["active"]));
+  await q(
+    "INSERT OR REPLACE INTO events VALUES('identity:legacy_u','legacy_u','identity','',?,?)",
+    JSON.stringify({ name: "重名昵称", avatar: null }),
+    Date.now(),
+  ).run();
+  await q("UPDATE sessions SET checked=0 WHERE uid='legacy_u'").run();
+  const probeRes = await api(
+    req("probe/member", refreshCookie, {}),
+    e,
+    false,
+    async () =>
+      Response.json({
+        roles: ["active"],
+        nick: "服务器群名片",
+        user: {
+          id: "legacy_u",
+          username: "unique_handle_99",
+          global_name: "重名昵称",
+        },
+      }),
+  );
+  assert.equal(probeRes.status, 200);
+  const backfilled = JSON.parse(
+    await q("SELECT detail FROM events WHERE id='identity:legacy_u'").first(
+      "detail",
+    ),
+  );
+  assert.equal(backfilled.name, "重名昵称");
+  assert.equal(backfilled.username, "unique_handle_99");
+  assert.equal(backfilled.nick, "服务器群名片");
   // Numeric Discord snowflake without custom avatar records official default avatar URL
   const sf = "123456789012345678";
   await login(sf, ["active"]);
