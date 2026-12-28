@@ -32,7 +32,6 @@ const e = {
   REQUIRED_ROLE_IDS: "active",
   DONOR_ROLE_IDS: "base",
   ADMIN_DISCORD_IDS: "admin",
-  SPONSOR_DISCORD_IDS: "sponsor",
   KEY_VERSION: 1,
 };
 for (const k of [
@@ -93,7 +92,7 @@ async function login(id, roles) {
       memberCalls++;
       return Response.json({ roles, user: { id } });
     }
-    if (url.endsWith("@me")) return Response.json({ id });
+    if (url.endsWith("@me")) return Response.json({ id, username: "u_" + id });
     throw Error("unexpected");
   };
   const start = await api(
@@ -127,8 +126,8 @@ test("OAuth denial, no records, one-use state, split roles, production mock off"
     ["donor", ["base"], ["donor"]],
     ["member", ["active"], ["member"]],
     ["both", ["base", "active"], ["member", "donor"]],
+    ["admin", [], ["admin", "donor"]],
     ["admin", ["active"], ["member", "admin", "donor"]],
-    ["sponsor", ["base"], ["donor", "sponsor"]],
   ]) {
     const full = await login(id, roles);
     assert.match(full, /HttpOnly; SameSite=Lax; Max-Age=432000; Secure/);
@@ -139,6 +138,11 @@ test("OAuth denial, no records, one-use state, split roles, production mock off"
         expected.includes(k) ? 200 : 403,
       );
   }
+  // Role-less admin still records Discord identity on callback, and idle TTL < session TTL
+  const adminId = await q("SELECT detail FROM events WHERE id='identity:admin'").first("detail");
+  assert.equal(JSON.parse(adminId).name, "u_admin");
+  const adminSess = await q("SELECT idle, until FROM sessions WHERE uid='admin' ORDER BY until DESC LIMIT 1").first();
+  assert.ok(adminSess.idle < adminSess.until);
 });
 test("role expiry and logout", async () => {
   const c = cookie(await login("lost", ["active"]));
@@ -250,6 +254,21 @@ test("AES-GCM rotation, stable fingerprint, old key retirement and wrong context
   );
   await assert.rejects(unwrap(next, { ...a, id: "different" }));
   await assert.rejects(unwrap({ ...next, KEY_ENCRYPTION_SECRET: nonce() }, a));
+
+  // Salted / shared vault keys (fpSalt non-empty) also rotate cleanly while keeping fingerprint intact
+  const salted = await wrap(e, "a_shared", "donor", "TEST-SHARED-1", "share:1:salt123");
+  await q(
+    "INSERT INTO vault(id,donor,fingerprint,ciphertext,iv,key_version) VALUES(?,'donor',?,?,?,1)",
+    salted.id,
+    salted.fingerprint,
+    salted.ciphertext,
+    salted.iv,
+  ).run();
+  assert.ok(await rotate(next, "a_shared"));
+  const afterSalted = await q("SELECT * FROM vault WHERE id=?", "a_shared").first();
+  assert.equal(afterSalted.key_version, 2);
+  assert.equal(afterSalted.fingerprint, salted.fingerprint);
+  assert.equal(await unwrap({ ...next, OLD_KEYS_JSON: "{}" }, afterSalted), "TEST-SHARED-1");
 });
 test("UTC+8 midnight, no forced skip, pool rules, webhook whitelist", async () => {
   const midnight = Date.UTC(2026, 11, 24, 16);
@@ -378,4 +397,35 @@ test("login-only Turnstile default, opt-in TURNSTILE_ROUND_ACTIONS, and claimed 
   assert.equal(claimBoot.me.claimOnly, true);
   assert.equal(claimBoot.data.garden, undefined);
   assert.equal(claimBoot.data.rows[0].claimed, 1);
+
+  // del_comment routes cleanly through POST /bank/round -> garden.interact()
+  const nowDel = Date.now();
+  await q(
+    "INSERT INTO pools(id,donor,title,status,opens_at,draw_at,key_count,max_participants,full_action,duration_preset,rules_json) VALUES('p_del','donor','deltest','open',?,?,1,5,'lock','normal','{\"comments\":1,\"screen\":1}')",
+    nowDel - 1000,
+    nowDel + 600000,
+  ).run();
+  const commentRes = await api(
+    req("round", memberCookie, {
+      action: "comment",
+      id: "p_del",
+      text: "即将删除的留言",
+      share: false,
+    }),
+    e,
+    false,
+  );
+  assert.equal(commentRes.status, 200);
+  const cid = await q("SELECT id FROM comments WHERE pool='p_del'").first("id");
+  assert.ok(cid);
+  const delRes = await api(
+    req("round", memberCookie, { action: "del_comment", id: "p_del", mid: cid }),
+    e,
+    false,
+  );
+  assert.equal(delRes.status, 200);
+  assert.equal(
+    await q("SELECT count(*) n FROM comments WHERE id=?", cid).first("n"),
+    0,
+  );
 });

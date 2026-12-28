@@ -44,7 +44,6 @@ const e = {
   DB,
   APP_ORIGIN: origin,
   ADMIN_DISCORD_IDS: "admin",
-  SPONSOR_DISCORD_IDS: "sponsor",
   DONOR_ROLE_IDS: "base",
   REQUIRED_ROLE_IDS: "active",
   KEY_VERSION: 1,
@@ -67,7 +66,6 @@ const pin = nonce(18),
     both: ["base", "active"],
     donor: ["base"],
     admin: ["active"],
-    sponsor: ["base"],
     denied: [],
   };
 const secure = remote ? "; Secure" : "";
@@ -82,7 +80,8 @@ const server = http.createServer(async (req, res) => {
   res.setHeader("Referrer-Policy", "same-origin");
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   try {
-    const path = new URL(req.url, origin || "https://invalid.invalid").pathname;
+    const parsed = new URL(req.url, origin || "https://invalid.invalid");
+    const path = parsed.pathname;
     const post = req.method === "POST";
     const src = source(req.headers);
     const wrong = () => {
@@ -170,7 +169,7 @@ const server = http.createServer(async (req, res) => {
       return send(200, "{}");
     }
     const r = await api(
-      new Request(origin + path, {
+      new Request(origin + parsed.pathname + parsed.search, {
         method: req.method,
         headers: post ? { ...req.headers, origin: src } : req.headers,
         body: post ? body : undefined,

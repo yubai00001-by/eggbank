@@ -31,7 +31,6 @@ const e = {
   REQUIRED_ROLE_IDS: "active",
   DONOR_ROLE_IDS: "base",
   ADMIN_DISCORD_IDS: "admin",
-  SPONSOR_DISCORD_IDS: "sponsor",
   KEY_VERSION: 1,
 };
 for (const k of [
@@ -117,7 +116,6 @@ test("round lifecycle, undo, freeze, split, limits, recycle", async () => {
   await m("claim", { id: a.prize });
   await tally([1, 0, 0, 0, 1, 0]);
   await m("feedback", { id: a.prize, value: "ok" });
-  await admin("trust", { id: "d", on: true });
   await donor("donate", {
     title: "two",
     codes: "TEST-bar\nTEST-baz",
@@ -403,7 +401,7 @@ test("shared tea, race, withdrawal, elapsed short ticket", async () => {
     "https://example.org/" + prize.plain.slice(5),
   );
 });
-test("admin console: live rules, draw_now, admin direct donate, unseen-uid trust, kick, admin_data", async () => {
+test("admin console: live rules, draw_now, admin donate, kick, admin_data", async () => {
   const admin = await user("adm_boss", ["base", "active"], {
     admin: true,
     donor: true,
@@ -561,4 +559,143 @@ test("key auto-verification is capped and keeps outgoing requests within Worker 
     globalThis.fetch = rawFetch;
   }
   assert.equal(offCalls, 0);
+});
+test("regressions: delete_inventory & delete pool after settle, setting cooldown=0, duplicate keys, tea merge display, SSRF, showcase tags", async () => {
+  const donorA = await user("reg_a", ["base"], { donor: true });
+  const donorB = await user("reg_b", ["base"], { donor: true });
+  const admin = await user("reg_adm", ["active"], { admin: true, donor: true, member: true });
+  const mem = await user("reg_m", ["active"], { member: true });
+
+  // 1) setting cooldown=0 must succeed (was failing with 403 because bounded(0) is falsy)
+  await admin("setting", { name: "cooldown", value: "0" });
+  assert.equal(
+    await q3("select value from settings where name='cooldown'").first("value"),
+    "0",
+  );
+
+  // 2) duplicate keys allowed within a batch and across rounds
+  await donorA("donate", {
+    title: "dup1",
+    kind: "flash",
+    codes: "TEST-DUP-KEY\nTEST-DUP-KEY",
+    baseUrl: "https://api.example.com/v1",
+    modelItems: [{ model: "4C", usage: "20次" }],
+    expireLabel: "长期有效",
+  });
+  const dupPool = (await donorA("list")).rows.find((r) => r.title.startsWith("dup1"));
+  assert.equal(dupPool.key_count, 2);
+  // Donor can release from 鸡蛋留存处, 1 member joins, pool settles -> 1 awarded, 1 returned (with allocations row!)
+  await donorA("approve", { id: dupPool.id });
+  await mem("join", { id: dupPool.id });
+  await admin("draw_now", { id: dupPool.id });
+  const returnedInv = (await donorA("list")).inventory;
+  assert.equal(returnedInv.length, 1);
+
+  // 3) Re-donating the same key string in a second round also succeeds without fingerprint collision
+  await donorA("donate", {
+    title: "dup2",
+    kind: "flash",
+    codes: "TEST-DUP-KEY",
+    baseUrl: "https://api.example.com/v1",
+    modelItems: [{ model: "4C", usage: "20次" }],
+    expireLabel: "长期有效",
+  });
+  // Verify guest showcase carries structured tags and no sponsors field
+  await admin("setting", { name: "visibility", value: "0" });
+  const dupPool2 = (await donorA("list")).rows.find((r) => r.title.startsWith("dup2"));
+  await donorA("approve", { id: dupPool2.id });
+  const gPublic = await garden(e);
+  assert.equal("sponsors" in gPublic, false);
+  const sc = gPublic.showcase.find((x) => x.title.startsWith("dup2"));
+  assert.equal(sc.baseTitle, "dup2");
+  assert.deepEqual(sc.modelItems, [{ model: "4C", usage: "20次" }]);
+  assert.equal(sc.expireLabel, "长期有效");
+
+  // 4) Reusing the returned key (referenced by dupPool's allocations) into a new pool, then admin deleting that new pool succeeds without FK crash!
+  await donorA("donate", {
+    title: "reused_for_del",
+    kind: "flash",
+    codes: "",
+    reuse: [returnedInv[0].id],
+    modelItems: [{ model: "4C", usage: "20次" }],
+    expireLabel: "长期有效",
+  });
+  const reusedPool = (await donorA("list")).rows.find((r) => r.title.startsWith("reused_for_del"));
+  await q3("insert into notices values(?,'half',0,0)", "half" + reusedPool.id + "123").run();
+  await admin("delete", { id: reusedPool.id });
+  assert.equal(await q3("select count(*) n from pools where id=?", reusedPool.id).first("n"), 0);
+  assert.equal(await q3("select count(*) n from notices where id like 'half'||?||'%'", reusedPool.id).first("n"), 0);
+
+  // 5) delete_inventory on a key returned from a settled pool (referenced by allocations) succeeds without FK crash!
+  await donorA("donate", {
+    title: "del_inv_pool",
+    kind: "flash",
+    codes: "TEST-RET-1\nTEST-RET-2",
+    baseUrl: "https://api.example.com/v1",
+    modelItems: [{ model: "4C", usage: "10次" }],
+    expireLabel: "长期有效",
+  });
+  const pRet = (await donorA("list")).rows.find((r) => r.title.startsWith("del_inv_pool"));
+  await donorA("approve", { id: pRet.id });
+  await admin("draw_now", { id: pRet.id }); // 0 participants -> both keys returned with winner=NULL allocations
+  const invAfter = (await donorA("list")).inventory;
+  assert.equal(invAfter.length, 2);
+  const delInvRes = await donorA("delete_inventory", { ids: invAfter.map((x) => x.id) });
+  assert.match(delInvRes.msg, /已删除 2 枚库存/);
+  assert.equal((await donorA("list")).inventory.length, 0);
+  await assert.rejects(donorA("delete_inventory", { ids: [invAfter[0].id] }), { status: 409 });
+
+  // 6) Shared tea merge resets single-donor shares/rawKeyCount so UI displays real total key_count
+  await donorA("donate", {
+    title: "tea_s1",
+    kind: "tea",
+    codes: "TEST-TS1",
+    shares: 3,
+    baseUrl: "https://api.example.com/v1",
+    modelItems: [{ model: "4C", usage: "10次" }],
+    expireLabel: "长期有效",
+  });
+  await donorB("donate", {
+    title: "tea_s2",
+    kind: "tea",
+    codes: "TEST-TS2\nTEST-TS3",
+    shares: 1,
+    baseUrl: "https://api.example.com/v1",
+    modelItems: [{ model: "4N", usage: "20次" }],
+    expireLabel: "长期有效",
+  });
+  const mergedTea = (await admin("list")).rows.find((r) => r.kind === "tea" && r.status === "scheduled");
+  assert.equal(mergedTea.key_count, 5);
+  assert.equal(mergedTea.shares, 1);
+  assert.equal(mergedTea.rawKeyCount, 0);
+
+  // 7) verifyKeys SSRF filter blocks IPv6 mapped/link-local, CGNAT, and self-origin
+  const sA = await q3("select * from sessions where uid=?", "reg_a").first();
+  for (const badUrl of [
+    "https://[::ffff:127.0.0.1]/v1",
+    "https://[fe80::1]/v1",
+    "https://[fc00::1]/v1",
+    "https://100.64.0.1/v1",
+    "https://bank.invalid/v1",
+  ]) {
+    await assert.rejects(
+      business(
+        e,
+        sA,
+        { donor: true },
+        {
+          action: "donate",
+          title: "ssrf",
+          kind: "flash",
+          codes: "sk-ssrf",
+          baseUrl: badUrl,
+          modelItems: [{ model: "4C", usage: "1次" }],
+          expireLabel: "7天",
+        },
+        false,
+        new Request(origin),
+      ),
+      { status: 400 },
+    );
+  }
 });

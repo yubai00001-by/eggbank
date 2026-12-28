@@ -21,7 +21,6 @@ const ROLE_NAMES = {
   donor: "投蛋妈妈",
   admin: "管理员",
   both: "双组成员",
-  sponsor: "赞助妈妈",
   denied: "无组访客",
 };
 
@@ -319,53 +318,6 @@ function AdminTextForm({
   );
 }
 
-function SponsorProfileForm({ profile, saving, onSave }) {
-  const [mode, setMode] = useState(profile?.mode || "quiet");
-  const [alias, setAlias] = useState(profile?.alias || "");
-  const [dirty, setDirty] = useState(false);
-
-  useEffect(() => {
-    if (!dirty) {
-      setMode(profile?.mode || "quiet");
-      setAlias(profile?.alias || "");
-    }
-  }, [profile?.mode, profile?.alias, dirty]);
-
-  return (
-    <form
-      onSubmit={async (ev) => {
-        ev.preventDefault();
-        const ok = await onSave({ mode, alias: alias.trim() });
-        if (ok) setDirty(false);
-      }}
-    >
-      <select
-        value={mode}
-        onChange={(ev) => {
-          setMode(ev.target.value);
-          setDirty(true);
-        }}
-      >
-        <option value="quiet">轻量免打扰</option>
-        <option value="read">只读观察</option>
-        <option value="co">协同管理</option>
-      </select>
-      <input
-        maxLength={24}
-        placeholder="首页特别鸣谢署名，留空隐身"
-        value={alias}
-        onChange={(ev) => {
-          setAlias(ev.target.value);
-          setDirty(true);
-        }}
-      />
-      <button type="submit" disabled={saving}>
-        {saving ? "保存中…" : "保存选择"}
-      </button>
-    </form>
-  );
-}
-
 function DonateForm({
   draft,
   setDraft,
@@ -395,7 +347,7 @@ function DonateForm({
   const teaCap = rules?.teaCap || 100;
   const teaMin = rules?.teaMin || 300;
   const flashMin = rules?.flashMin || 1;
-  const normalMin = rules?.normalMin || 5;
+  const normalMin = rules?.normalMin || 3;
   const shortFullAction = rules?.shortFullAction === "draw" ? "draw" : "lock";
 
   const parsed = useMemo(() => {
@@ -426,7 +378,8 @@ function DonateForm({
   }, [draft.codes, draft.kind, draft.shares, pick.length, local, teaCap]);
 
   const onlyReuse = parsed.count === 0 && pick.length > 0;
-  const canHonor = draft.privacy === "named" || draft.privacy === "discord";
+  const privacy = local && draft.privacy === "discord" ? "anon" : draft.privacy;
+  const canHonor = privacy === "named" || privacy === "discord";
 
   const modelItems = Array.isArray(draft.modelItems) ? draft.modelItems : [];
   const selectedModels = modelItems.map((x) => x.model);
@@ -476,7 +429,6 @@ function DonateForm({
   const hasValidationError =
     missingSpec ||
     parsed.total === 0 ||
-    parsed.dupCount > 0 ||
     parsed.tooLong > 0 ||
     parsed.nonTest > 0 ||
     parsed.overLimit ||
@@ -487,6 +439,10 @@ function DonateForm({
 
   const handleSubmit = (ev) => {
     ev.preventDefault();
+    const modelsSummary = normalizedItems
+      .map((x) => x.model + " " + x.usage)
+      .join(", ")
+      .slice(0, 200);
     const payload = {
       kind: draft.kind,
       title: previewBaseTitle,
@@ -503,13 +459,11 @@ function DonateForm({
       codes: draft.codes,
       shares: parsed.sharesNum,
       baseUrl: onlyReuse ? "" : draft.baseUrl.trim(),
-      models: onlyReuse
-        ? ""
-        : normalizedItems.map((x) => x.model + " " + x.usage).join(", "),
+      models: onlyReuse ? "" : modelsSummary,
       validity: onlyReuse ? "" : resolvedExpire,
       instructions: onlyReuse ? "" : draft.instructions.trim(),
-      privacy: draft.privacy,
-      alias: draft.privacy === "named" ? draft.alias.trim() : "",
+      privacy,
+      alias: privacy === "named" ? draft.alias.trim() : "",
       note: draft.kind === "tea" ? "" : draft.note.trim(),
       question: draft.kind === "tea" ? "" : draft.question.trim(),
       comments: draft.kind !== "tea" && draft.comments,
@@ -555,7 +509,7 @@ function DonateForm({
               <button
                 type="button"
                 key={val}
-                className={draft.privacy === val ? "on" : "lite"}
+                className={privacy === val ? "on" : "lite"}
                 onClick={() =>
                   update({
                     privacy: val,
@@ -570,7 +524,7 @@ function DonateForm({
               </button>
             ))}
           </div>
-          {draft.privacy === "named" && (
+          {privacy === "named" && (
             <label>
               公开代称
               <input
@@ -781,8 +735,8 @@ function DonateForm({
                       confirmLabel: "确认删除",
                       danger: true,
                       onConfirm: async () => {
-                        await onDeleteInventory(pick);
-                        setPick([]);
+                        const ok = await onDeleteInventory(pick);
+                        if (ok) setPick([]);
                       },
                     })
                   }
@@ -857,8 +811,8 @@ function DonateForm({
                                 confirmLabel: "确认删除",
                                 danger: true,
                                 onConfirm: async () => {
-                                  await onDeleteInventory([item.id]);
-                                  setPick((prev) => prev.filter((x) => x !== item.id));
+                                  const ok = await onDeleteInventory([item.id]);
+                                  if (ok) setPick((prev) => prev.filter((x) => x !== item.id));
                                 },
                               })
                             }
@@ -909,7 +863,7 @@ function DonateForm({
                 : ""}
           </span>
           {parsed.dupCount > 0 && (
-            <span className="bad">发现 {parsed.dupCount} 个重复 Key</span>
+            <span className="muted">含 {parsed.dupCount} 个重复 Key（允许重复投放）</span>
           )}
           {parsed.tooLong > 0 && (
             <span className="bad">{parsed.tooLong} 行超过 200 字</span>
@@ -1180,7 +1134,9 @@ export default function Page() {
 
   // Prune stale inventory selections when inventory shrinks
   useEffect(() => {
-    const valid = new Set(data.inventory || []);
+    const valid = new Set(
+      (data.inventory || []).map((x) => (typeof x === "string" ? x : x.id)),
+    );
     setPick((prev) => {
       const next = prev.filter((id) => valid.has(id));
       return next.length === prev.length ? prev : next;
@@ -1289,7 +1245,7 @@ export default function Page() {
           savedTab === "我的" ||
           savedTab === "感谢墙" ||
           (savedTab === "投蛋" && u.donor) ||
-          (savedTab === "后台" && (u.admin || u.sponsor))
+          (savedTab === "后台" && u.admin)
         ) {
           nextTab = savedTab;
         }
@@ -1356,7 +1312,7 @@ export default function Page() {
     if (
       tab === "后台" &&
       (adminSub === "stats" || adminSub === "members") &&
-      (me?.admin || me?.sponsor)
+      me?.admin
     ) {
       loadAdminData();
     }
@@ -1389,7 +1345,7 @@ export default function Page() {
       if (!canSync()) return;
       load(me, page, mine, true, true);
     };
-    const id = setInterval(syncNow, me ? 5000 : 10000);
+    const id = setInterval(syncNow, me ? 15000 : 10000);
     const onVisible = () => {
       if (!document.hidden) syncNow();
     };
@@ -1697,15 +1653,13 @@ export default function Page() {
   const specialNames = useMemo(
     () => [
       ...new Set(
-        [
-          ...(g.sponsors || []),
-          ...(g.config?.builders || "").split("\n"),
-        ]
+        (g.config?.builders || "")
+          .split("\n")
           .map((s) => s.trim())
           .filter(Boolean),
       ),
     ],
-    [g.sponsors, g.config?.builders],
+    [g.config?.builders],
   );
 
   const unclaimedPrizes = useMemo(
@@ -1760,7 +1714,7 @@ export default function Page() {
     claimOnly ||
     tab === "大厅" ||
     tab === "我的" ||
-    (tab === "后台" && adminSub === "pools");
+    (admin && tab === "后台" && adminSub === "pools");
 
   return (
     <main ref={mainRef}>
@@ -1954,15 +1908,24 @@ export default function Page() {
               {g.showcase?.map((x, i) => (
                 <article key={i}>
                   <div className="row">
-                    <b><PoolTitleBadge title={x.title} /></b>
+                    <b>
+                      <PoolTitleBadge
+                        title={x.title}
+                        baseTitle={x.baseTitle}
+                        modelItems={x.modelItems}
+                        expireLabel={x.expireLabel}
+                      />
+                    </b>
                     <span className={"chip " + (x.done ? "badge-done" : "badge-open")}>
                       {x.done ? "已开奖" : "进行中"}
                     </span>
                   </div>
                   <p>
                     {x.shares > 1 && x.rawKeyCount > 0
-                      ? `${x.rawKeyCount} 枚 Key，每枚 Key ${x.shares} 人使用`
-                      : `${x.eggs} 枚`}
+                      ? x.rawKeyCount * x.shares === x.eggs
+                        ? `${x.rawKeyCount} 枚 Key，每枚 Key ${x.shares} 人使用`
+                        : `${x.eggs} 份 Key（含 ${x.rawKeyCount} 枚 × ${x.shares} 人）`
+                      : `${x.eggs} 枚 Key`}
                     {" · "}
                     {x.total}/{x.cap} 人 ·{" "}
                     {x.done ? "已开奖" : fmtTime(x.ends) + " 开奖"}
@@ -2038,7 +2001,7 @@ export default function Page() {
                 "我的",
                 "感谢墙",
                 ...(me.donor || admin ? ["投蛋"] : []),
-                ...(admin || me.sponsor ? ["后台"] : []),
+                ...(admin ? ["后台"] : []),
               ].map((t) => (
                 <button
                   type="button"
@@ -2103,7 +2066,7 @@ export default function Page() {
             />
           )}
 
-          {!claimOnly && tab === "后台" && (
+          {!claimOnly && admin && tab === "后台" && (
             <div className="subnav">
               {[
                 ["pools", "场次管理"],
@@ -2126,7 +2089,7 @@ export default function Page() {
             </div>
           )}
 
-          {!claimOnly && tab === "后台" && adminSub === "stats" && (
+          {!claimOnly && admin && tab === "后台" && adminSub === "stats" && (
             <>
               <AdminOverview
                 adminData={adminData}
@@ -2229,7 +2192,7 @@ export default function Page() {
             </>
           )}
 
-          {!claimOnly && tab === "后台" && adminSub === "members" && (
+          {!claimOnly && admin && tab === "后台" && adminSub === "members" && (
             <AdminMembersAndLogs
               adminData={adminData}
               loading={adminLoading}
@@ -2242,46 +2205,31 @@ export default function Page() {
             />
           )}
 
-          {!claimOnly && tab === "后台" && adminSub === "settings" && (
+          {!claimOnly && admin && tab === "后台" && adminSub === "settings" && (
             <>
-              {admin && (
-                <AdminRulesForm
-                  rules={rules}
-                  saving={pendingKey === "rules"}
-                  onSave={(payload) => run("rules", payload, "rules")}
+              <AdminRulesForm
+                rules={rules}
+                saving={pendingKey === "rules"}
+                onSave={(payload) => run("rules", payload, "rules")}
+              />
+              <article>
+                <AdminTextForm
+                  title="建站妈妈特别鸣谢"
+                  desc="只填已同意公开的建设者代称，每行一位。"
+                  value={g.config?.builders || ""}
+                  maxLength={600}
+                  buttonLabel="保存鸣谢名单"
+                  saving={pendingKey === "setting:builders"}
+                  onSave={(value) =>
+                    run(
+                      "setting",
+                      { name: "builders", value },
+                      "setting:builders",
+                    )
+                  }
                 />
-              )}
-              {admin && (
-                <article>
-                  <AdminTextForm
-                    title="建站妈妈特别鸣谢"
-                    desc="只填已同意公开的代称，每行一位。赞助妈妈的公开署名会自动显示。"
-                    value={g.config?.builders || ""}
-                    maxLength={600}
-                    buttonLabel="保存鸣谢名单"
-                    saving={pendingKey === "setting:builders"}
-                    onSave={(value) =>
-                      run(
-                        "setting",
-                        { name: "builders", value },
-                        "setting:builders",
-                      )
-                    }
-                  />
-                  <Brand config={g.config} run={run} pendingKey={pendingKey} />
-                </article>
-              )}
-
-              {me.sponsor && (
-                <article>
-                  <h2>赞助妈妈的选择</h2>
-                  <SponsorProfileForm
-                    profile={data.profile}
-                    saving={pendingKey === "profile"}
-                    onSave={(vals) => run("profile", vals, "profile")}
-                  />
-                </article>
-              )}
+                <Brand config={g.config} run={run} pendingKey={pendingKey} />
+              </article>
 
               <article>
                 <h2>报名与浏览开关</h2>
@@ -2552,7 +2500,9 @@ export default function Page() {
                     <div className="row">
                       <b>
                         {x.shares > 1 && x.rawKeyCount > 0
-                          ? `${x.rawKeyCount} 枚 Key，每枚 Key ${x.shares} 人使用`
+                          ? x.rawKeyCount * x.shares === x.key_count
+                            ? `${x.rawKeyCount} 枚 Key，每枚 Key ${x.shares} 人使用`
+                            : `${x.key_count} 份 Key（含 ${x.rawKeyCount} 枚 × ${x.shares} 人）`
                           : `${x.key_count} 枚 Key`}
                         {" · "}
                         {x.current_count}/{x.max_participants} 人
@@ -2993,7 +2943,6 @@ export default function Page() {
             按北京时间每日最多中奖 {rules.dailyLimit} 次
             {rules.cooldown > 0 ? `，冷却 ${rules.cooldown} 分钟且跨日有效` : ""}
             。开奖时重新核验，达到限额者顺延。
-            {data.sponsors?.length ? " 感谢 " + data.sponsors.join("、") : ""}
           </footer>
         </>
       )}

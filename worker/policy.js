@@ -24,7 +24,6 @@ export function permissions(e, id, roles) {
     member,
     donor: donor || isAdmin,
     admin: isAdmin,
-    sponsor: (member || donor || isAdmin) && has(e.SPONSOR_DISCORD_IDS, [id]),
   };
 }
 export const canJoin = (user, donor) => user.member && user.uid !== donor;

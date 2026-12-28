@@ -55,6 +55,7 @@ export const pools = sqliteTable(
   },
   (t) => [
     index("due").on(t.status, t.draw_at),
+    index("pools_donor").on(t.donor),
     check(
       "phase",
       sql`status IN ('review','scheduled','open','paused','closed','settled','withdrawn')`,
@@ -137,26 +138,42 @@ export const allocations = sqliteTable(
     }),
   ],
 );
-export const sessions = sqliteTable("sessions", {
-  sid: s().primaryKey(),
-  uid: person(),
-  access: s(),
-  token: s(),
-  expires: i(),
-  checked: i(),
-  idle: i(),
-  until: i(),
-  lease: i().default(0),
-});
-export const states = sqliteTable("oauth_states", {
-  digest: s().primaryKey(),
-  until: i(),
-});
-export const rates = sqliteTable("rates", {
-  bucket: s().primaryKey(),
-  n: i(),
-  until: i(),
-});
+export const sessions = sqliteTable(
+  "sessions",
+  {
+    sid: s().primaryKey(),
+    uid: person(),
+    access: s(),
+    token: s(),
+    expires: i(),
+    checked: i(),
+    idle: i(),
+    until: i(),
+    lease: i().default(0),
+    human_until: i().default(0),
+  },
+  (t) => [
+    index("sessions_until").on(t.until),
+    index("sessions_uid").on(t.uid),
+  ],
+);
+export const states = sqliteTable(
+  "oauth_states",
+  {
+    digest: s().primaryKey(),
+    until: i(),
+  },
+  (t) => [index("oauth_states_until").on(t.until)],
+);
+export const rates = sqliteTable(
+  "rates",
+  {
+    bucket: s().primaryKey(),
+    n: i(),
+    until: i(),
+  },
+  (t) => [index("rates_until").on(t.until)],
+);
 export const wins = sqliteTable(
   "wins",
   { uid: person(), pool: ref(), at: i() },
@@ -169,32 +186,47 @@ export const settings = sqliteTable("settings", {
   name: s().primaryKey(),
   value: s(),
 });
-export const events = sqliteTable("events", {
-  id: s().primaryKey(),
-  actor: s(),
-  kind: s(),
-  target: s(),
-  detail: s(),
-  at: i(),
-});
-export const notices = sqliteTable("notices", {
-  id: s().primaryKey(),
-  kind: s(),
-  retry: i(),
-  sent: i().default(0),
-});
+export const events = sqliteTable(
+  "events",
+  {
+    id: s().primaryKey(),
+    actor: s(),
+    kind: s(),
+    target: s(),
+    detail: s(),
+    at: i(),
+  },
+  (t) => [
+    index("events_kind_at").on(t.kind, t.at),
+    index("events_target_kind_at").on(t.target, t.kind, t.at),
+  ],
+);
+export const notices = sqliteTable(
+  "notices",
+  {
+    id: s().primaryKey(),
+    kind: s(),
+    retry: i(),
+    sent: i().default(0),
+  },
+  (t) => [index("notices_pending").on(t.sent, t.retry)],
+);
 export const signals = sqliteTable(
   "signals",
   { uid: person(), net: s(), agent: s(), at: i(), pool: ref() },
   (t) => [
     primaryKey({ columns: [t.uid, t.pool] }),
     index("by_net").on(t.net, t.at),
+    index("signals_at").on(t.at),
   ],
 );
 export const reviews = sqliteTable(
   "reviews",
   { uid: person(), pool: ref(), status: s(), reason: s(), at: i() },
-  (t) => [primaryKey({ columns: [t.uid, t.pool] })],
+  (t) => [
+    primaryKey({ columns: [t.uid, t.pool] }),
+    index("reviews_at").on(t.at),
+  ],
 );
 export const profiles = sqliteTable("profiles", {
   uid: person().primaryKey(),
@@ -221,10 +253,6 @@ export const comments = sqliteTable(
     index("thread").on(t.pool, t.at),
     index("author").on(t.uid, t.pool),
     index("broadcast").on(t.share, t.hidden, t.at),
-    foreignKey({
-      columns: [t.pool, t.uid],
-      foreignColumns: [tickets.pool, tickets.uid],
-    }),
   ],
 );
 export const likes = sqliteTable(

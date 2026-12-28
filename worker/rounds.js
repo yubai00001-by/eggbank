@@ -296,7 +296,12 @@ async function publishTea(e, ops, id, donor, n, meta, teaMin = 300) {
     ).first()
   )
     fail(409, "已报名本轮，不能同时投蛋");
-  const rules = { ...m, ...present([...m.roster, entry]) };
+  const rules = {
+    ...m,
+    ...present([...m.roster, entry]),
+    shares: 1,
+    rawKeyCount: 0,
+  };
   ops.push(
     q(
       `update pools set key_count=key_count+?,rules_json=? where id=? and rules_json=? and status in ('scheduled','open') and draw_at>${clock} and not exists(select 1 from tickets where pool=? and uid=?)`,
@@ -350,11 +355,23 @@ async function verifyKeys(e, baseUrl, codes) {
   )
     fail(400, "接口地址必须为 HTTPS 且不能包含凭据");
   const host = parsedUrl.hostname.toLowerCase();
+  let selfHost = "";
+  try {
+    if (e?.APP_ORIGIN) selfHost = new URL(e.APP_ORIGIN).hostname.toLowerCase();
+  } catch {}
+  const isBlockedIpv6 =
+    host.startsWith("[") &&
+    (/^\[(?:0*:){0,7}0*(?::[01])?\]$/.test(host) ||
+      /^\[::ffff:/.test(host) ||
+      /^\[f[cd][0-9a-f]{2}:/.test(host) ||
+      /^\[fe[89ab][0-9a-f]:/.test(host));
   if (
     host === "localhost" ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
-    /^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?$)/.test(
+    (selfHost && host === selfHost) ||
+    isBlockedIpv6 ||
+    /^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|\[?::1\]?$)/.test(
       host,
     )
   )
@@ -447,7 +464,7 @@ async function verifyKeys(e, baseUrl, codes) {
   }
   return { checked: checked.length, skipped: codes.length - checked.length };
 }
-async function donate(e, s, b, profile, cfg, isAdmin = false, local = false) {
+async function donate(e, s, b, cfg, local = false) {
   const q = sql(e),
     uid = s.uid;
   const rawItems = Array.isArray(b.modelItems)
@@ -489,10 +506,9 @@ async function donate(e, s, b, profile, cfg, isAdmin = false, local = false) {
     !k ||
     k > 500 ||
     codes.some((c) => c.length > 200) ||
-    new Set(codes).size !== codes.length ||
     new Set(reuse).size !== reuse.length
   )
-    fail(400, "填写标题和 1–500 个不重复的 Key，每枚最多 200 字");
+    fail(400, "填写标题和 1–500 个 Key，每枚最多 200 字");
   const h = b.hours ? Number(b.hours) : null,
     kind = b.kind || recommend(h);
   if (!["flash", "normal", "tea"].includes(kind)) fail(400, "未知池型");
@@ -578,7 +594,7 @@ async function donate(e, s, b, profile, cfg, isAdmin = false, local = false) {
     for (let si = 0; si < shares; si++) {
       expanded.push({
         packed,
-        salt: si === 0 ? "" : "share:" + si + ":" + nonce(8),
+        salt: "share:" + si + ":" + nonce(8),
       });
     }
   }
@@ -657,8 +673,9 @@ async function donate(e, s, b, profile, cfg, isAdmin = false, local = false) {
     : "";
   return {
     msg:
-      (direct ? "已验证通过并直接放出" : "已存入鸡蛋留存处，等待管理员手动放出") +
-      note,
+      (direct
+        ? "已验证通过并直接放出到茶叶蛋共享池"
+        : "已存入鸡蛋留存处，可由本人或管理员手动放出") + note,
   };
 }
 export async function business(e, s, p, b, local, r) {
@@ -667,9 +684,8 @@ export async function business(e, s, p, b, local, r) {
     id = txt(b.id, 100),
     action = b.action;
   if (p.claimOnly && action !== "list") fail(403, "仅限领取与反馈");
-  const profile = await q("select * from profiles where uid=?", uid).first();
-  const staff = p.admin || (p.sponsor && profile?.mode === "co"),
-    observe = staff || (p.sponsor && profile?.mode === "read");
+  const staff = !!p.admin,
+    observe = !!p.admin;
   const cfg = await loadSettings(e);
   const cooldown = cfg.cooldown;
   if (["list", "join", "claim"].includes(action))
@@ -691,15 +707,12 @@ export async function business(e, s, p, b, local, r) {
         ).bind(nowMs),
         e.DB.prepare(
           `select u.uid, u.active, u.created_at,
-            coalesce(pr.alias,'') alias,
-            coalesce(pr.mode,'') mode,
             ev.detail identity,
             (select count(*) from wins w where w.uid=u.uid) winsTotal,
             (select count(*) from wins w where w.uid=u.uid and w.at>=((?1+28800000)/86400000)*86400000-28800000) winsToday,
             (select count(*) from vault v where v.donor=u.uid) donatedKeys,
             exists(select 1 from sessions ss where ss.uid=u.uid and ss.until>?1 and ss.idle>?1) online
            from users u
-           left join profiles pr on pr.uid=u.uid
            left join events ev on ev.id='identity:'||u.uid
            order by online desc, donatedKeys desc, u.created_at desc
            limit 120`,
@@ -736,7 +749,7 @@ export async function business(e, s, p, b, local, r) {
         const idObj = parseId(u.identity);
         return {
           uid: u.uid,
-          name: idObj.name || u.alias || u.uid,
+          name: idObj.name || u.uid,
           avatar: idObj.avatar || null,
           online: !!u.online,
           winsTotal: u.winsTotal || 0,
@@ -839,7 +852,7 @@ export async function business(e, s, p, b, local, r) {
       `select id,title,status,opens_at,draw_at,closed_at,key_count,max_participants,current_count,full_action,rules_json,(donor=?1 or exists(select 1 from json_each(p.rules_json,'$.roster') where value->>'$.uid'=?1)) own,
  ${clash.replaceAll("?2", "?1")} conflict,
  case when ?2 then donor end author,
- case when ?2 then coalesce((select trusted from profiles where uid=p.donor),0) end trusted,exists(select 1 from tickets where pool=p.id and uid=?1) joined,
+ exists(select 1 from tickets where pool=p.id and uid=?1) joined,
  (select id from vault where pool=p.id and winner=?1) prize,
  (select first_view is not null from vault where pool=p.id and winner=?1) claimed,
  (select feedback from vault where pool=p.id and winner=?1) feedback,
@@ -908,23 +921,12 @@ export async function business(e, s, p, b, local, r) {
       `select max(at) last,sum(at>=( (${clock}+28800000)/86400000)*86400000-28800000) today from wins where uid=?`,
       uid,
     ).first();
-    const sponsors = (
-      await e.DB.prepare("select uid,alias from profiles where alias<>''").all()
-    ).results
-      .filter((x) =>
-        (e.SPONSOR_DISCORD_IDS || "")
-          .split(",")
-          .map((k) => k.trim())
-          .includes(x.uid),
-      )
-      .map((x) => x.alias);
     return {
       rows: results.map(({ rules_json, ...x }) => ({
         ...x,
         ...JSON.parse(rules_json),
         roster: undefined,
       })),
-      profile,
       staff: !!staff,
       stats,
       reviews,
@@ -944,7 +946,6 @@ export async function business(e, s, p, b, local, r) {
         teaCap: cfg.teaCap,
       },
       settings: cfg.raw,
-      sponsors,
     };
   }
   if (action === "answers") {
@@ -963,27 +964,15 @@ export async function business(e, s, p, b, local, r) {
       answers: list,
     };
   }
-  if (action === "profile") {
-    requireOk(p.sponsor && ["co", "quiet", "read"].includes(b.mode));
-    await q(
-      "insert into profiles(uid,mode,alias) values(?,?,?) on conflict(uid) do update set mode=excluded.mode,alias=excluded.alias",
-      uid,
-      b.mode,
-      txt(b.alias, 24),
-    ).run();
-  } else if (action === "setting") {
-    requireOk(
-      p.admin ||
-        (p.sponsor && ["visibility", "stop", "playlist"].includes(b.name)),
-    );
+  if (action === "setting") {
+    requireOk(p.admin);
     const key = b.name,
       val = String(b.value);
     requireOk(
       (key === "builders" &&
-        p.admin &&
         val.length <= 600 &&
         !/https?:|\d{12}/i.test(val)) ||
-        (key === "cooldown" && p.admin && bounded(+val, 0, 1440)) ||
+        (key === "cooldown" && bounded(+val, 0, 1440) >= 0) ||
         (["visibility", "stop"].includes(key) && ["0", "1"].includes(val)) ||
         (key === "playlist" &&
           val.length < 1500 &&
@@ -995,18 +984,38 @@ export async function business(e, s, p, b, local, r) {
     ]);
   } else if (action === "delete_inventory") {
     requireOk(p.admin || p.donor, "无权操作库存");
-    const ids = Array.isArray(b.ids)
-      ? b.ids.map((x) => txt(x, 100)).filter(Boolean).slice(0, 500)
-      : id
-        ? [id]
-        : [];
+    const ids = [
+      ...new Set(
+        Array.isArray(b.ids)
+          ? b.ids.map((x) => txt(x, 100)).filter(Boolean)
+          : id
+            ? [id]
+            : [],
+      ),
+    ].slice(0, 500);
     requireOk(ids.length > 0, "请选择要删除的库存");
-    const ops = ids.map((vid) =>
-      q("delete from vault where id=? and donor=? and pool is null", vid, uid),
-    );
-    ops.push(audit(q, uid, "delete_inventory", ids.length === 1 ? ids[0] : "batch:" + ids.length));
-    await e.DB.batch(ops);
-    return { msg: "已删除 " + ids.length + " 枚库存" };
+    const idsJson = JSON.stringify(ids);
+    const [, delRes] = await e.DB.batch([
+      q(
+        "delete from allocations where winner is null and asset in (select id from vault where donor=? and pool is null and id in (select value from json_each(?)))",
+        uid,
+        idsJson,
+      ),
+      q(
+        "delete from vault where donor=? and pool is null and id in (select value from json_each(?))",
+        uid,
+        idsJson,
+      ),
+    ]);
+    const removed = delRes.meta.changes || 0;
+    if (!removed) fail(409, "未找到可删除的库存，请刷新核对");
+    await audit(
+      q,
+      uid,
+      "delete_inventory",
+      ids.length === 1 ? ids[0] : "batch:" + removed,
+    ).run();
+    return { msg: "已删除 " + removed + " 枚库存" };
   } else if (action === "delete") {
     requireOk(p.admin && id, "仅管理员可删除场次");
     const exists = await q("select 1 from pools where id=?", id).first();
@@ -1014,32 +1023,27 @@ export async function business(e, s, p, b, local, r) {
     await e.DB.batch([
       q("delete from likes where comment in (select id from comments where pool=?)", id),
       q("delete from comments where pool=?", id),
-      q("delete from allocations where pool=?", id),
+      q(
+        "delete from allocations where pool=? or (winner is null and asset in (select id from vault where pool=?))",
+        id,
+        id,
+      ),
       q("delete from reviews where pool=?", id),
       q("delete from wins where pool=?", id),
       q("delete from signals where pool=?", id),
       q("delete from vault where pool=?", id),
       q("delete from tickets where pool=?", id),
-      q("delete from notices where id like '%:'||?", id),
+      q(
+        "delete from notices where id like '%:'||? or id like 'half'||?||'%' or id like 'day'||?||'%'",
+        id,
+        id,
+        id,
+      ),
       q("delete from events where target=? and kind<>'identity'", id),
       q("delete from pools where id=?", id),
       audit(q, uid, "delete", id),
     ]);
     return { msg: "场次已彻底删除" };
-  } else if (action === "trust") {
-    requireOk(p.admin && id);
-    await e.DB.batch([
-      q(
-        `insert or ignore into users(uid,verified_until,active,created_at) values(?,0,1,${clock})`,
-        id,
-      ),
-      q(
-        "insert into profiles values(?,'quiet','',?) on conflict(uid) do update set trusted=excluded.trusted",
-        id,
-        +!!b.on,
-      ),
-      audit(q, uid, "trust", id, String(!!b.on)),
-    ]);
   } else if (action === "donate") {
     if (
       local &&
@@ -1055,7 +1059,7 @@ export async function business(e, s, p, b, local, r) {
       (!Array.isArray(b.reuse) || b.reuse.some((x) => typeof x !== "string"))
     )
       fail(400, "库存格式错误");
-    return donate(e, s, b, profile, cfg, !!p.admin, local);
+    return donate(e, s, b, cfg, local);
   } else if (action === "join") {
     requireOk(p.member, "需持有能工智人身份组");
     const ip = r.headers.get("cf-connecting-ip") || uid;

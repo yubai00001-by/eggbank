@@ -206,6 +206,15 @@ function validateTrajectory(input, challengeId, targetX) {
     return { ok: false, reason: "拖动速度异常，请重新拖动" };
   if (trail.length < 4 || trail.length > 400)
     return { ok: false, reason: "拖动轨迹过短，请平滑拖动" };
+  for (const pt of trail) {
+    if (
+      !pt ||
+      typeof pt !== "object" ||
+      !Number.isFinite(pt.x) ||
+      !Number.isFinite(pt.t)
+    )
+      return { ok: false, reason: "拖动轨迹异常，请重新尝试" };
+  }
 
   const expectedProof = computeProof(challengeId, x, durationMs, trail.length);
   if (String(input.proof || "").trim() !== expectedProof)

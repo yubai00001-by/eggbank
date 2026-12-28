@@ -31,7 +31,7 @@ const set = (key, v, max, local) =>
   (local ? "" : "; Secure");
 
 const SESSION_TTL_MS = 432000 * 1000;
-const IDLE_TTL_MS = 432000 * 1000;
+const IDLE_TTL_MS = 86400 * 1000;
 const HUMAN_WINDOW_MS = 3600 * 1000;
 
 const PRIVILEGED_ACTIONS = new Set([
@@ -43,7 +43,6 @@ const PRIVILEGED_ACTIONS = new Set([
   "resume",
   "withdraw",
   "note",
-  "trust",
   "setting",
   "rules",
   "draw_now",
@@ -56,8 +55,6 @@ const PRIVILEGED_ACTIONS = new Set([
   "hold",
   "release",
   "brand",
-          "del_comment",
-  "profile",
 ]);
 
 const ALLOWED_ROUND_VERIFY = new Set([
@@ -463,7 +460,6 @@ export async function api(r, e, local = false, send = fetch) {
         donor: ["base"],
         both: ["base", "active"],
         admin: ["active"],
-        sponsor: ["base"],
         denied: [],
       };
       if (!Object.hasOwn(map, role)) fail(400, "未知角色");
@@ -533,7 +529,7 @@ export async function api(r, e, local = false, send = fetch) {
       const user = await discord("users/@me", headers(t), send);
       const roles = await member(e, user.id, t, send);
       const cookie = await issue(e, user.id, roles, t);
-      if (user.username && roles.length) {
+      if (user.username) {
         const avatar =
           user.avatar && /^[a-z0-9_]+$/i.test(user.avatar)
             ? "https://cdn.discordapp.com/avatars/" +
@@ -620,6 +616,7 @@ export async function api(r, e, local = false, send = fetch) {
           "hide",
           "privacy",
           "brand",
+          "del_comment",
         ].includes(action)
       ) {
         gardenCache.at = 0;
@@ -646,12 +643,12 @@ export async function api(r, e, local = false, send = fetch) {
         e,
         s,
         local,
-        ["probe/admin", "probe/sponsor"].includes(path),
+        path === "probe/admin",
         send,
       );
       if (path === "me") return reply(p);
       const key = path.slice(6);
-      if (!["admin", "member", "donor", "sponsor"].includes(key) || !p[key])
+      if (!["admin", "member", "donor"].includes(key) || !p[key])
         fail(403, "当前账号没有这项权限");
       return reply({ ok: true });
     }

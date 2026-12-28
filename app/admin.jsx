@@ -2,7 +2,11 @@
 import React, { useState, useEffect } from "react";
 
 const EVENT_LABELS = {
+  approve: "手动放出",
   withdraw: "撤回场次",
+  delete: "删除场次",
+  delete_inventory: "清理库存",
+  del_comment: "删除留言",
   freeze: "异常冻结",
   restore: "解除冻结",
   void: "作废回池",
@@ -60,14 +64,16 @@ export function AdminOverview({
           >
             {loading ? "刷新中…" : "刷新数据"}
           </button>
-          <button
-            type="button"
-            className="on"
-            disabled={pendingKey === "settle_now"}
-            onClick={() => run("settle_now", {}, "settle_now")}
-          >
-            {pendingKey === "settle_now" ? "结算中…" : "手动结算与清理"}
-          </button>
+          {admin && (
+            <button
+              type="button"
+              className="on"
+              disabled={pendingKey === "settle_now"}
+              onClick={() => run("settle_now", {}, "settle_now")}
+            >
+              {pendingKey === "settle_now" ? "结算中…" : "手动结算与清理"}
+            </button>
+          )}
         </div>
       </div>
 

@@ -11,10 +11,18 @@ const unpack = (s) =>
   );
 export const nonce = (n = 32) =>
   pack(crypto.getRandomValues(new Uint8Array(n)));
-const importK = (secret, alg, use) => {
+const keyCache = new Map();
+const importK = async (secret, alg, use) => {
+  const algName = typeof alg === "string" ? alg : alg.name;
+  const cacheKey = `${algName}:${use}:${secret}`;
+  let k = keyCache.get(cacheKey);
+  if (k) return k;
   const raw = unpack(secret);
   if (raw.length !== 32) throw Error("config");
-  return crypto.subtle.importKey("raw", raw, alg, false, [use]);
+  k = await crypto.subtle.importKey("raw", raw, alg, false, [use]);
+  if (keyCache.size >= 64) keyCache.clear();
+  keyCache.set(cacheKey, k);
+  return k;
 };
 const mac = { name: "HMAC", hash: "SHA-256" };
 export async function tag(secret, value) {
@@ -101,12 +109,9 @@ export async function rotate(e, id) {
     .bind(id)
     .first();
   if (!a || a.key_version >= Number(e.KEY_VERSION)) return false;
-  const b = await wrap(e, id, a.donor, await unwrap(e, a));
-  if (
-    a.fingerprint !== b.fingerprint ||
-    (await unwrap(e, b)) !== (await unwrap(e, a))
-  )
-    throw Error("check");
+  const plain = await unwrap(e, a);
+  const b = await wrap(e, id, a.donor, plain);
+  if ((await unwrap(e, b)) !== plain) throw Error("check");
   return (
     (
       await e.DB.prepare(

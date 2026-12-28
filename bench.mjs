@@ -31,7 +31,6 @@ const e = {
   REQUIRED_ROLE_IDS: "active",
   DONOR_ROLE_IDS: "base",
   ADMIN_DISCORD_IDS: "admin",
-  SPONSOR_DISCORD_IDS: "sponsor",
   KEY_VERSION: 1,
 };
 for (const k of [

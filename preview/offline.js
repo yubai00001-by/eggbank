@@ -4,7 +4,6 @@ let who = "",
 const rounds = [],
   messages = [],
   inventory = [],
-  profiles = {},
   auditLogs = [],
   settings = {
     cooldown: 60,
@@ -37,12 +36,12 @@ const fail = (t) => {
 };
 const rights = () => ({
   member: ["member", "both", "guest2", "guest3", "admin"].includes(who),
-  donor: ["donor", "both", "sponsor"].includes(who),
+  donor: ["donor", "both", "admin"].includes(who),
   admin: who === "admin",
-  sponsor: who === "sponsor",
 });
-const manager = () =>
-  who === "admin" || (who === "sponsor" && profiles.sponsor?.mode === "co");
+const manager = () => who === "admin";
+const maskInv = (k) =>
+  k.length <= 10 ? k.slice(0, 3) + "***" : k.slice(0, 6) + "..." + k.slice(-4);
 function history(u, t) {
   const wins = rounds.filter((x) => x.winners[u]);
   return {
@@ -74,6 +73,7 @@ function label(x) {
   x.alias = x.names.join(" · ");
 }
 function publish(x) {
+  const r = getRules();
   const y = rounds.find(
     (v) => v !== x && v.kind === "tea" && ["open", "paused"].includes(v.status),
   );
@@ -82,17 +82,19 @@ function publish(x) {
       y.frozen ||
       y.status === "paused" ||
       x.author in y.tickets ||
-      y.key_count + x.key_count > 100
+      y.key_count + x.key_count > r.teaCap
     )
       fail("本轮暂停、已报名或追加后超过上限");
     for (const k of ["codes", "owners", "names"]) y[k].push(...x[k]);
     y.key_count = y.codes.length;
+    y.shares = 1;
+    y.rawKeyCount = 0;
     label(y);
     rounds.splice(rounds.indexOf(x), 1);
   } else {
     x.status = "open";
     x.opens_at = now();
-    x.draw_at = x.opens_at + 18000000;
+    x.draw_at = x.opens_at + r.teaMin * 60000;
     label(x);
   }
 }
@@ -135,6 +137,11 @@ function add(b, codes, direct) {
     id: "r" + ++id,
     author,
     title: b.title,
+    baseTitle: b.baseTitle || b.title,
+    modelItems: b.modelItems || [],
+    expireLabel: b.expireLabel || "",
+    shares: b.shares || 1,
+    rawKeyCount: b.rawKeyCount ?? codes.length,
     kind: b.kind,
     codes,
     owners: codes.map(() => author),
@@ -154,12 +161,12 @@ function add(b, codes, direct) {
     feedbacks: {},
     seen: {},
     note: b.note,
-    question: b.question,
+    question: b.kind === "tea" ? "" : b.question,
     alias: b.privacy === "named" ? b.alias || "蛋妈妈" : "暖心蛋妈妈",
-    comments: !!b.comments,
-    screen: !!b.screen,
+    comments: b.kind === "tea" ? false : !!b.comments,
+    screen: b.kind === "tea" ? false : !!b.screen,
     named: b.privacy === "named",
-    honor: !!b.honor && b.privacy === "named",
+    honor: b.kind === "tea" ? false : !!b.honor && b.privacy === "named",
   });
   if (direct && b.kind === "tea") publish(rounds[0]);
 }
@@ -197,10 +204,15 @@ function garden() {
     threads,
     feed,
     wall,
-    sponsors: profiles.sponsor?.alias ? [profiles.sponsor.alias] : [],
     config: settings,
     showcase: live.map((x) => ({
       title: x.title,
+      baseTitle: x.baseTitle,
+      modelItems: x.modelItems,
+      expireLabel: x.expireLabel,
+      kind: x.kind,
+      shares: x.shares,
+      rawKeyCount: x.rawKeyCount,
       total: Object.keys(x.tickets).length,
       cap: x.max_participants,
       eggs: x.key_count,
@@ -269,7 +281,6 @@ export async function simulate(path, b = {}) {
     return {};
   }
   const g = garden(),
-    profile = profiles[who] || {},
     act = b.action,
     x = rounds.find((y) => y.id === b.id),
     m = messages.find((v) => v.id === b.mid);
@@ -278,52 +289,72 @@ export async function simulate(path, b = {}) {
     return {
       staff: manager(),
       settings,
-      profile,
       now: now(),
       history: history(who, now()),
       cooldown: Number(settings.cooldown),
       rules: getRules(),
       garden: g,
-      sponsors: g.sponsors,
       reviews: [],
-      inventory: inventory.filter((v) => v.donor === who).map((v) => v.id),
-      stats:
-        manager() || profile.mode === "read"
-          ? {
-              donated:
-                inventory.length +
-                rounds.reduce(
-                  (n, y) =>
-                    n +
-                    (y.status === "withdrawn"
-                      ? 0
-                      : y.status === "settled"
-                        ? Object.keys(y.winners).length
-                        : y.key_count),
-                  0,
-                ),
-              returned: inventory.length,
-              waiting: rounds.reduce(
-                (n, y) => n + (y.status === "review" ? y.key_count : 0),
-                0,
-              ),
-              queued: rounds.reduce(
+      inventory: inventory
+        .filter((v) => v.donor === who)
+        .map((v) => {
+          try {
+            const { plain, info } = unpack(v.code);
+            return {
+              id: v.id,
+              masked: maskInv(plain),
+              baseUrl: info?.baseUrl || "",
+              models: info?.models || "",
+              validity: info?.validity || "",
+              instructions: info?.instructions || "",
+            };
+          } catch {
+            return {
+              id: v.id,
+              masked: "无法解析",
+              baseUrl: "",
+              models: "",
+              validity: "",
+              instructions: "",
+            };
+          }
+        }),
+      stats: manager()
+        ? {
+            donated:
+              inventory.length +
+              rounds.reduce(
                 (n, y) =>
-                  n + (["paused", "open"].includes(y.status) ? y.key_count : 0),
+                  n +
+                  (y.status === "withdrawn"
+                    ? 0
+                    : y.status === "settled"
+                      ? Object.keys(y.winners).length
+                      : y.key_count),
                 0,
               ),
-              awarded: rounds.reduce(
-                (n, y) => n + Object.keys(y.winners).length,
-                0,
-              ),
-              claimed: rounds.reduce(
-                (n, y) => n + Object.keys(y.seen).length,
-                0,
-              ),
-              warnings: 0,
-              pending: 0,
-            }
-          : null,
+            returned: inventory.length,
+            waiting: rounds.reduce(
+              (n, y) => n + (y.status === "review" ? y.key_count : 0),
+              0,
+            ),
+            queued: rounds.reduce(
+              (n, y) =>
+                n + (["paused", "open"].includes(y.status) ? y.key_count : 0),
+              0,
+            ),
+            awarded: rounds.reduce(
+              (n, y) => n + Object.keys(y.winners).length,
+              0,
+            ),
+            claimed: rounds.reduce(
+              (n, y) => n + Object.keys(y.seen).length,
+              0,
+            ),
+            warnings: 0,
+            pending: 0,
+          }
+        : null,
       rows: rounds
         .filter(
           (y) =>
@@ -343,18 +374,16 @@ export async function simulate(path, b = {}) {
           prize: y.winners[who] ? y.id : null,
           claimed: !!y.seen[who],
           feedback: y.feedbacks[who],
-          trusted: profiles[y.author]?.trusted,
           current_count: Object.keys(y.tickets).length,
         })),
     };
   if (act === "admin_data") {
     const qStr = String(b.query || "").trim().toLowerCase();
-    const demoUsers = ["member", "guest2", "guest3", "donor", "both", "admin", "sponsor"].map(
+    const demoUsers = ["member", "guest2", "guest3", "donor", "both", "admin"].map(
       (u) => ({
         uid: u,
         name: u,
         avatar: null,
-        trusted: !!profiles[u]?.trusted,
         online: u === who,
         winsTotal: rounds.filter((r) => r.winners[u]).length,
         winsToday: history(u, now()).today,
@@ -452,66 +481,115 @@ export async function simulate(path, b = {}) {
     return ok("已提前封盘并触发开奖");
   }
   if (act === "donate") {
+    if (!rights().donor && who !== "admin")
+      fail("需持有投蛋身份组或管理员权限");
     const rCfg = getRules();
-    b.minutes =
+    const minutes =
       b.kind === "tea"
         ? rCfg.teaMin
         : b.kind === "flash"
           ? rCfg.flashMin
           : rCfg.normalMin;
-    if (b.kind === "tea") {
-      b.fixed = rCfg.teaCap;
-      b.parts = 1;
-    }
+    const fixed = b.kind === "tea" ? rCfg.teaCap : Number(b.fixed) || 0;
+    const parts = b.kind === "tea" ? 1 : Number(b.parts) || 1;
+    const shares =
+      b.shares == null || b.shares === "" ? 1 : Number(b.shares);
+    if (!Number.isInteger(shares) || shares < 1 || shares > 100)
+      fail("每枚 Key 使用人数需在 1–100 之间");
 
-    const codes = b.codes
+    const rawItems = Array.isArray(b.modelItems)
+      ? b.modelItems
+          .map((item) => ({
+            model: String(item?.model || "").trim().slice(0, 24),
+            usage: String(item?.usage || "").trim().slice(0, 24),
+          }))
+          .filter((item) => item.model)
+          .slice(0, 6)
+      : [];
+    const modelItems = rawItems.length
+      ? rawItems
+      : Array.isArray(b.modelTags)
+        ? b.modelTags
+            .map((item) => ({
+              model: String(item || "").trim().slice(0, 24),
+              usage: String(b.usageCount || "").trim().slice(0, 24),
+            }))
+            .filter((item) => item.model)
+            .slice(0, 6)
+        : [];
+    const expireLabel = String(b.expireLabel || "").trim().slice(0, 32);
+    const baseTitle =
+      String(b.title || "").trim().slice(0, 30) ||
+      { tea: "茶叶蛋共享池", flash: "闪电池", normal: "常规池" }[b.kind] ||
+      "常规池";
+    const itemSummary = modelItems
+      .map((item) => (item.usage ? item.model + " " + item.usage : item.model))
+      .join(" / ");
+    const title = [baseTitle, itemSummary, expireLabel]
+      .filter(Boolean)
+      .join(" · ")
+      .slice(0, 130);
+
+    const rawCodes = String(b.codes || "")
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
-    if (!codes.every((c) => c.startsWith("TEST-")))
+    if (!rawCodes.every((c) => c.startsWith("TEST-")))
       fail("只可输入 TEST- 开头的测试码");
+    const reuseIds = (Array.isArray(b.reuse) ? b.reuse : [])
+      .map((v) => (typeof v === "string" ? v : v?.id))
+      .filter(Boolean);
     const used = inventory.filter(
-      (v) => b.reuse.includes(v.id) && v.donor === who,
+      (v) => reuseIds.includes(v.id) && v.donor === who,
     );
     const info = bundle(b, fail);
-    if (codes.length && !info.baseUrl) fail("请为新 Key 填写接口地址");
-    if (!codes.length && Object.keys(info).length)
+    if (rawCodes.length && !info.baseUrl) fail("请为新 Key 填写接口地址");
+    if (!rawCodes.length && Object.keys(info).length)
       fail("库存保留原配置，请清空新 Key 的说明");
-    codes.forEach((c, i) => (codes[i] = pack(c, info)));
+    const codes = [];
+    for (const c of rawCodes) {
+      const packed = pack(c, info);
+      for (let si = 0; si < shares; si++) codes.push(packed);
+    }
     codes.push(...used.map((v) => v.code));
     if (
       !codes.length ||
       codes.length > 500 ||
-      new Set(codes.map((c) => unpack(c).plain)).size !== codes.length ||
-      b.parts > codes.length ||
-      (b.fixed && b.fixed < codes.length)
+      !Number.isInteger(parts) ||
+      parts < 1 ||
+      parts > codes.length ||
+      (fixed && fixed < codes.length)
     )
-      fail("检查重复测试码、人数和拆池数量");
-    if (
-      b.hours &&
-      b.hours * 60 <= (b.kind === "tea" ? 300 : b.minutes) * b.parts
-    )
+      fail("检查测试码数量、人数和拆池数量");
+    if (b.kind === "tea" && codes.length > rCfg.teaCap)
+      fail(`茶叶蛋每轮最多 ${rCfg.teaCap} 枚`);
+    if (b.hours && b.hours * 60 <= minutes * parts)
       fail("预计超过刷新时间，请调整");
 
-    for (let i = 0; i < b.parts; i++)
+    const direct = b.kind === "tea";
+    for (let i = 0; i < parts; i++)
       add(
         {
           ...b,
-          when:
-            (b.when || now()) +
-            i * (b.kind === "tea" ? 300 : b.minutes) * 60000,
-          fixed: b.fixed
-            ? Math.floor(b.fixed / b.parts) +
-              (i >= b.parts - (b.fixed % b.parts) ? 1 : 0)
+          title: title + (parts > 1 ? " · " + (i + 1) + "/" + parts : ""),
+          baseTitle,
+          modelItems,
+          expireLabel,
+          shares,
+          rawKeyCount: rawCodes.length,
+          when: (b.when || now()) + i * minutes * 60000,
+          fixed: fixed
+            ? Math.floor(fixed / parts) +
+              (i >= parts - (fixed % parts) ? 1 : 0)
             : 0,
         },
         codes.slice(
-          Math.floor((i * codes.length) / b.parts),
-          Math.floor(((i + 1) * codes.length) / b.parts),
+          Math.floor((i * codes.length) / parts),
+          Math.floor(((i + 1) * codes.length) / parts),
         ),
-        b.direct && (profile.trusted || who === "admin") && b.kind !== "tea",
+        false,
       );
-    if (b.direct && (profile.trusted || who === "admin") && b.kind === "tea") {
+    if (direct) {
       const z = rounds[0];
       try {
         publish(z);
@@ -521,7 +599,11 @@ export async function simulate(path, b = {}) {
       }
     }
     for (const v of used) inventory.splice(inventory.indexOf(v), 1);
-    return ok(b.direct ? "已发布" : "已提交，请切换管理员审批");
+    return ok(
+      direct
+        ? "已验证通过并直接放出到茶叶蛋共享池"
+        : "已存入鸡蛋留存处，可由本人或管理员手动放出",
+    );
   }
   if (act === "join") {
     if (clash(x)) fail("本轮长短池互斥");
@@ -576,14 +658,62 @@ export async function simulate(path, b = {}) {
   else if (act === "like" && !m.likes.includes(who)) m.likes.push(who);
   else if (act === "hide") m.hidden = true;
   else if (act === "unshare") m.share = false;
-  else if (act === "privacy")
+  else if (act === "del_comment") {
+    if (!m) fail("留言不存在");
+    const pool = rounds.find((r) => r.id === m.pool);
+    if (!(m.by === who || (pool && owns(pool)) || who === "admin"))
+      fail("没有删除这条留言的权限");
+    const idx = messages.indexOf(m);
+    if (idx >= 0) messages.splice(idx, 1);
+    return ok("留言已删除");
+  } else if (act === "delete") {
+    if (who !== "admin") fail("仅管理员可删除场次");
+    if (!x) fail("场次不存在或已删除");
+    rounds.splice(rounds.indexOf(x), 1);
+    for (let i = messages.length - 1; i >= 0; i--)
+      if (messages[i].pool === x.id) messages.splice(i, 1);
+    auditLogs.unshift({
+      id: "e" + ++id,
+      actor: who,
+      actorName: who,
+      kind: "delete",
+      target: x.id,
+      detail: "",
+      at: now(),
+    });
+    return ok("场次已彻底删除");
+  } else if (act === "delete_inventory") {
+    if (!(rights().donor || who === "admin")) fail("无权操作库存");
+    const ids = (Array.isArray(b.ids) ? b.ids : b.id ? [b.id] : [])
+      .map((v) => (typeof v === "string" ? v.trim() : v?.id || ""))
+      .filter(Boolean);
+    if (!ids.length) fail("请选择要删除的库存");
+    const idSet = new Set(ids);
+    const removedIds = [];
+    for (let i = inventory.length - 1; i >= 0; i--) {
+      if (inventory[i].donor === who && idSet.has(inventory[i].id)) {
+        removedIds.push(inventory[i].id);
+        inventory.splice(i, 1);
+      }
+    }
+    const removed = removedIds.length;
+    if (!removed) fail("未找到可删除的库存");
+    auditLogs.unshift({
+      id: "e" + ++id,
+      actor: who,
+      actorName: who,
+      kind: "delete_inventory",
+      target: removed === 1 ? removedIds[0] : "batch:" + removed,
+      detail: "",
+      at: now(),
+    });
+    return ok("已删除 " + removed + " 枚库存");
+  } else if (act === "privacy")
     Object.assign(x, {
       comments: b.comments,
       screen: b.screen,
       honor: b.honor,
     });
-  else if (act === "profile")
-    profiles[who] = { ...profile, alias: b.alias, mode: b.mode };
   else if (act === "setting") {
     if (b.name === "playlist")
       fail("离线体验不连接外部音源，请在唱片机选择本地音频");
@@ -594,19 +724,9 @@ export async function simulate(path, b = {}) {
       banner: b.banner,
       notice: b.notice,
     });
-  else if (act === "trust") {
-    profiles[b.id] = { ...profiles[b.id], trusted: +b.on };
-    auditLogs.unshift({
-      id: "e" + ++id,
-      actor: who,
-      actorName: who,
-      kind: "trust",
-      target: b.id,
-      detail: String(!!b.on),
-      at: now(),
-    });
-  }
   else if (act === "approve") {
+    if (!x || !(who === "admin" || owns(x)))
+      fail("仅管理员或投蛋人可手动放出");
     if (x.kind === "tea") {
       publish(x);
       return ok("已加入共享池");

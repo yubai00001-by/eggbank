@@ -46,6 +46,27 @@ function SpiritCaptchaModal({ onSuccess, onCancel }) {
   const dragXRef = useRef(0);
   const dragStartRef = useRef(null);
   const submittingRef = useRef(false);
+  const timersRef = useRef(new Set());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const timers = timersRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const id of timers) clearTimeout(id);
+      timers.clear();
+    };
+  }, []);
+
+  const scheduleTimer = useCallback((fn, ms) => {
+    if (!mountedRef.current) return;
+    const id = setTimeout(() => {
+      timersRef.current.delete(id);
+      if (mountedRef.current) fn();
+    }, ms);
+    timersRef.current.add(id);
+  }, []);
 
   const loadChallenge = useCallback(async (errHint) => {
     setLoading(true);
@@ -96,7 +117,7 @@ function SpiritCaptchaModal({ onSuccess, onCancel }) {
   const pieceSize = challenge?.piece_size || 54;
   const scale = stageWidth / natW;
   const maxNatX = natW - pieceSize;
-  const maxVisualTrack = Math.max(1, stageWidth - 44);
+  const maxVisualTrack = Math.max(1, stageWidth - 48);
 
   const finishDrag = useCallback(async () => {
     const start = dragStartRef.current;
@@ -144,21 +165,23 @@ function SpiritCaptchaModal({ onSuccess, onCancel }) {
         }),
       });
       const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current) return;
       if (res.ok && data.verified && data.pass_token) {
         setStatusState("ok");
         setStatusMsg("验证通过！");
-        setTimeout(() => onSuccess(data.pass_token), 220);
+        scheduleTimer(() => onSuccess(data.pass_token), 220);
       } else {
         const msg = data.message || data.error || "未对准，请重试";
-        setTimeout(() => loadChallenge(msg), 320);
+        scheduleTimer(() => loadChallenge(msg), 320);
       }
     } catch {
-      setTimeout(() => loadChallenge("网络波动，请重试"), 320);
+      if (!mountedRef.current) return;
+      scheduleTimer(() => loadChallenge("网络波动，请重试"), 320);
     } finally {
       submittingRef.current = false;
-      setSubmitting(false);
+      if (mountedRef.current) setSubmitting(false);
     }
-  }, [challenge, loadChallenge, onSuccess]);
+  }, [challenge, loadChallenge, onSuccess, scheduleTimer]);
 
   const onPointerDown = (ev) => {
     if (loading || submitting || !challenge) return;
@@ -335,7 +358,11 @@ export function useTurnstile(siteKey) {
     setActive(false);
     const r = resolverRef.current;
     resolverRef.current = null;
-    if (r) r.reject(new Error("已取消安全验证"));
+    if (r) {
+      const err = new Error("已取消安全验证");
+      err.cancelled = true;
+      r.reject(err);
+    }
   }, []);
 
   const handleSuccess = useCallback((token) => {

@@ -46,3 +46,27 @@ test("captcha challenges and pass tokens survive across worker isolates and stay
   // The challenge itself is consumed on first attempt.
   assert.equal((await B.verifyCaptcha(e, "203.0.113.9", answer)).verified, false);
 });
+
+test("malformed captcha trail returns verified=false instead of throwing", async () => {
+  const C = await import("../worker/captcha.js?isolate=c");
+  for (const badTrail of [
+    [null, null, null, null],
+    [
+      { x: "bad", t: 0 },
+      { x: 10, t: 50 },
+      { x: 20, t: 100 },
+      { x: 30, t: 200 },
+    ],
+  ]) {
+    const issued = await C.issueCaptcha(e, "203.0.113.10");
+    const res = await C.verifyCaptcha(e, "203.0.113.10", {
+      challenge_id: issued.challenge_id,
+      x: 100,
+      duration_ms: 300,
+      trail: badTrail,
+      trusted: true,
+      proof: C.computeProof(issued.challenge_id, 100, 300, badTrail.length),
+    });
+    assert.equal(res.verified, false);
+  }
+});

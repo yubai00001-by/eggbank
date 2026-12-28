@@ -1,62 +1,423 @@
 "use client";
 import React, { useState, useEffect, useRef } from "react";
 
+const FEED_SPEED_PX = 48;
+
+function feedItemKey(item) {
+  return (
+    (item?.text || "") +
+    "\0" +
+    (item?.title || "") +
+    "\0" +
+    (item?.alias || "")
+  );
+}
+
+function feedSignature(list) {
+  return list.map(feedItemKey).sort().join("\u0001");
+}
+
 export function Feed({ items = [] }) {
   const [pause, setPause] = useState(false);
   const [active, setActive] = useState(null);
-  if (!items.length) return null;
-  const unitLen = items.reduce((acc, x) => acc + (x.text?.length || 0) + 5, 0);
-  const repeat = Math.max(2, Math.ceil(110 / Math.max(1, unitLen)));
-  const halfList = [];
-  for (let r = 0; r < repeat; r++) {
-    for (let i = 0; i < items.length; i++) {
-      halfList.push({ item: items[i], key: r + "-" + i });
-    }
-  }
-  const duration = Math.max(22, unitLen * repeat * 0.22);
+  const [reduced, setReduced] = useState(false);
 
-  const renderSeg = (prefix, hidden) => (
-    <span className="strip-seg" aria-hidden={hidden || undefined}>
-      {halfList.map(({ item, key }) => (
-        <span
-          key={prefix + key}
-          className="strip-item"
-          role="button"
-          tabIndex={hidden ? -1 : 0}
-          title="点击查看来自哪个奖池"
-          onClick={() => setActive(item)}
-          onKeyDown={(ev) => {
-            if (ev.key === "Enter" || ev.key === " ") {
-              ev.preventDefault();
-              setActive(item);
-            }
-          }}
-        >
-          ✦ {item.text}
-        </span>
-      ))}
-    </span>
-  );
+  const viewportRef = useRef(null);
+  const trackRef = useRef(null);
+  const itemMapRef = useRef(new WeakMap());
+  const queueRef = useRef([]);
+  const sigRef = useRef("");
+  const cursorRef = useRef(0);
+  const lastAppendedKeyRef = useRef("");
+  const offsetRef = useRef(0);
+  const rafRef = useRef(0);
+  const lastTsRef = useRef(0);
+  const stateRef = useRef({
+    pause: false,
+    active: false,
+    hover: false,
+    focus: false,
+    inView: true,
+    reduced: false,
+  });
+  const syncLoopRef = useRef(() => {});
+
+  stateRef.current.pause = pause;
+  stateRef.current.active = Boolean(active);
+  stateRef.current.reduced = reduced;
+
+  const hasItems = items.length > 0;
+
+  useEffect(() => {
+    if (!active) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (ev) => {
+      if (ev.key === "Escape") setActive(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [active]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const update = () => setReduced(mq.matches);
+    update();
+    mq.addEventListener?.("change", update);
+    return () => mq.removeEventListener?.("change", update);
+  }, []);
+
+  useEffect(() => {
+    if (!items.length) {
+      queueRef.current = [];
+      sigRef.current = "";
+      cursorRef.current = 0;
+      lastAppendedKeyRef.current = "";
+      offsetRef.current = 0;
+      return;
+    }
+    const nextSig = feedSignature(items);
+    if (nextSig === sigRef.current) return;
+    sigRef.current = nextSig;
+    queueRef.current = items.slice();
+    cursorRef.current = cursorRef.current % queueRef.current.length;
+    if (stateRef.current.reduced && trackRef.current) {
+      const track = trackRef.current;
+      track.textContent = "";
+      track.style.transform = "";
+      offsetRef.current = 0;
+      for (const item of queueRef.current) {
+        const slot = document.createElement("span");
+        slot.className = "strip-slot";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "strip-item";
+        btn.title = "点击查看来自哪个奖池";
+        btn.textContent = "✦ " + item.text;
+        itemMapRef.current.set(btn, item);
+        slot.appendChild(btn);
+        track.appendChild(slot);
+      }
+    } else {
+      syncLoopRef.current();
+    }
+  }, [items]);
+
+  useEffect(() => {
+    if (!hasItems) return;
+    const viewport = viewportRef.current;
+    const track = trackRef.current;
+    if (!viewport || !track) return;
+
+    const makeSlot = (item) => {
+      const slot = document.createElement("span");
+      slot.className = "strip-slot";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "strip-item";
+      btn.title = "点击查看来自哪个奖池";
+      btn.textContent = "✦ " + item.text;
+      itemMapRef.current.set(btn, item);
+      slot.appendChild(btn);
+      return slot;
+    };
+
+    const nextItem = () => {
+      const q = queueRef.current;
+      if (!q.length) return null;
+      let idx = cursorRef.current % q.length;
+      if (q.length > 1 && feedItemKey(q[idx]) === lastAppendedKeyRef.current) {
+        idx = (idx + 1) % q.length;
+      }
+      const item = q[idx];
+      cursorRef.current = (idx + 1) % q.length;
+      lastAppendedKeyRef.current = feedItemKey(item);
+      return item;
+    };
+
+    const applyTransform = () => {
+      track.style.transform = `translate3d(${-offsetRef.current}px,0,0)`;
+    };
+
+    // Cached geometry so normal 60/120fps frames do ZERO DOM layout reads
+    let cachedVw = 0;
+    let cachedTrackW = 0;
+    let cachedFirstW = 0;
+
+    const measureGeometry = () => {
+      cachedVw = viewport.getBoundingClientRect().width || 360;
+      cachedTrackW = track.getBoundingClientRect().width;
+      const first = track.firstElementChild;
+      if (!first) {
+        cachedFirstW = 0;
+        return;
+      }
+      const second = first.nextElementSibling;
+      const firstRect = first.getBoundingClientRect();
+      cachedFirstW = second
+        ? second.getBoundingClientRect().left - firstRect.left
+        : firstRect.width;
+    };
+
+    const fillTrack = () => {
+      if (!queueRef.current.length) return;
+      if (cachedVw <= 0) cachedVw = viewport.getBoundingClientRect().width || 360;
+      const target = cachedVw + 260;
+      let appended = false;
+      let safety = 0;
+      while (safety++ < 40) {
+        if (
+          track.childElementCount >= 2 &&
+          cachedTrackW - offsetRef.current >= target
+        )
+          break;
+        const item = nextItem();
+        if (!item) break;
+        const slot = makeSlot(item);
+        track.appendChild(slot);
+        appended = true;
+        const slotW = slot.getBoundingClientRect().width;
+        if (slotW <= 0) break;
+        cachedTrackW += slotW;
+      }
+      if (appended || cachedFirstW <= 0) measureGeometry();
+    };
+
+    const onClick = (ev) => {
+      const btn = ev.target?.closest?.(".strip-item");
+      if (!btn) return;
+      btn.blur();
+      stateRef.current.focus = false;
+      const item = itemMapRef.current.get(btn);
+      if (item) setActive(item);
+    };
+
+    if (!queueRef.current.length && items.length) {
+      queueRef.current = items.slice();
+      sigRef.current = feedSignature(items);
+      cursorRef.current = 0;
+    }
+
+    if (reduced) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+      lastTsRef.current = 0;
+      track.textContent = "";
+      track.style.transform = "";
+      offsetRef.current = 0;
+      for (const item of queueRef.current) track.appendChild(makeSlot(item));
+      track.addEventListener("click", onClick);
+      syncLoopRef.current = () => {};
+      return () => {
+        track.removeEventListener("click", onClick);
+      };
+    }
+
+    track.textContent = "";
+    offsetRef.current = 0;
+    cachedTrackW = 0;
+    cachedFirstW = 0;
+    fillTrack();
+    applyTransform();
+
+    const shouldRun = () => {
+      const st = stateRef.current;
+      return (
+        !document.hidden &&
+        st.inView &&
+        !st.pause &&
+        !st.active &&
+        !st.hover &&
+        !st.focus &&
+        !st.reduced &&
+        queueRef.current.length > 0
+      );
+    };
+
+    const step = (ts) => {
+      rafRef.current = 0;
+      if (!shouldRun()) {
+        lastTsRef.current = 0;
+        return;
+      }
+      if (!lastTsRef.current) {
+        lastTsRef.current = ts;
+      } else {
+        const dt = Math.min(0.05, Math.max(0, (ts - lastTsRef.current) / 1000));
+        lastTsRef.current = ts;
+        offsetRef.current += FEED_SPEED_PX * dt;
+      }
+
+      // Only touch DOM when the head slot actually exits or right buffer runs low (~once every few seconds)
+      let mutated = false;
+      if (cachedFirstW > 0 && offsetRef.current >= cachedFirstW) {
+        let safety = 0;
+        while (track.firstElementChild && safety++ < 20) {
+          const first = track.firstElementChild;
+          const second = first.nextElementSibling;
+          const firstRect = first.getBoundingClientRect();
+          const adv = second
+            ? second.getBoundingClientRect().left - firstRect.left
+            : firstRect.width;
+          if (adv <= 0 || offsetRef.current < adv) {
+            cachedFirstW = adv;
+            break;
+          }
+          offsetRef.current -= adv;
+          cachedTrackW = Math.max(0, cachedTrackW - adv);
+          first.remove();
+          mutated = true;
+        }
+        if (mutated) measureGeometry();
+      }
+
+      if (
+        track.childElementCount < 2 ||
+        cachedTrackW - offsetRef.current < cachedVw + 260
+      ) {
+        fillTrack();
+      }
+
+      applyTransform();
+      rafRef.current = requestAnimationFrame(step);
+    };
+
+    const syncLoop = () => {
+      if (shouldRun()) {
+        if (
+          track.childElementCount < 2 ||
+          cachedTrackW - offsetRef.current < cachedVw + 260
+        ) {
+          fillTrack();
+        }
+        if (!rafRef.current) {
+          lastTsRef.current = 0;
+          rafRef.current = requestAnimationFrame(step);
+        }
+      } else if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = 0;
+        lastTsRef.current = 0;
+      }
+    };
+    syncLoopRef.current = syncLoop;
+
+    const onVis = () => {
+      lastTsRef.current = 0;
+      syncLoop();
+    };
+    const onEnter = (ev) => {
+      if (ev.pointerType === "mouse") {
+        stateRef.current.hover = true;
+        syncLoop();
+      }
+    };
+    const onLeave = () => {
+      stateRef.current.hover = false;
+      syncLoop();
+    };
+    const onFocusIn = (ev) => {
+      if (ev.target?.matches?.(":focus-visible")) {
+        stateRef.current.focus = true;
+        syncLoop();
+      }
+    };
+    const onFocusOut = (ev) => {
+      if (!viewport.contains(ev.relatedTarget)) {
+        stateRef.current.focus = false;
+        syncLoop();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVis);
+    viewport.addEventListener("pointerenter", onEnter);
+    viewport.addEventListener("pointerleave", onLeave);
+    viewport.addEventListener("focusin", onFocusIn);
+    viewport.addEventListener("focusout", onFocusOut);
+    track.addEventListener("click", onClick);
+
+    let alive = true;
+    document.fonts?.ready?.then(() => {
+      if (!alive) return;
+      measureGeometry();
+      fillTrack();
+    });
+
+    let ro;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        measureGeometry();
+        fillTrack();
+      });
+      ro.observe(viewport);
+    }
+
+    let io;
+    if (typeof IntersectionObserver !== "undefined") {
+      io = new IntersectionObserver((entries) => {
+        const entry = entries[entries.length - 1];
+        if (!entry) return;
+        stateRef.current.inView = entry.isIntersecting;
+        syncLoop();
+      });
+      io.observe(viewport);
+    }
+
+    syncLoop();
+
+    return () => {
+      alive = false;
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+      lastTsRef.current = 0;
+      syncLoopRef.current = () => {};
+      document.removeEventListener("visibilitychange", onVis);
+      viewport.removeEventListener("pointerenter", onEnter);
+      viewport.removeEventListener("pointerleave", onLeave);
+      viewport.removeEventListener("focusin", onFocusIn);
+      viewport.removeEventListener("focusout", onFocusOut);
+      track.removeEventListener("click", onClick);
+      ro?.disconnect();
+      io?.disconnect();
+    };
+  }, [hasItems, reduced]);
+
+  useEffect(() => {
+    if (!active && viewportRef.current) {
+      try {
+        stateRef.current.hover = viewportRef.current.matches(":hover");
+      } catch {
+        stateRef.current.hover = false;
+      }
+    }
+    syncLoopRef.current();
+  }, [pause, active]);
+
+  if (!hasItems) return null;
 
   return (
     <>
       <div className="strip">
         <strong>显眼包</strong>
-        <div className="strip-viewport">
-          <div
-            className="strip-track"
-            style={{
-              animationPlayState: pause || active ? "paused" : undefined,
-              animationDuration: duration + "s",
-            }}
-          >
-            {renderSeg("a-", false)}
-            {renderSeg("b-", true)}
-          </div>
+        <div
+          className={"strip-viewport" + (reduced ? " static" : "")}
+          ref={viewportRef}
+        >
+          <div className="strip-track" ref={trackRef} />
         </div>
-        <button type="button" onClick={() => setPause(!pause)}>
-          {pause ? "继续" : "暂停"}
-        </button>
+        {!reduced && (
+          <button
+            type="button"
+            className="strip-ctrl"
+            onClick={() => setPause((p) => !p)}
+          >
+            {pause ? "继续" : "暂停"}
+          </button>
+        )}
       </div>
       {active && (
         <div
@@ -100,11 +461,9 @@ export function Feed({ items = [] }) {
 
 export function Wall({ g }) {
   const rows = g?.wall || [],
-    s = g?.sponsors || [],
     posts = (g?.feed || []).filter((x) => x.alias);
   const content = [
     "蛋妈妈感谢墙",
-    ...s.map((x) => "建站支持 · " + x),
     ...rows.map(
       (x) =>
         x.alias +
@@ -122,7 +481,7 @@ export function Wall({ g }) {
     <article>
       <div className="row">
         <h2>蛋妈妈感谢墙</h2>
-        {!!(rows.length || s.length) && (
+        {rows.length > 0 && (
           <a
             download="感谢墙.txt"
             href={
@@ -133,7 +492,6 @@ export function Wall({ g }) {
           </a>
         )}
       </div>
-      {s.length > 0 && <p>建站支持 · {s.join("、")}</p>}
       {!rows.length && <p>还没有选择公开署名的投蛋妈妈。</p>}
       {rows.map((a, i) => (
         <div className="honor" key={i}>
@@ -474,7 +832,8 @@ export function Player() {
     prefsReadyRef = useRef(false);
 
   const userPausedRef = useRef(false);
-  const autoTriedRef = useRef(false);
+  const volRef = useRef(vol);
+  volRef.current = vol;
 
   useEffect(() => {
     if (!open) return;
@@ -574,7 +933,7 @@ export function Player() {
         return true;
       const n = ++tokenRef.current;
       audioRef.current.muted = false;
-      audioRef.current.volume = vol;
+      audioRef.current.volume = volRef.current;
       if (!audioRef.current.getAttribute("src")) {
         audioRef.current.src = list[startIdx];
       }

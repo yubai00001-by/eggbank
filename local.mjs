@@ -10,7 +10,6 @@ if (!fs.existsSync(".dev.vars")) {
     DONOR_ROLE_IDS: "base",
     REQUIRED_ROLE_IDS: "active",
     ADMIN_DISCORD_IDS: "admin",
-    SPONSOR_DISCORD_IDS: "sponsor",
     KEY_VERSION: 1,
   };
   for (const k of [

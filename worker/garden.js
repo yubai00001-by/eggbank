@@ -30,19 +30,8 @@ export async function garden(e, user = null, ids = []) {
       config: { title: config.title },
       feed: [],
       wall: [],
-      sponsors: [],
       showcase: [],
     };
-  const sponsors = (
-    await db.prepare("select uid,alias from profiles where alias<>''").all()
-  ).results
-    .filter((x) =>
-      (e.SPONSOR_DISCORD_IDS || "")
-        .split(",")
-        .map((y) => y.trim())
-        .includes(x.uid),
-    )
-    .map((x) => safe(x.alias));
   const [wall, feed, threads, showcase] = await db.batch([
     db.prepare(`with pool_thanks as (
  select c.pool, count(*) cnt
@@ -82,7 +71,7 @@ from dedup d where n=1`),
       )
       .bind(uid, JSON.stringify(ids)),
     db.prepare(
-      `select p.title,p.current_count total,p.key_count eggs,p.max_participants cap,coalesce(p.closed_at,p.draw_at) ends,p.status='settled' done,json_extract(p.rules_json,'$.kind') kind,json_extract(p.rules_json,'$.shares') shares,json_extract(p.rules_json,'$.rawKeyCount') rawKeyCount from pools p where ${ready} and json_extract(p.rules_json,'$.frozen') is null order by done,p.draw_at desc limit 12`,
+      `select p.title,p.current_count total,p.key_count eggs,p.max_participants cap,coalesce(p.closed_at,p.draw_at) ends,p.status='settled' done,json_extract(p.rules_json,'$.kind') kind,json_extract(p.rules_json,'$.shares') shares,json_extract(p.rules_json,'$.rawKeyCount') rawKeyCount,json_extract(p.rules_json,'$.baseTitle') baseTitle,json_extract(p.rules_json,'$.modelItems') modelItems,json_extract(p.rules_json,'$.expireLabel') expireLabel from pools p where ${ready} and json_extract(p.rules_json,'$.frozen') is null order by done,p.draw_at desc limit 12`,
     ),
   ]);
   const entries = feed.results
@@ -101,11 +90,34 @@ from dedup d where n=1`),
     .map(({ score, ...x }) => x);
   return {
     config,
-    sponsors,
     wall: wall.results.map((x) => ({ ...x, alias: safe(x.alias) })),
     feed: entries,
     threads: threads.results,
-    showcase: showcase.results.map((x) => ({ ...x, title: safe(x.title) })),
+    showcase: showcase.results.map((x) => {
+      let modelItems = [];
+      try {
+        const parsed =
+          typeof x.modelItems === "string"
+            ? JSON.parse(x.modelItems)
+            : x.modelItems;
+        if (Array.isArray(parsed)) {
+          modelItems = parsed
+            .filter((item) => item && typeof item === "object")
+            .map((item) => ({
+              model: safe(item.model),
+              usage: safe(item.usage),
+            }))
+            .filter((item) => item.model);
+        }
+      } catch {}
+      return {
+        ...x,
+        title: safe(x.title),
+        baseTitle: safe(x.baseTitle),
+        expireLabel: safe(x.expireLabel),
+        modelItems,
+      };
+    }),
   };
 }
 export async function interact(e, s, p, b) {
