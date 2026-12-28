@@ -2298,9 +2298,9 @@ export default function Page() {
                   <details>
                     <summary>默认歌单</summary>
                     <AdminTextForm
-                      desc="仅填写获授权的 HTTPS 音频直链，每行一个。"
+                      desc="每行一首：直接填 HTTPS 音频直链（自动从文件名提取歌名），或填「歌名 | https://直链」自定义歌名。"
                       value={data.settings?.playlist || ""}
-                      maxLength={1499}
+                      maxLength={3999}
                       buttonLabel="保存歌单"
                       saving={pendingKey === "setting:playlist"}
                       onSave={(value) =>

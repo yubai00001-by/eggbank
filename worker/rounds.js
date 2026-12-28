@@ -975,8 +975,19 @@ export async function business(e, s, p, b, local, r) {
         (key === "cooldown" && bounded(+val, 0, 1440) >= 0) ||
         (["visibility", "stop"].includes(key) && ["0", "1"].includes(val)) ||
         (key === "playlist" &&
-          val.length < 1500 &&
-          val.split("\n").every((x) => !x || x.startsWith("https://"))),
+          val.length < 4000 &&
+          val.split("\n").every((line) => {
+            const x = line.trim();
+            if (!x) return true;
+            const pipe = x.search(/[|｜]\s*https:\/\//);
+            const rawUrl = pipe >= 0 ? x.slice(pipe + 1).trim() : x;
+            if (!rawUrl.startsWith("https://")) return false;
+            try {
+              return new URL(rawUrl).protocol === "https:";
+            } catch {
+              return false;
+            }
+          })),
     );
     await e.DB.batch([
       q("insert or replace into settings values(?,?)", key, val),

@@ -816,24 +816,99 @@ export function Brand({ config = {}, run, pendingKey }) {
   );
 }
 
+function cleanTrackName(raw, fallbackIdx) {
+  let s = String(raw || "").trim();
+  if (s) {
+    try {
+      s = decodeURIComponent(s);
+    } catch {}
+    s = s
+      .replace(/\.(mp3|ogg|oga|wav|m4a|flac|aac|opus|webm)$/i, "")
+      .replace(/_/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  return s || "曲目 " + (fallbackIdx + 1);
+}
+
+function parseTrackLine(line, idx) {
+  const trimmed = String(line || "").trim();
+  if (!trimmed) return null;
+  const pipe = trimmed.search(/[|｜]\s*https:\/\//);
+  const customTitle = pipe >= 0 ? trimmed.slice(0, pipe).trim().slice(0, 60) : "";
+  const rawUrl = pipe >= 0 ? trimmed.slice(pipe + 1).trim() : trimmed;
+  if (!rawUrl.startsWith("https://")) return null;
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsedUrl.protocol !== "https:") return null;
+  const url = parsedUrl.href;
+  return { url, title: customTitle || titleFromUrl(url, idx) };
+}
+
+function titleFromUrl(url, idx) {
+  try {
+    const pathname = new URL(url).pathname;
+    const seg = pathname.split("/").filter(Boolean).pop() || "";
+    return cleanTrackName(seg, idx);
+  } catch {
+    return "曲目 " + (idx + 1);
+  }
+}
+
+function fmtAudioTime(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return "0:00";
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return m + ":" + String(s).padStart(2, "0");
+}
+
 export function Player() {
   const [list, setList] = useState([]),
     [open, setOpen] = useState(false),
     [on, setOn] = useState(false),
     [vol, setVol] = useState(0.35),
+    [muted, setMuted] = useState(false),
+    [userPaused, setUserPaused] = useState(false),
     [index, setIndex] = useState(0),
-    [repeat, setRepeat] = useState(false),
+    [mode, setMode] = useState("list"), // "list" | "one" | "shuffle"
+    [curTime, setCurTime] = useState(0),
+    [duration, setDuration] = useState(0),
     [err, setErr] = useState("");
   const offline = import.meta.env.MODE === "offline";
   const wrapRef = useRef(null),
     audioRef = useRef(null),
+    activeRowRef = useRef(null),
     badRef = useRef(0),
     tokenRef = useRef(0),
-    prefsReadyRef = useRef(false);
+    prefsReadyRef = useRef(false),
+    seekingRef = useRef(false),
+    switchingRef = useRef(false),
+    blobUrlsRef = useRef([]);
 
-  const userPausedRef = useRef(false);
+  const userPausedRef = useRef(userPaused);
+  userPausedRef.current = userPaused;
   const volRef = useRef(vol);
   volRef.current = vol;
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+
+  const safeIdx = list.length
+    ? ((index % list.length) + list.length) % list.length
+    : 0;
+  const currentTrack = list[safeIdx] || null;
+
+  useEffect(() => {
+    return () => {
+      blobUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      blobUrlsRef.current = [];
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -846,6 +921,9 @@ export function Player() {
     };
     document.addEventListener("pointerdown", onDown);
     window.addEventListener("keydown", onKey);
+    requestAnimationFrame(() => {
+      activeRowRef.current?.scrollIntoView({ block: "nearest" });
+    });
     return () => {
       document.removeEventListener("pointerdown", onDown);
       window.removeEventListener("keydown", onKey);
@@ -853,13 +931,35 @@ export function Player() {
   }, [open]);
 
   useEffect(() => {
+    if (open) {
+      activeRowRef.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [safeIdx, open]);
+
+  useEffect(() => {
     let prefs = {};
     try {
       prefs = JSON.parse(localStorage.getItem("bank-player") || "{}");
     } catch {}
-    setVol(prefs.vol ?? 0.35);
-    setRepeat(!!prefs.repeat);
-    setIndex(prefs.index || 0);
+    const initVol = prefs.vol ?? 0.35;
+    const initMuted = !!prefs.muted;
+    const initPaused = !!prefs.paused;
+    const initMode = ["list", "one", "shuffle"].includes(prefs.mode)
+      ? prefs.mode
+      : prefs.repeat
+        ? "one"
+        : "list";
+    const initIdx =
+      Number.isInteger(prefs.index) && prefs.index >= 0 ? prefs.index : 0;
+    volRef.current = initVol;
+    mutedRef.current = initMuted;
+    userPausedRef.current = initPaused;
+    modeRef.current = initMode;
+    setVol(initVol);
+    setMuted(initMuted);
+    setUserPaused(initPaused);
+    setMode(initMode);
+    setIndex(initIdx);
     prefsReadyRef.current = true;
     let previous = "";
     function change(ev) {
@@ -868,18 +968,22 @@ export function Player() {
       previous = value;
       tokenRef.current++;
       if (audioRef.current) {
+        switchingRef.current = true;
         audioRef.current.pause();
         audioRef.current.removeAttribute("src");
+        switchingRef.current = false;
       }
       setOn(false);
       setErr("");
+      setCurTime(0);
+      setDuration(0);
       badRef.current = 0;
-      setList(
-        value
-          .split("\n")
-          .map((v) => v.trim())
-          .filter((x) => /^https:\/\//.test(x)),
-      );
+      const parsed = [];
+      for (const rawLine of value.split("\n")) {
+        const item = parseTrackLine(rawLine, parsed.length);
+        if (item) parsed.push(item);
+      }
+      setList(parsed);
     }
     window.addEventListener("bank-music", change);
     change({ detail: window.bankMusic });
@@ -887,25 +991,55 @@ export function Player() {
   }, []);
 
   useEffect(() => {
-    if (audioRef.current) audioRef.current.volume = vol;
+    if (audioRef.current) {
+      audioRef.current.volume = muted ? 0 : vol;
+      audioRef.current.muted = muted;
+    }
     if (!prefsReadyRef.current) return;
     try {
       localStorage.setItem(
         "bank-player",
-        JSON.stringify({ vol, index, repeat }),
+        JSON.stringify({
+          vol,
+          muted,
+          paused: userPaused,
+          index: safeIdx,
+          mode,
+          repeat: mode === "one",
+        }),
       );
     } catch {}
-  }, [vol, index, repeat]);
+  }, [vol, muted, userPaused, safeIdx, mode]);
+
+  function pickNextIndex(fromIdx, step = 1) {
+    if (!list.length) return 0;
+    if (modeRef.current === "shuffle" && list.length > 1) {
+      let next = fromIdx;
+      for (let k = 0; k < 6 && next === fromIdx; k++) {
+        next = Math.floor(Math.random() * list.length);
+      }
+      return next;
+    }
+    return (((fromIdx + step) % list.length) + list.length) % list.length;
+  }
 
   async function play(i, again = false) {
     if (!list.length || !audioRef.current) return;
-    const j = i % list.length,
+    const j = ((i % list.length) + list.length) % list.length,
       n = ++tokenRef.current;
+    const track = list[j];
+    const switching = !again || audioRef.current.getAttribute("src") !== track.url;
     setIndex(j);
     setErr("");
-    audioRef.current.muted = false;
-    if (!again || !audioRef.current.getAttribute("src"))
-      audioRef.current.src = list[j];
+    if (switching) {
+      switchingRef.current = true;
+      setCurTime(0);
+      setDuration(0);
+      audioRef.current.src = track.url;
+      switchingRef.current = false;
+    }
+    audioRef.current.muted = mutedRef.current;
+    audioRef.current.volume = mutedRef.current ? 0 : volRef.current;
     try {
       await audioRef.current.play();
       if (n === tokenRef.current) {
@@ -921,21 +1055,49 @@ export function Player() {
     }
   }
 
+  function pausePlayback() {
+    userPausedRef.current = true;
+    setUserPaused(true);
+    tokenRef.current++;
+    audioRef.current?.pause();
+    setOn(false);
+  }
+
+  function resumeIntent() {
+    userPausedRef.current = false;
+    setUserPaused(false);
+    badRef.current = 0;
+  }
+
+  function selectTrack(i) {
+    if (i === safeIdx && audioRef.current?.getAttribute("src") === list[i]?.url) {
+      if (on) {
+        pausePlayback();
+      } else {
+        resumeIntent();
+        play(i, true);
+      }
+      return;
+    }
+    resumeIntent();
+    play(i, false);
+  }
+
   // Auto-play on visit; if browser blocks unmuted autoplay, seamlessly start on first valid click/tap/key
   useEffect(() => {
     if (offline || !list.length || userPausedRef.current) return;
     const audio = audioRef.current;
     if (!audio) return;
-    const startIdx = index % list.length;
+    const startIdx = ((index % list.length) + list.length) % list.length;
     let active = true;
     const tryAuto = async () => {
       if (!active || userPausedRef.current || !audioRef.current || !list.length)
         return true;
       const n = ++tokenRef.current;
-      audioRef.current.muted = false;
-      audioRef.current.volume = volRef.current;
+      audioRef.current.muted = mutedRef.current;
+      audioRef.current.volume = mutedRef.current ? 0 : volRef.current;
       if (!audioRef.current.getAttribute("src")) {
-        audioRef.current.src = list[startIdx];
+        audioRef.current.src = list[startIdx].url;
       }
       try {
         await audioRef.current.play();
@@ -945,9 +1107,9 @@ export function Player() {
           setErr("");
           badRef.current = 0;
         }
-        return true;
-      } catch {
-        return false;
+        return "ok";
+      } catch (e) {
+        return e?.name === "NotAllowedError" ? "blocked" : "err";
       }
     };
     const cleanup = () => {
@@ -956,19 +1118,13 @@ export function Player() {
       window.removeEventListener("keydown", onGesture, true);
     };
     const onGesture = async (ev) => {
-      if (!active || userPausedRef.current) {
-        cleanup();
-        return;
-      }
-      if (wrapRef.current?.contains(ev.target)) {
-        cleanup();
-        return;
-      }
-      const ok = await tryAuto();
-      if (ok) cleanup();
+      cleanup();
+      if (!active || userPausedRef.current) return;
+      if (wrapRef.current?.contains(ev.target)) return;
+      await tryAuto();
     };
-    tryAuto().then((ok) => {
-      if (!ok && active && !userPausedRef.current) {
+    tryAuto().then((status) => {
+      if (status === "blocked" && active && !userPausedRef.current) {
         window.addEventListener("click", onGesture, true);
         window.addEventListener("touchend", onGesture, true);
         window.addEventListener("keydown", onGesture, true);
@@ -980,14 +1136,77 @@ export function Player() {
     };
   }, [list, offline]);
 
+  const modeLabel =
+    mode === "one" ? "单曲循环" : mode === "shuffle" ? "随机播放" : "列表循环";
+  const nextMode = () =>
+    setMode((m) => (m === "list" ? "one" : m === "one" ? "shuffle" : "list"));
+
   return (
     <div className="player" ref={wrapRef}>
-      <style>{`.player{position:fixed;z-index:5;bottom:14px;right:12px;max-width:calc(100vw - 28px);font:14px system-ui;color:#213b34}.player button{margin:3px}.player .deck label{display:block;margin-top:8px}.player .deck input[type=file]{display:block;max-width:100%;font-size:13px;padding:5px}.player .deck input[type=range]{display:block;width:100%;border:none;background:transparent;padding:0;margin:4px 0;accent-color:#245749}.player .deck p{margin:8px 0}.disc{display:inline-block;border-radius:50%;width:28px;height:28px;vertical-align:middle;background:radial-gradient(circle,#fff8da 7%,#ef865c 9% 24%,#243735 26% 44%,#6b7469 45% 48%,#1b2d31 49%);border-top:2px solid #8bb18c;margin-right:5px}.deck{background:#fff9d8;box-shadow:3px 4px #243735;border:2px solid #243735;padding:10px;border-radius:10px;max-width:265px;margin-bottom:8px}.player>button{display:block;margin-left:auto}.go{animation:spin 1.8s infinite steps(12)}.player i{position:absolute;right:5px;animation:notes 1.2s infinite steps(6)}@keyframes spin{to{transform:rotate(360deg)}}@keyframes notes{to{transform:translate(-14px,-34px);opacity:0}}`}</style>
+      <style>{`
+.player{position:fixed;z-index:12;bottom:14px;right:12px;max-width:calc(100vw - 24px);font:14px system-ui;color:#213b34}
+.player .deck{background:#fff9d8;box-shadow:3px 4px #243735;border:2px solid #243735;padding:12px;border-radius:12px;width:min(316px,calc(100vw - 24px));max-height:calc(100dvh - 76px);overflow-y:auto;overscroll-behavior:contain;margin-bottom:8px}
+.player .deck-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.player .deck-head b{font-size:15px}
+.player .deck-count{font-size:12px;font-weight:700;padding:1px 7px;border-radius:999px;background:#efe6be;color:#355649}
+.player .deck-file{display:block;margin:0 0 8px}
+.player .deck-file small{display:block;margin-bottom:4px;font-size:12px;color:#476658}
+.player .deck-file input[type=file]{display:block;width:100%;max-width:100%;font-size:12px;padding:4px 6px;margin:0;border:1.5px solid #243735;border-radius:8px;background:#fffef7}
+.player .deck-now{background:#f5edd0;border:1.5px solid #c9c39e;border-radius:9px;padding:8px 10px;margin-bottom:8px}
+.player .deck-title{font-weight:700;font-size:14px;color:#183a31;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.player .deck-sub{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;color:#4d6b5d;margin-top:2px}
+.player .deck-sub.err{color:#b13222;font-weight:600}
+.player .deck-seek{display:block;width:100%;border:none;background:transparent;padding:0;margin:6px 0 0;accent-color:#245749;cursor:pointer}
+.player .deck-controls{display:flex;align-items:center;gap:5px;margin-bottom:8px}
+.player .deck-controls button{margin:0;min-height:34px;padding:4px 9px;font-size:13px;line-height:1.2}
+.player .deck-controls .deck-play{flex:1;background:#245749;color:#fffbe6}
+.player .deck-controls .deck-mode{background:#fffdf6;font-size:12px;padding:4px 8px;white-space:nowrap}
+.player .deck-list{max-height:196px;overflow-y:auto;overscroll-behavior:contain;border:1.5px solid #c9c39e;border-radius:9px;background:#fffef5;padding:3px;margin-bottom:8px}
+.player .deck-row{display:flex;align-items:center;gap:7px;width:100%;margin:0;padding:6px 8px;min-height:32px;border:none;border-radius:6px;background:transparent;box-shadow:none;color:#213b34;font-size:13px;font-weight:500;text-align:left;cursor:pointer}
+.player .deck-row:hover{background:#efe7c6;filter:none}
+.player .deck-row:active{transform:none}
+.player .deck-row.active{background:#245749;color:#fffbe6;font-weight:700}
+.player .deck-row.active:hover{background:#1f4c40}
+.player .deck-num{width:22px;flex-shrink:0;text-align:center;font-size:12px;font-variant-numeric:tabular-nums;opacity:.75}
+.player .deck-row.active .deck-num{opacity:1;color:#ffd968}
+.player .deck-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.player .deck-empty{padding:12px 8px;text-align:center;font-size:13px;color:#5a7467}
+.player .deck-vol{display:flex;align-items:center;gap:6px}
+.player .deck-vol button{margin:0;min-height:28px;padding:2px 6px;font-size:13px;background:#fffdf6;box-shadow:none;border-width:1.4px}
+.player .deck-vol input[type=range]{flex:1;min-width:0;border:none;background:transparent;padding:0;margin:0;accent-color:#245749}
+.player .deck-vol span{width:34px;text-align:right;font-size:12px;font-variant-numeric:tabular-nums;color:#476658}
+.player>button{display:block;margin-left:auto;margin-right:0}
+.disc{display:inline-block;border-radius:50%;width:28px;height:28px;vertical-align:middle;background:radial-gradient(circle,#fff8da 7%,#ef865c 9% 24%,#243735 26% 44%,#6b7469 45% 48%,#1b2d31 49%);border-top:2px solid #8bb18c;margin-right:5px}
+.go{animation:spin 1.8s infinite steps(12)}
+.player i{position:absolute;right:5px;animation:notes 1.2s infinite steps(6)}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes notes{to{transform:translate(-14px,-34px);opacity:0}}
+      `}</style>
       <audio
         ref={audioRef}
         preload="auto"
-        onEnded={() => play(index + 1)}
-        loop={repeat}
+        loop={mode === "one"}
+        onEnded={() => {
+          if (modeRef.current === "one") return;
+          play(pickNextIndex(safeIdx, 1));
+        }}
+        onPause={(ev) => {
+          if (!switchingRef.current && !ev.currentTarget.ended) setOn(false);
+        }}
+        onPlay={() => {
+          setOn(true);
+        }}
+        onLoadedMetadata={(ev) => {
+          const d = ev.currentTarget.duration;
+          if (Number.isFinite(d)) setDuration(d);
+        }}
+        onDurationChange={(ev) => {
+          const d = ev.currentTarget.duration;
+          if (Number.isFinite(d)) setDuration(d);
+        }}
+        onTimeUpdate={(ev) => {
+          if (!seekingRef.current) setCurTime(ev.currentTarget.currentTime || 0);
+        }}
         onError={() => {
           if (on && audioRef.current?.src) {
             setOn(false);
@@ -997,77 +1216,206 @@ export function Player() {
       />
       {open && (
         <div className="deck">
-          <b>田野唱片机</b>
+          <div className="deck-head">
+            <b>田野唱片机</b>
+            <span className="deck-count">
+              {list.length ? `${safeIdx + 1} / ${list.length}` : "暂无曲目"}
+            </span>
+          </div>
+
           {offline && (
-            <label>
-              <div style={{ margin: "6px 0" }}>仅在本机播放自己的音频</div>
+            <label className="deck-file">
+              <small>离线演示：选择本地音频文件（可多选，不上传）</small>
               <input
                 type="file"
                 accept="audio/*"
                 multiple
                 onChange={(ev) => {
+                  const files = Array.from(ev.target.files || []);
+                  if (!files.length) return;
                   tokenRef.current++;
                   audioRef.current?.pause();
                   setOn(false);
                   setErr("");
+                  setCurTime(0);
+                  setDuration(0);
                   audioRef.current?.removeAttribute("src");
-                  list.forEach((u) => URL.revokeObjectURL(u));
+                  blobUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+                  const next = files.map((f, i) => ({
+                    url: URL.createObjectURL(f),
+                    title: cleanTrackName(f.name, i),
+                  }));
+                  blobUrlsRef.current = next.map((x) => x.url);
                   setIndex(0);
-                  setList(
-                    Array.from(ev.target.files).map((f) =>
-                      URL.createObjectURL(f),
-                    ),
-                  );
+                  setList(next);
                 }}
               />
             </label>
           )}
-          <p>
-            {err ||
-              (list.length
-                ? "曲目 " + ((index % list.length) + 1) + " / " + list.length
+
+          <div className="deck-now">
+            <div
+              className="deck-title"
+              title={currentTrack ? currentTrack.title : ""}
+            >
+              {currentTrack
+                ? currentTrack.title
                 : offline
-                  ? "选择文件后点播放"
-                  : "暂无歌单，等待站长添加授权音源。")}
-          </p>
-          <button
-            type="button"
-            disabled={!list.length}
-            onClick={() => {
-              if (on) {
-                userPausedRef.current = true;
-                tokenRef.current++;
-                audioRef.current?.pause();
-                setOn(false);
-              } else {
-                userPausedRef.current = false;
-                play(index, true);
-              }
-            }}
-          >
-            {on ? "暂停" : "播放"}
-          </button>
-          <button
-            type="button"
-            disabled={!list.length}
-            onClick={() => play(index + 1)}
-          >
-            下一首
-          </button>
-          <button type="button" onClick={() => setRepeat(!repeat)}>
-            {repeat ? "单曲循环" : "列表循环"}
-          </button>
-          <label>
-            音量
+                  ? "未选择音频"
+                  : "暂无歌单"}
+            </div>
+            <div className={"deck-sub" + (err ? " err" : "")}>
+              <span>
+                {err ||
+                  (currentTrack
+                    ? on
+                      ? "正在播放"
+                      : "已暂停"
+                    : offline
+                      ? "选好本地歌曲后点击曲目即可播放"
+                      : "等待站长在后台添加歌单")}
+              </span>
+              {currentTrack && (
+                <span>
+                  {fmtAudioTime(curTime)} / {fmtAudioTime(duration)}
+                </span>
+              )}
+            </div>
+            {currentTrack && (
+              <input
+                type="range"
+                className="deck-seek"
+                aria-label="播放进度"
+                min="0"
+                max={duration > 0 ? duration : 1}
+                step="0.5"
+                value={Math.min(curTime, duration > 0 ? duration : 1)}
+                disabled={!duration}
+                onPointerDown={() => {
+                  seekingRef.current = true;
+                }}
+                onPointerUp={() => {
+                  seekingRef.current = false;
+                }}
+                onPointerCancel={() => {
+                  seekingRef.current = false;
+                }}
+                onChange={(ev) => {
+                  const t = Number(ev.target.value);
+                  setCurTime(t);
+                  if (audioRef.current && Number.isFinite(t)) {
+                    audioRef.current.currentTime = t;
+                  }
+                }}
+              />
+            )}
+          </div>
+
+          <div className="deck-controls">
+            <button
+              type="button"
+              className="lite"
+              disabled={!list.length}
+              title="上一首"
+              aria-label="上一首"
+              onClick={() => {
+                resumeIntent();
+                play(pickNextIndex(safeIdx, -1));
+              }}
+            >
+              ⏮
+            </button>
+            <button
+              type="button"
+              className="deck-play"
+              disabled={!list.length}
+              onClick={() => {
+                if (on) {
+                  pausePlayback();
+                } else {
+                  resumeIntent();
+                  play(safeIdx, true);
+                }
+              }}
+            >
+              {on ? "⏸ 暂停" : "▶ 播放"}
+            </button>
+            <button
+              type="button"
+              className="lite"
+              disabled={!list.length}
+              title="下一首"
+              aria-label="下一首"
+              onClick={() => {
+                resumeIntent();
+                play(pickNextIndex(safeIdx, 1));
+              }}
+            >
+              ⏭
+            </button>
+            <button
+              type="button"
+              className="deck-mode"
+              onClick={nextMode}
+              title="切换循环模式"
+            >
+              {modeLabel}
+            </button>
+          </div>
+
+          <div className="deck-list" role="listbox" aria-label="播放列表">
+            {list.length ? (
+              list.map((track, i) => {
+                const isCur = i === safeIdx;
+                return (
+                  <button
+                    key={track.url + ":" + i}
+                    ref={isCur ? activeRowRef : null}
+                    type="button"
+                    role="option"
+                    aria-selected={isCur}
+                    className={"deck-row" + (isCur ? " active" : "")}
+                    title={track.title}
+                    onClick={() => selectTrack(i)}
+                  >
+                    <span className="deck-num">
+                      {isCur && on ? "♫" : String(i + 1).padStart(2, "0")}
+                    </span>
+                    <span className="deck-name">{track.title}</span>
+                  </button>
+                );
+              })
+            ) : (
+              <div className="deck-empty">
+                {offline ? "选择本地音频后这里会显示歌单" : "歌单为空"}
+              </div>
+            )}
+          </div>
+
+          <div className="deck-vol">
+            <button
+              type="button"
+              aria-label={muted ? "取消静音" : "静音"}
+              title={muted ? "取消静音" : "静音"}
+              onClick={() => setMuted((m) => !m)}
+            >
+              {muted || vol === 0 ? "🔇" : vol < 0.5 ? "🔉" : "🔊"}
+            </button>
             <input
               type="range"
+              aria-label="音量"
               min="0"
               max="1"
               step=".05"
-              value={vol}
-              onChange={(ev) => setVol(Number(ev.target.value))}
+              value={muted ? 0 : vol}
+              onChange={(ev) => {
+                const v = Number(ev.target.value);
+                setVol(v);
+                if (v > 0 && muted) setMuted(false);
+              }}
             />
-          </label>
+            <span>{Math.round((muted ? 0 : vol) * 100)}%</span>
+          </div>
         </div>
       )}
       <button

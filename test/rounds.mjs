@@ -572,6 +572,16 @@ test("regressions: delete_inventory & delete pool after settle, setting cooldown
     await q3("select value from settings where name='cooldown'").first("value"),
     "0",
   );
+  // playlist accepts both plain HTTPS URLs and "歌名 | https://..." lines, and rejects http://
+  await admin("setting", {
+    name: "playlist",
+    value:
+      "海愿 - Arknights | https://cdn.example.com/1.mp3\nhttps://cdn.example.com/Wet Hands-Minecraft.mp3",
+  });
+  await assert.rejects(
+    admin("setting", { name: "playlist", value: "坏歌 | http://insecure.example.com/a.mp3" }),
+    { status: 403 },
+  );
 
   // 2) duplicate keys allowed within a batch and across rounds
   await donorA("donate", {
