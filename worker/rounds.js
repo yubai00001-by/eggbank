@@ -1,5 +1,5 @@
 import { nonce, tag, wrap, unwrap } from "./crypto.js";
-import { fail } from "./discord.js";
+import { fail, defaultDiscordAvatar } from "./discord.js";
 import { alert, pool as recommend } from "./policy.js";
 const clock = "cast(unixepoch('subsec')*1000 as integer)";
 const due = `select id from pools where status in ('open','scheduled','closed','paused') and json_extract(rules_json,'$.frozen') is null and coalesce(closed_at,draw_at)<${clock} order by coalesce(closed_at,draw_at),id limit 1`;
@@ -561,7 +561,10 @@ async function donate(e, s, b, cfg, local = false) {
     honor:
       !!b.honor &&
       !!(publicProfile?.name || (b.privacy === "named" && txt(b.alias, 24))),
-    avatar: publicProfile?.avatar || null,
+    avatar:
+      b.privacy === "discord"
+        ? publicProfile?.avatar || defaultDiscordAvatar(uid)
+        : null,
     note: txt(b.note, 200),
     alias:
       publicProfile?.name ||
@@ -758,7 +761,7 @@ export async function business(e, s, p, b, local, r) {
         return {
           uid: u.uid,
           name: idObj.name || u.uid,
-          avatar: idObj.avatar || null,
+          avatar: idObj.avatar || defaultDiscordAvatar(u.uid),
           online: !!u.online,
           winsTotal: u.winsTotal || 0,
           winsToday: u.winsToday || 0,

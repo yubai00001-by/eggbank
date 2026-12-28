@@ -247,6 +247,16 @@ function SpiritCaptchaModal({ onSuccess, onCancel }) {
           .spirit-thumb{position:absolute;left:0;top:0;z-index:2;width:44px;height:38px;margin:0;min-height:38px;padding:0;border:none;border-right:2px solid #193b34;border-radius:8px 0 0 8px;background:#ffd968;color:#193b34;font-size:18px;font-weight:900;box-shadow:none;cursor:grab;touch-action:none}
           .spirit-thumb:active{cursor:grabbing;transform:none}
           .spirit-foot{display:flex;justify-content:space-between;align-items:center;margin-top:10px}
+          html[data-theme="dark"] .spirit-box[data-state='error']{border-color:#d95443}
+          html[data-theme="dark"] .spirit-box[data-state='ok']{border-color:#4db891}
+          html[data-theme="dark"] .spirit-stage{border-color:#446258;background:#15201d}
+          html[data-theme="dark"] .spirit-refresh{background:#253430;color:#edf2e6;border-color:#446258}
+          html[data-theme="dark"] .spirit-track{border-color:#446258;background:#141d1b}
+          html[data-theme="dark"] .spirit-fill{background:#1d4b3b}
+          html[data-theme="dark"] .spirit-tip{color:#d5e2da}
+          html[data-theme="dark"] .spirit-tip.err{color:#ff8f82}
+          html[data-theme="dark"] .spirit-tip.ok{color:#8ae8c2}
+          html[data-theme="dark"] .spirit-thumb{border-right-color:#446258;background:#c9982e;color:#141d1b;box-shadow:none}
         `}</style>
         <div className="spirit-head">
           <h3>安全验证 · 田野拼图</h3>
@@ -263,12 +273,12 @@ function SpiritCaptchaModal({ onSuccess, onCancel }) {
         <div className="spirit-stage" ref={stageRef}>
           {loading ? (
             <div
+              className="muted"
               style={{
                 width: "100%",
                 height: "100%",
                 display: "grid",
                 placeItems: "center",
-                color: "#476658",
                 fontSize: 14,
               }}
             >

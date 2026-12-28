@@ -3,7 +3,15 @@ import { garden, interact } from "./garden.js";
 import { business } from "./rounds.js";
 import { nonce, tag, seal, open, sign, verify } from "./crypto.js";
 import { permissions } from "./policy.js";
-import { discord, member, headers, token, fail, Stop } from "./discord.js";
+import {
+  discord,
+  discordAvatar,
+  member,
+  headers,
+  token,
+  fail,
+  Stop,
+} from "./discord.js";
 
 const q = (e, s, ...b) => e.DB.prepare(s).bind(...b);
 const reply = (data, status = 200, h = {}) =>
@@ -532,14 +540,7 @@ export async function api(r, e, local = false, send = fetch) {
       const roles = await member(e, user.id, t, send);
       const cookie = await issue(e, user.id, roles, t);
       if (user.username) {
-        const avatar =
-          user.avatar && /^[a-z0-9_]+$/i.test(user.avatar)
-            ? "https://cdn.discordapp.com/avatars/" +
-              user.id +
-              "/" +
-              user.avatar +
-              ".png"
-            : null;
+        const avatar = discordAvatar(user);
         await q(
           e,
           "insert or replace into events values(?,?,'identity','',?,?)",

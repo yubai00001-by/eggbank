@@ -405,6 +405,24 @@ export function AdminMembersAndLogs({
                         alt=""
                         referrerPolicy="no-referrer"
                         style={{ borderRadius: "50%" }}
+                        onError={(ev) => {
+                          const img = ev.currentTarget;
+                          if (img.dataset.fb) {
+                            img.style.display = "none";
+                            return;
+                          }
+                          img.dataset.fb = "1";
+                          if (/^\d+$/.test(String(u.uid))) {
+                            try {
+                              img.src =
+                                "https://cdn.discordapp.com/embed/avatars/" +
+                                Number((BigInt(u.uid) >> 22n) % 6n) +
+                                ".png";
+                              return;
+                            } catch {}
+                          }
+                          img.style.display = "none";
+                        }}
                       />
                     )}
                     <div>

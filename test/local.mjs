@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { Miniflare } from "miniflare";
 import { issue, claimCheck, api } from "../worker/api.js";
 import { wrap, unwrap, rotate, nonce } from "../worker/crypto.js";
-import { discord } from "../worker/discord.js";
+import { discord, discordAvatar, defaultDiscordAvatar } from "../worker/discord.js";
 import { pool, day, eligible, canJoin, alert } from "../worker/policy.js";
 import { captchaPayload } from "./support/captcha.mjs";
 const mf = new Miniflare({
@@ -141,6 +141,23 @@ test("OAuth denial, no records, one-use state, split roles, production mock off"
   // Role-less admin still records Discord identity on callback, and idle TTL < session TTL
   const adminId = await q("SELECT detail FROM events WHERE id='identity:admin'").first("detail");
   assert.equal(JSON.parse(adminId).name, "u_admin");
+  assert.equal(JSON.parse(adminId).avatar, null);
+  // Numeric Discord snowflake without custom avatar records official default avatar URL
+  const sf = "123456789012345678";
+  await login(sf, ["active"]);
+  const sfId = await q("SELECT detail FROM events WHERE id=?", "identity:" + sf).first("detail");
+  assert.equal(
+    JSON.parse(sfId).avatar,
+    "https://cdn.discordapp.com/embed/avatars/" + Number((BigInt(sf) >> 22n) % 6n) + ".png",
+  );
+  assert.equal(
+    discordAvatar({ id: sf, avatar: "a_deadbeef" }),
+    "https://cdn.discordapp.com/avatars/" + sf + "/a_deadbeef.png",
+  );
+  assert.equal(
+    defaultDiscordAvatar(sf, "1234"),
+    "https://cdn.discordapp.com/embed/avatars/4.png",
+  );
   const adminSess = await q("SELECT idle, until FROM sessions WHERE uid='admin' ORDER BY until DESC LIMIT 1").first();
   assert.ok(adminSess.idle < adminSess.until);
 });

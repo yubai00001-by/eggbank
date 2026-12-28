@@ -22,7 +22,7 @@ export default function Report({ data, offline }) {
     <article>
       <style>
         {
-          ".receipt{display:grid;grid-template-columns:1fr auto;gap:0;margin:12px 0}.receipt>*{margin:0;padding:9px 6px;border-bottom:1px dashed #b5bc9d}.receipt dd{font-weight:bold;text-align:right}.receipt .green{background:#def1d3}.receipt .yellow{background:#fff0bb}"
+          '.receipt{display:grid;grid-template-columns:1fr auto;gap:0;margin:12px 0}.receipt>*{margin:0;padding:9px 6px;border-bottom:1px dashed #b5bc9d}.receipt dd{font-weight:bold;text-align:right}.receipt .green{background:#def1d3}.receipt .yellow{background:#fff0bb}html[data-theme="dark"] .receipt>*{border-bottom-color:#3b524a}html[data-theme="dark"] .receipt .green{background:#1d3c2e}html[data-theme="dark"] .receipt .yellow{background:#3b3016}'
         }
       </style>
       <h2>Key 都去哪了？</h2>

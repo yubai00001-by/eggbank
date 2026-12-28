@@ -1179,6 +1179,26 @@ export function Player() {
 .disc{display:inline-block;border-radius:50%;width:28px;height:28px;vertical-align:middle;background:radial-gradient(circle,#fff8da 7%,#ef865c 9% 24%,#243735 26% 44%,#6b7469 45% 48%,#1b2d31 49%);border-top:2px solid #8bb18c;margin-right:5px}
 .go{animation:spin 1.8s infinite steps(12)}
 .player i{position:absolute;right:5px;animation:notes 1.2s infinite steps(6)}
+html[data-theme="dark"] .player{color:#e6ede0}
+html[data-theme="dark"] .player>button{background:#23332e;color:#edf2e6;border-color:#4f7266;box-shadow:2px 3px #070b0a}
+html[data-theme="dark"] .player .deck{background:#1c2724;box-shadow:3px 4px #070b0a;border-color:#446258}
+html[data-theme="dark"] .player .deck-count{background:#2b3d37;color:#a7cab9}
+html[data-theme="dark"] .player .deck-file small{color:#9ab3a6}
+html[data-theme="dark"] .player .deck-file input[type=file]{border-color:#446258;background:#141d1b;color:#edf2e6}
+html[data-theme="dark"] .player .deck-now{background:#141f1c;border-color:#3a554c}
+html[data-theme="dark"] .player .deck-title{color:#f0f5ea}
+html[data-theme="dark"] .player .deck-sub{color:#9ab3a6}
+html[data-theme="dark"] .player .deck-sub.err{color:#ff8f82}
+html[data-theme="dark"] .player .deck-seek,html[data-theme="dark"] .player .deck-vol input[type=range]{accent-color:#52b895}
+html[data-theme="dark"] .player .deck-controls .deck-play{background:#2c7d66;color:#f5fbf8}
+html[data-theme="dark"] .player .deck-controls .deck-mode,html[data-theme="dark"] .player .deck-vol button{background:#253430;color:#e6ede0;border-color:#446258}
+html[data-theme="dark"] .player .deck-vol button{box-shadow:none}
+html[data-theme="dark"] .player .deck-list{border-color:#3a554c;background:#141d1b}
+html[data-theme="dark"] .player .deck-row{color:#dce6da;background:transparent;border:none;box-shadow:none}
+html[data-theme="dark"] .player .deck-row:hover{background:#243430;filter:none}
+html[data-theme="dark"] .player .deck-row.active{background:#2b735e;color:#fffbe6}
+html[data-theme="dark"] .player .deck-row.active:hover{background:#32856c;filter:none}
+html[data-theme="dark"] .player .deck-empty,html[data-theme="dark"] .player .deck-vol span{color:#9ab3a6}
 @keyframes spin{to{transform:rotate(360deg)}}
 @keyframes notes{to{transform:translate(-14px,-34px);opacity:0}}
       `}</style>

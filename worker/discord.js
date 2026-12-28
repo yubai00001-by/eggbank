@@ -64,3 +64,36 @@ export async function member(e, id, t, send) {
     fail(503, "成员信息异常");
   return m.pending ? [] : m.roles;
 }
+export function defaultDiscordAvatar(uid, discriminator) {
+  if (
+    typeof discriminator === "string" &&
+    discriminator !== "0" &&
+    /^\d+$/.test(discriminator)
+  ) {
+    return (
+      "https://cdn.discordapp.com/embed/avatars/" +
+      (Number(discriminator) % 5) +
+      ".png"
+    );
+  }
+  if (typeof uid === "string" && /^\d+$/.test(uid)) {
+    try {
+      const idx = Number((BigInt(uid) >> 22n) % 6n);
+      return "https://cdn.discordapp.com/embed/avatars/" + idx + ".png";
+    } catch {}
+  }
+  return null;
+}
+export function discordAvatar(user) {
+  if (!user?.id) return null;
+  if (user.avatar && /^[a-z0-9_]+$/i.test(user.avatar)) {
+    return (
+      "https://cdn.discordapp.com/avatars/" +
+      user.id +
+      "/" +
+      user.avatar +
+      ".png"
+    );
+  }
+  return defaultDiscordAvatar(user.id, user.discriminator);
+}

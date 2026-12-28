@@ -695,7 +695,10 @@ function DonateForm({
               expireLabel={resolvedExpire}
             />
             {missingSpec && (
-              <small style={{ display: "block", color: "#b13222", marginTop: 4 }}>
+              <small
+                className="err-text"
+                style={{ display: "block", marginTop: 4 }}
+              >
                 {normalizedItems.length === 0
                   ? "请至少选择 1 个模型"
                   : missingUsageModel
@@ -824,7 +827,7 @@ function DonateForm({
                       </div>
                     </div>
                     {open && (
-                      <div style={{ marginTop: 6, paddingTop: 6, borderTop: "1px dashed #c8c6ad", fontSize: 13 }}>
+                      <div className="inv-detail">
                         <div><b>Key 摘要：</b>{item.masked}</div>
                         {item.baseUrl && <div><b>接口地址：</b>{item.baseUrl}</div>}
                         {item.models && <div><b>可用模型：</b>{item.models}</div>}
@@ -1768,38 +1771,12 @@ export default function Page() {
       <Farm config={g.config} booting={booting} />
 
       {!booting && !g.restricted && specialNames.length > 0 && (
-        <section
-          style={{
-            background: "#fff1bf",
-            textAlign: "center",
-            border: "3px solid #264f40",
-            padding: "10px 14px",
-            boxShadow: "3px 4px #264f40",
-            margin: "12px 0",
-            overflowWrap: "anywhere",
-          }}
-        >
+        <section className="thanks-card">
           <details style={{ margin: 0, borderTop: "none" }}>
-            <summary
-              style={{
-                margin: 0,
-                fontSize: 18,
-                fontWeight: 800,
-                color: "#1b3a33",
-                cursor: "pointer",
-              }}
-            >
+            <summary className="thanks-title">
               ✦ 建站妈妈特别鸣谢 ✦
             </summary>
-            <div
-              style={{
-                fontSize: 16,
-                fontWeight: 800,
-                color: "#864220",
-                marginTop: 8,
-                lineHeight: 1.7,
-              }}
-            >
+            <div className="thanks-names">
               {specialNames.join("　✿　")}
             </div>
             <small style={{ display: "block", marginTop: 4 }}>
@@ -2500,6 +2477,9 @@ export default function Page() {
                               borderRadius: "50%",
                               verticalAlign: "middle",
                               marginRight: 4,
+                            }}
+                            onError={(ev) => {
+                              ev.currentTarget.style.display = "none";
                             }}
                           />
                         )}
