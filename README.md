@@ -1,6 +1,8 @@
-# 激荡分行（激荡银行 · 自托管定制版）
+# 激荡分行（激荡银行 · VPS 自托管定制版）
 
-基于 Cloudflare Workers + Vinext（React 19 / Vite 8）+ Cloudflare D1（SQLite / Drizzle ORM）构建的社区公益 API Key 抽奖分发站，同时支持一键打包为完全离线的单文件演示页 `Bank-Demo.html`。
+基于 Vinext（React 19 / Vite 8）与本地单进程 `workerd` 运行时 + 本地 SQLite（Drizzle ORM，采用 D1 兼容 SQLite 接口）构建的社区公益 API Key 抽奖分发站。**线上默认以 Linux VPS 自托管（Cloudflare 反代 + 单进程 `workerd` + 本地 SQLite）方式运行**，同时支持一键打包为完全离线的单文件演示页 `Bank-Demo.html`。
+
+> **部署形态说明**：本项目**不是**部署到 Cloudflare 云端 Workers / 远程云端 D1。仓库中保留 `wrangler.jsonc`、`@cloudflare/vite-plugin` 与 `worker/` 目录，仅用于构建并在 VPS 本机通过单进程 `workerd` 运行服务、挂载本地 SQLite 持久化目录（如 `/opt/xxnm-bank/data/v3/d1`）及执行本地迁移；Cloudflare 仅在最外层作 DNS 与 HTTPS 反向代理（不对 `/bank/*` 启用缓存）。
 
 ---
 
@@ -27,7 +29,7 @@
   - 默认中奖冷却 **60 分钟**（跨日有效，后台可设为 `0` 关闭）；
   - 投蛋人不可报名自己参与投放的场次。
 - **后台实时热改规则**：每日上限（`1–20`）、冷却分钟（`0–1440`）、短池满员策略（锁车 / 即开）、长短池互斥开关、三类池默认时长、短池人数倍数（`1–20`）、茶叶蛋人数与 Key 上限（`10–500`）均可在 **「后台 → 规则与站点」** 实时修改并立即生效，无需改代码或重新部署。
-- **到期结算**：由每分钟一次的 Cloudflare Cron Trigger（`* * * * *`）或自托管主进程内部签名接口 `POST /bank/cron`（由 `node cron-tick.mjs` 触发，绝不跨进程抢本地 SQLite 锁）与前台请求（内置进程内 singleflight 并发合并）共同触发队首原子结算（`settleAll`）。
+- **到期结算**：由 VPS 宿主机定时任务每分钟执行 `node cron-tick.mjs` 调用主进程内部签名接口 `POST /bank/cron`（唯一串行执行结算与每 10 分钟过期清理，绝不跨进程抢本地 SQLite 写锁），并与前台请求（内置进程内 singleflight 并发合并）共同触发队首原子结算（`settleAll`）。
 
 ---
 
@@ -36,13 +38,13 @@
 1. **自动拉取模型验活（SSRF 防护）**
    - 投新 Key 必填 HTTPS Base URL（禁止携带账号密码、查询参数或锚点，并拦截回环、私网、链路本地、CGNAT、IPv6 映射地址及站点自身域名）。
    - 后端自动用新 Key 请求模型列表验活：Base URL 以 `/v数字` 结尾时请求 `{Base URL}/models`，否则先试 `{Base URL}/v1/models`，返回 404 再回退 `{Base URL}/models`；单次 5 秒超时、最多 6 并发。
-   - 每批默认自动校验前 **20 枚**（环境变量 `VERIFY_KEY_LIMIT`，范围 `0–100`，设 `0` 关闭自动验活，避免超出 Cloudflare Workers 单次请求子请求上限）；超出部分仍正常入库并在提示中标明未校验数量，被校验 Key 若有任一失败则整批拒绝。
+   - 每批默认自动校验前 **20 枚**（环境变量 `VERIFY_KEY_LIMIT`，范围 `0–100`，设 `0` 关闭自动验活，用于控制单次投蛋耗时与上游并发压力）；超出部分仍正常入库并在提示中标明未校验数量，被校验 Key 若有任一失败则整批拒绝。
 2. **AES-256-GCM 密文存储与零明文后台**
-   - Key 与接入说明经 WebCrypto `AES-256-GCM` 加密后存入 D1 `vault` 表，支持通过 `KEY_VERSION` + `OLD_KEYS_JSON` 平滑轮换主密钥。
+   - Key 与接入说明经 WebCrypto `AES-256-GCM` 加密后存入本地 SQLite `vault` 表，支持通过 `KEY_VERSION` + `OLD_KEYS_JSON` 平滑轮换主密钥。
    - 公开接口、普通列表及**管理员后台所有接口均永不返回明文 Key**（后台仅展示如 `sk-ab1...9f0e` 的脱敏摘要与接口/模型元数据）；只有中奖者本人在场次结算且未处于风控暂缓状态时调用 `claim` 才能解密查看。
 3. **自研「田野拼图」滑块人机验证（无需 Cloudflare Turnstile）**
    - 已完全替换外部 Turnstile，无需配置 `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET`。
-   - 拼图挑战与一次性通行令牌仅以 HMAC 摘要形式存储在 D1 `captcha_state` 表（迁移 `0007_captcha`），多 Worker isolate 之间共享状态且单次有效。
+   - 拼图挑战与一次性通行令牌仅以 HMAC 摘要形式持久化存储在本地 SQLite `captcha_state` 表（迁移 `0007_captcha`），服务重启不丢状态且严格单次有效。
    - 默认登录必过拼图；报名采用**智能触发**（距上次验证超过 1 小时、账号存在未解除的 `watch`/`held`/`appeal` 风控记录、或当前 IP 15 分钟内已有 ≥2 个其他账号报名时自动弹出），也可通过环境变量 `TURNSTILE_ROUND_ACTIONS`（如 `join,donate`）强制指定动作每次必验。
 4. **会话与权限校验**
    - Discord OAuth2 登录（仅申请 `identify` 与 `guilds.members.read`，无需常驻 Bot），Cookie 使用 `__Host-bank`（`HttpOnly; SameSite=Lax; Secure`），会话总有效期 5 天、空闲超时 24 小时（后台轮询 `list` 不续期空闲时间），每 5 分钟自动向 Discord 复核一次身份组。
@@ -95,40 +97,43 @@
 推荐 Node.js 22+ / 24：
 ```bash
 npm ci
-npm run init      # 自动生成本地 .dev.vars 并应用本地 D1 全部迁移 (0000–0009)
+npm run init      # 自动生成本地 .dev.vars 并应用本地 SQLite 全部迁移 (0000–0009)
 npm run dev       # 启动本地开发服务 http://127.0.0.1:5173/（启用本地隔离身份切换栏）
-npm test          # 运行 Miniflare + D1 全套自动化测试（31 项）
+npm test          # 运行 Miniflare + 本地 SQLite 全套自动化测试（31 项）
 npm run demo      # 重新打包单文件离线演示页 Bank-Demo.html
-npm run build     # 执行 Vinext 生产构建
+npm run build     # 执行 Vinext 生产构建（供 VPS 单进程 workerd 运行）
 node smoke.mjs    # 启动开发服做 HTTP 冒烟校验
 ```
-> **自托管 VPS（单进程 workerd / Miniflare + 本地 SQLite）定时任务说明**：`cron-tick.mjs` 默认读取 `/opt/xxnm-bank/.env.prod`（可通过 `BANK_ENV_FILE` 覆盖），复用 `SESSION_SIGNING_SECRET` 生成 60 秒有效且防重放的 HMAC 签名，通过 HTTP 请求主进程 `POST /bank/cron`（优先读可选 `BANK_CRON_URL`，如 `http://127.0.0.1:8787/bank/cron`；未设时自动请求 `APP_ORIGIN + "/bank/cron"`），由主进程单连接串行执行结算与过期清理，避免双进程争抢同一个 SQLite 文件引发 502。仅在停服维护时才可显式传入 `--offline-d1` 直连本地 D1 目录。
-> **Windows 说明**：若工作区目录受自定义 ACL 限制导致 `workerd.exe` 无法直接原地启动，`scripts/workerd-path.mjs`（已被 `npm test`、`npm run dev`、`npm run init` 自动调用）会自动将 `workerd` 暂存至系统临时目录并通过 `MINIFLARE_WORKERD_PATH` 启动。
+> **Linux VPS 自托管运维说明**：
+> - 线上采用单进程 `workerd` 独占挂载本地 SQLite 目录（如 `/opt/xxnm-bank/data/v3/d1`），执行升级迁移时请使用 `--local --persist-to <数据目录>`（勿使用 `--remote` 云端 D1）。
+> - 定时任务 `node cron-tick.mjs` 默认读取 `/opt/xxnm-bank/.env.prod`（可通过 `BANK_ENV_FILE` 覆盖），复用 `SESSION_SIGNING_SECRET` 生成 60 秒有效且防重放的 HMAC 签名，通过 HTTP 请求主进程 `POST /bank/cron`（优先读可选 `BANK_CRON_URL`，如 `http://127.0.0.1:8787/bank/cron`；未设时自动请求 `APP_ORIGIN + "/bank/cron"`），由主进程单连接串行执行结算与过期清理，避免双进程争抢同一个 SQLite 文件引发 502。仅在停服维护时才可显式传入 `--offline-d1` 直连本地 SQLite 目录。
+> - **Windows 说明**：若工作区目录受自定义 ACL 限制导致 `workerd.exe` 无法直接原地启动，`scripts/workerd-path.mjs`（已被 `npm test`、`npm run dev`、`npm run init` 自动调用）会自动将 `workerd` 暂存至系统临时目录并通过 `MINIFLARE_WORKERD_PATH` 启动。
 
 ---
 
 ## 六、生产环境变量参考
 
-生产部署步骤详见 [激荡银行-4.3-AI部署说明.md](./激荡银行-4.3-AI部署说明.md)。当 `LOCAL_MOCK` 不为 `"true"` 时，Worker 启动会校验以下配置：
+Linux VPS 自托管部署与升级步骤详见 [激荡银行-4.3-AI部署说明.md](./激荡银行-4.3-AI部署说明.md)。生产环境变量存放在宿主机 `.env.prod`（如 `/opt/xxnm-bank/.env.prod`，权限 `600`，勿提交仓库）；当 `LOCAL_MOCK` 不为 `"true"` 时，服务启动会校验以下配置：
 
 | 变量名 | 必填 | 说明 |
 |---|---|---|
 | `LOCAL_MOCK` | 是 | 生产必须设为 `"false"` |
 | `APP_ORIGIN` | 是 | 精确 HTTPS 站点源（如 `https://bank.example.com`，末尾无斜杠） |
 | `DISCORD_CLIENT_ID` | 是 | Discord OAuth2 应用 Client ID |
-| `DISCORD_CLIENT_SECRET` | 是 | Discord OAuth2 应用 Client Secret（Secret 存储） |
+| `DISCORD_CLIENT_SECRET` | 是 | Discord OAuth2 应用 Client Secret（机密） |
 | `REQUIRED_GUILD_ID` | 是 | 目标 Discord 服务器（Guild）数字 ID |
 | `REQUIRED_ROLE_IDS` | 是 | 允许参与抽奖报名的身份组 ID（多个用英文逗号分隔） |
 | `DONOR_ROLE_IDS` | 是 | 允许投蛋的身份组 ID（多个用英文逗号分隔；可与 `REQUIRED_ROLE_IDS` 相同） |
 | `ADMIN_DISCORD_IDS` | 推荐 | 管理员个人 Discord 数字 UID（多个用英文逗号分隔；自动拥有管理与投蛋权限，若需亲自报名抽奖仍需持有 `REQUIRED_ROLE_IDS`） |
 | `KEY_VERSION` | 是 | 当前主加密密钥版本号（整数字符串，首次为 `"1"`） |
-| `SESSION_ENCRYPTION_SECRET` | 是 | 32 字节随机密钥（Base64URL，Secret 存储） |
-| `SESSION_SIGNING_SECRET` | 是 | 32 字节随机密钥（Base64URL，Secret 存储；用于会话签名、OAuth 状态摘要、田野拼图验证码摘要与 `/bank/cron` 签名） |
-| `OAUTH_TOKEN_SECRET` | 是 | 32 字节随机密钥（Base64URL，Secret 存储） |
-| `KEY_ENCRYPTION_SECRET` | 是 | 32 字节随机密钥（Base64URL，Secret 存储；**丢失将无法解密已有库存与奖池 Key**） |
-| `KEY_FINGERPRINT_SECRET` | 是 | 32 字节随机密钥（Base64URL，Secret 存储） |
-| `RISK_HMAC_SECRET` | 是 | 32 字节随机密钥（Base64URL，Secret 存储；用于限流桶与同网信号脱敏哈希） |
+| `SESSION_ENCRYPTION_SECRET` | 是 | 32 字节随机密钥（Base64URL，机密） |
+| `SESSION_SIGNING_SECRET` | 是 | 32 字节随机密钥（Base64URL，机密；用于会话签名、OAuth 状态摘要、田野拼图验证码摘要与 `/bank/cron` 签名） |
+| `OAUTH_TOKEN_SECRET` | 是 | 32 字节随机密钥（Base64URL，机密） |
+| `KEY_ENCRYPTION_SECRET` | 是 | 32 字节随机密钥（Base64URL，机密；**丢失将无法解密已有库存与奖池 Key**） |
+| `KEY_FINGERPRINT_SECRET` | 是 | 32 字节随机密钥（Base64URL，机密） |
+| `RISK_HMAC_SECRET` | 是 | 32 字节随机密钥（Base64URL，机密；用于限流桶与同网信号脱敏哈希） |
 | `VERIFY_KEY_LIMIT` | 否 | 每次投蛋自动请求 `/models` 验活的最大枚数（`0–100`，默认 `20`，`0` 关闭自动验活） |
 | `TURNSTILE_ROUND_ACTIONS` | 否 | 强制每次必弹「田野拼图」验证码的动作列表（可选 `join,donate,reheat,claim,appeal,comment` 的逗号组合；留空则登录必验 + 报名智能触发） |
 | `OLD_KEYS_JSON` | 否 | 轮换 `KEY_ENCRYPTION_SECRET` 时保留历史版本密钥的 JSON 字符串（默认 `"{}"`） |
 | `DISCORD_WEBHOOK_URL` | 否 | 可选管理告警 Discord Webhook（仅支持 `https://discord.com/api/webhooks/...`，推送结算阻塞与冻结超时提醒） |
+| `BANK_CRON_URL` | 否 | 自托管 VPS 定时脚本 `cron-tick.mjs` 优先请求的主进程地址（如 `http://127.0.0.1:8787/bank/cron`；未设时默认请求 `APP_ORIGIN + "/bank/cron"`） |

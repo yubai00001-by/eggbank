@@ -11,9 +11,9 @@ const CHALLENGE_TTL_MS = 120 * 1000;
 const PASS_TOKEN_TTL_MS = 180 * 1000;
 const HASH_SALT = "spirit-bank-v1::";
 
-// Single-use challenges & pass tokens live in D1 (table captcha_state) so that a
-// request landing on a different Worker isolate than the one that issued the
-// challenge still validates. Only HMAC digests are stored, never raw tokens.
+// Single-use challenges & pass tokens are persisted in SQLite (table captcha_state)
+// so state survives process restarts and remains strictly single-use.
+// Only HMAC digests are stored, never raw tokens.
 const challengeDigest = (e, challengeId) =>
   tag(e.SESSION_SIGNING_SECRET, "spirit:challenge:" + challengeId);
 const passDigest = (e, rawToken, subject) =>

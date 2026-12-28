@@ -500,10 +500,9 @@ async function publishTea(
     q(guard("changes()=" + n)),
   );
 }
-// Cloudflare Workers limit each invocation to a small number of subrequests
-// (50 on the free plan, 1000 on paid) and to 6 simultaneous outbound
-// connections, so verification is bounded per donation: only the first
-// VERIFY_KEY_LIMIT (default 20) new keys are probed, 6 at a time, 5 s each.
+// Bound per-donation key probing (default 20 keys, 6 concurrent, 5s timeout)
+// to keep donation latency and upstream load controlled while staying within
+// workerd outbound concurrency limits.
 const VERIFY_CONCURRENCY = 6;
 const VERIFY_TIMEOUT_MS = 5000;
 const VERIFY_DEFAULT_LIMIT = 20;

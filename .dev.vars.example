@@ -1,5 +1,5 @@
 # 本地开发可运行 `npm run init` 自动生成 .dev.vars（LOCAL_MOCK=true）
-# 生产环境需将以下变量配置到 wrangler.jsonc (vars) 与 Cloudflare Secrets
+# 生产环境（Linux VPS 自托管单进程 workerd + 本地 SQLite）请将以下变量写入宿主机 .env.prod（如 /opt/xxnm-bank/.env.prod），勿提交到仓库
 
 LOCAL_MOCK=false
 APP_ORIGIN=https://bank.example.com
@@ -27,3 +27,4 @@ RISK_HMAC_SECRET=
 VERIFY_KEY_LIMIT=20
 TURNSTILE_ROUND_ACTIONS=
 DISCORD_WEBHOOK_URL=
+# BANK_CRON_URL=http://127.0.0.1:8787/bank/cron

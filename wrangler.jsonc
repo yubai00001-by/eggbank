@@ -1,3 +1,4 @@
+// Local workerd / D1-compatible SQLite config for VPS self-hosting & local dev (not deployed to cloud Cloudflare Workers).
 {
  "name":"bank-local","main":"worker/index.js","compatibility_date":"2026-05-15",
  "compatibility_flags":["nodejs_compat"],
