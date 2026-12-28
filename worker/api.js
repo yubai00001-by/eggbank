@@ -57,6 +57,17 @@ const PRIVILEGED_ACTIONS = new Set([
   "settle_now",
   "kick",
   "admin_data",
+  "admin_ledger",
+  "admin_pool",
+  "admin_edit_pool",
+  "kick_ticket",
+  "admin_user",
+  "ban_user",
+  "unban_user",
+  "clear_win",
+  "admin_del_inv",
+  "admin_logs",
+  "admin_comments",
   "clear_notices",
   "delete",
   "delete_inventory",
@@ -65,6 +76,15 @@ const PRIVILEGED_ACTIONS = new Set([
   "brand",
   "suggest_done",
   "suggest_del",
+]);
+
+const ADMIN_READ_ACTIONS = new Set([
+  "admin_data",
+  "admin_ledger",
+  "admin_pool",
+  "admin_user",
+  "admin_logs",
+  "admin_comments",
 ]);
 
 const ALLOWED_ROUND_VERIFY = new Set([
@@ -558,7 +578,7 @@ export async function api(r, e, local = false, send = fetch) {
     if (path === "round" && post) {
       const b = await readJson(r);
       const action = b.action;
-      if (typeof action !== "string" || action.length > 16)
+      if (typeof action !== "string" || action.length > 24)
         fail(400, "请求错误");
       // Passive list polls do NOT extend idle TTL, stopping infinite AFK loops
       const s = await session(e, r, local, action !== "list");
@@ -571,7 +591,13 @@ export async function api(r, e, local = false, send = fetch) {
         [s.uid, action, Math.floor(Date.now() / 60000)].join(":"),
       );
       const limit =
-        action === "donate" ? 6 : ["join", "leave"].includes(action) ? 10 : 40;
+        action === "donate"
+          ? 6
+          : ["join", "leave"].includes(action)
+            ? 10
+            : ADMIN_READ_ACTIONS.has(action)
+              ? 120
+              : 40;
       if (
         !(await q(
           e,
@@ -627,7 +653,8 @@ export async function api(r, e, local = false, send = fetch) {
         return reply(await interact(e, s, p, b));
       }
       const result = await business(e, s, p, b, local, r);
-      if (action !== "list") gardenCache.at = 0;
+      if (action !== "list" && !ADMIN_READ_ACTIONS.has(action))
+        gardenCache.at = 0;
       if (action === "list" && !p.claimOnly)
         result.garden = await garden(
           e,

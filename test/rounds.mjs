@@ -826,3 +826,265 @@ test("regressions: delete_inventory & delete pool after settle, setting cooldown
     0,
   );
 });
+
+test("super admin relational console: ledger, pool detail/edit, kick_ticket, user profile, clusters, ban, clear_win, comments, logs, no plaintext", async () => {
+  const admin = await user("sa_adm", ["active"], {
+    admin: true,
+    donor: true,
+    member: true,
+  });
+  const donor = await user("sa_donor", ["base"], { donor: true });
+  const u1 = await user("sa_u1", ["active"], { member: true });
+  const u2 = await user("sa_u2", ["active"], { member: true });
+  const u3 = await user("sa_u3", ["active"], { member: true });
+
+  // Non-admin strictly rejected on every new admin endpoint
+  for (const act of [
+    "admin_ledger",
+    "admin_pool",
+    "admin_edit_pool",
+    "kick_ticket",
+    "admin_user",
+    "ban_user",
+    "unban_user",
+    "clear_win",
+    "admin_del_inv",
+    "admin_logs",
+    "admin_comments",
+  ]) {
+    await assert.rejects(u1(act, { id: "x", who: "sa_u2" }), { status: 403 });
+  }
+
+  // Ensure cooldown > 0 so cooldown clearing is verified end-to-end
+  await admin("setting", { name: "cooldown", value: "60" });
+  await donor("donate", {
+    title: "sa_pool",
+    kind: "flash",
+    codes: "TEST-SA-SECRET-1111\nTEST-SA-SECRET-2222",
+    baseUrl: "https://api.sa.example/v1",
+    modelItems: [{ model: "4C", usage: "10次" }],
+    expireLabel: "7天",
+    privacy: "anon",
+    question: "口令？",
+    comments: true,
+    screen: true,
+    fixed: 3,
+  });
+  const pRow = (await admin("list")).rows.find((r) =>
+    r.title.startsWith("sa_pool"),
+  );
+  assert.equal(pRow.author, "sa_donor");
+  await admin("approve", { id: pRow.id });
+
+  // Edit pool params: enforce CHECK constraint bounds & full-lock->draw safety
+  const now = Date.now();
+  await assert.rejects(
+    admin("admin_edit_pool", {
+      id: pRow.id,
+      opensAt: now,
+      drawAt: now + 90000000, // > 24h CHECK violation
+    }),
+    { status: 400 },
+  );
+  await assert.rejects(
+    admin("admin_edit_pool", { id: pRow.id, maxParticipants: 1 }), // < key_count (2)
+    { status: 400 },
+  );
+  await admin("admin_edit_pool", {
+    id: pRow.id,
+    baseTitle: "sa_pool_edited",
+    modelItems: [{ model: "4N", usage: "20次" }],
+    expireLabel: "30天",
+    note: "管理员改过说明",
+    maxParticipants: 4,
+    drawAt: pRow.opens_at + 600000,
+  });
+
+  // u1, u2, u3 join from the same IP/UA -> creates signals cluster!
+  const sameReq = new Request(origin, {
+    headers: {
+      "cf-connecting-ip": "198.51.100.77",
+      "user-agent": "Mozilla/5.0 (Windows NT 10.0)",
+    },
+  });
+  for (const uid of ["sa_u1", "sa_u2", "sa_u3"]) {
+    const s = await q3("select * from sessions where uid=?", uid).first();
+    await business(
+      e,
+      s,
+      { member: true },
+      { action: "join", id: pRow.id, answer: "答:" + uid },
+      true,
+      sameReq,
+    );
+  }
+
+  // Admin can view answers even though admin is not donor
+  const ans = await admin("answers", { id: pRow.id });
+  assert.equal(ans.answers.length, 3);
+
+  // Admin pool detail reveals real donor, tickets with same-net hints, answers, masked vault (NO plaintext!)
+  const detail = await admin("admin_pool", { id: pRow.id });
+  assert.equal(detail.pool.donor, "sa_donor");
+  assert.equal(detail.pool.title, "sa_pool_edited · 4N 20次 · 30天");
+  assert.equal(detail.tickets.length, 3);
+  assert.ok(detail.tickets.every((t) => t.sharedNetCount === 3 && t.netTag));
+  assert.equal(detail.vault.length, 2);
+  assert.ok(!JSON.stringify(detail).includes("TEST-SA-SECRET-1111"));
+  assert.match(detail.vault[0].masked, /^TEST-S\.\.\.1111$|^TEST-S\.\.\.2222$/);
+
+  // Admin kicks u3 from queue -> current_count decrements cleanly, then draw_now settles cleanly!
+  await admin("kick_ticket", { id: pRow.id, who: "sa_u3", reason: "测试踢出" });
+  assert.equal(
+    await q3("select current_count from pools where id=?", pRow.id).first(
+      "current_count",
+    ),
+    2,
+  );
+  await admin("draw_now", { id: pRow.id });
+
+  // Both u1 & u2 won the 2 keys! u1 claims & reports invalid
+  const u1Prize = (await u1("list")).rows.find((r) => r.id === pRow.id).prize;
+  const u2Prize = (await u2("list")).rows.find((r) => r.id === pRow.id).prize;
+  assert.ok(u1Prize && u2Prize);
+  await u1("claim", { id: u1Prize });
+  await u1("feedback", { id: u1Prize, value: "invalid" });
+
+  // Proactive hold on u2 (even without prior watch review) blocks u2 claim until released
+  await admin("hold", { id: pRow.id, who: "sa_u2", reason: "手动暂缓核查" });
+  await assert.rejects(u2("claim", { id: u2Prize }), { status: 403 });
+  await admin("release", { id: pRow.id, who: "sa_u2", reason: "核查放行" });
+  assert.match((await u2("claim", { id: u2Prize })).plain, /^TEST-SA-SECRET-/);
+
+  // Global relational ledger connects donor <-> pool <-> winner, filters by side/status, never leaks plaintext
+  const ledAll = await admin("admin_ledger", { who: "sa_donor", side: "donor" });
+  assert.equal(ledAll.total, 2);
+  assert.ok(!JSON.stringify(ledAll).includes("TEST-SA-SECRET-"));
+  const ledInvalid = await admin("admin_ledger", {
+    who: "sa_u1",
+    side: "winner",
+    status: "invalid",
+  });
+  assert.equal(ledInvalid.total, 1);
+  assert.equal(ledInvalid.items[0].donor, "sa_donor");
+  assert.equal(ledInvalid.items[0].winner, "sa_u1");
+  assert.equal(ledInvalid.items[0].winActive, true);
+
+  // Batch clear_win for invalid feedback restores u1's cooldown while keeping u2's cooldown and vault history!
+  const cw = await admin("clear_win", {
+    scope: "pool_invalid",
+    id: pRow.id,
+    reason: "失效Key补偿",
+  });
+  assert.equal(cw.cleared, 1);
+  const u1Profile = await admin("admin_user", { who: "sa_u1" });
+  assert.equal(u1Profile.profile.winsTotal, 1); // vault history intact!
+  assert.equal(u1Profile.profile.winsToday, 0); // cooldown/daily limit refunded!
+  assert.equal(u1Profile.profile.inCooldown, false);
+  assert.equal(u1Profile.wonKeys[0].donor, "sa_donor");
+  assert.ok(u1Profile.relatedAccounts.some((r) => r.uid === "sa_u2"));
+
+  const donorProfile = await admin("admin_user", { who: "sa_donor" });
+  assert.equal(donorProfile.donatedFlows.length, 2);
+  assert.ok(donorProfile.donatedFlows.some((f) => f.winner === "sa_u1"));
+
+  // Signal cluster appears in admin_data
+  const ad = await admin("admin_data", {});
+  assert.ok(ad.clusters.some((c) => c.members.some((m) => m.uid === "sa_u1")));
+
+  // Admin comment management: hide -> admin_comments(hidden) -> restore -> pin -> del_comment
+  await interact(e, { uid: "sa_u1" }, { member: true }, {
+    action: "comment",
+    id: pRow.id,
+    text: "谢谢蛋妈测试留言",
+    share: true,
+  });
+  const cmList = await admin("admin_comments", { filter: "share", query: "谢谢蛋妈" });
+  assert.equal(cmList.items.length, 1);
+  const cmId = cmList.items[0].id;
+  await interact(e, { uid: "sa_adm" }, { admin: true }, {
+    action: "hide",
+    id: pRow.id,
+    mid: cmId,
+  });
+  assert.equal(
+    (await admin("admin_comments", { filter: "hidden", query: "谢谢蛋妈" })).items.length,
+    1,
+  );
+  await interact(e, { uid: "sa_adm" }, { admin: true }, {
+    action: "hide",
+    id: pRow.id,
+    mid: cmId,
+    restore: true,
+  });
+  await interact(e, { uid: "sa_adm" }, { admin: true }, {
+    action: "pin",
+    id: pRow.id,
+    mid: cmId,
+  });
+  assert.equal(
+    (await admin("admin_comments", { filter: "visible", query: "谢谢蛋妈" })).items[0].pinned,
+    true,
+  );
+
+  // Ban user persists across re-login (issue), blocks join/comment/suggest, unban restores
+  await assert.rejects(admin("ban_user", { who: "sa_adm" }), { status: 403 });
+  await admin("ban_user", { who: "sa_u3", reason: "违规小号" });
+  assert.equal(
+    await q3("select count(*) n from sessions where uid=?", "sa_u3").first("n"),
+    0,
+  );
+  // Re-login does NOT wipe ban!
+  const u3Re = await user("sa_u3", ["active"], { member: true });
+  assert.equal((await u3Re("list")).banned, true);
+  await assert.rejects(u3Re("suggest", { cat: "other", body: "被拉黑不能发" }), {
+    status: 403,
+  });
+  await assert.rejects(
+    interact(e, { uid: "sa_u3" }, { member: true }, {
+      action: "comment",
+      id: pRow.id,
+      text: "被拉黑不能评论",
+      share: false,
+    }),
+    { status: 403 },
+  );
+  await admin("unban_user", { who: "sa_u3", reason: "误封解除" });
+  assert.equal((await u3Re("list")).banned, false);
+
+  // Admin can delete another donor's unassigned inventory cleanly
+  await donor("donate", {
+    title: "sa_inv_pool",
+    kind: "flash",
+    codes: "TEST-SA-INV-1",
+    baseUrl: "https://api.sa.example/v1",
+    modelItems: [{ model: "4C", usage: "1次" }],
+    expireLabel: "7天",
+  });
+  const invPool = (await donor("list")).rows.find((r) =>
+    r.title.startsWith("sa_inv_pool"),
+  );
+  await donor("withdraw", { id: invPool.id });
+  const invAfterW = (await admin("admin_user", { who: "sa_donor" })).inventory;
+  assert.equal(invAfterW.length, 1);
+  await admin("admin_del_inv", { who: "sa_donor", ids: [invAfterW[0].id] });
+  assert.equal(
+    (await admin("admin_user", { who: "sa_donor" })).inventory.length,
+    0,
+  );
+
+  // Filtered audit logs record all new actions
+  const logsEdit = await admin("admin_logs", { kind: "edit_pool" });
+  assert.ok(logsEdit.items.some((l) => l.target === pRow.id));
+  const logsBan = await admin("admin_logs", { kind: "ban_user" });
+  assert.ok(logsBan.items.some((l) => l.target === "sa_u3"));
+
+  // Identity JSON search must only match $.name, never JSON keys or avatar CDN URLs
+  await q3(
+    "insert or replace into events values('identity:sa_u1','sa_u1','identity','',?,0)",
+    JSON.stringify({ name: "小红花", avatar: "https://cdn.discordapp.com/embed/avatars/1.png" }),
+  ).run();
+  assert.equal((await admin("admin_data", { query: "小红花" })).users.length, 1);
+  assert.equal((await admin("admin_data", { query: "discordapp" })).users.length, 0);
+  assert.equal((await admin("admin_ledger", { query: "discordapp" })).total, 0);
+});

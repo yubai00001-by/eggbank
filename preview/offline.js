@@ -6,6 +6,10 @@ const rounds = [],
   inventory = [],
   suggestions = [],
   auditLogs = [],
+  reviews = [],
+  demoSignals = [],
+  bans = {},
+  clearedWins = new Set(),
   settings = {
     cooldown: 60,
     daily_limit: 2,
@@ -43,8 +47,44 @@ const rights = () => ({
 const manager = () => who === "admin";
 const maskInv = (k) =>
   k.length <= 10 ? k.slice(0, 3) + "***" : k.slice(0, 6) + "..." + k.slice(-4);
+function describeCode(raw) {
+  try {
+    const { plain, info } = unpack(raw);
+    return {
+      masked: maskInv(plain),
+      baseUrl: info?.baseUrl || "",
+      models: info?.models || "",
+      validity: info?.validity || "",
+      instructions: info?.instructions || "",
+    };
+  } catch {
+    return {
+      masked: "无法解析",
+      baseUrl: "",
+      models: "",
+      validity: "",
+      instructions: "",
+    };
+  }
+}
+function findReview(pool, u) {
+  return reviews.find((r) => r.pool === pool && r.uid === u) || null;
+}
+function logAudit(kind, target, detail = "") {
+  auditLogs.unshift({
+    id: "e" + ++id,
+    actor: who,
+    actorName: who,
+    kind,
+    target: target || "",
+    detail: detail || "",
+    at: now(),
+  });
+}
 function history(u, t) {
-  const wins = rounds.filter((x) => x.winners[u]);
+  const wins = rounds.filter(
+    (x) => x.winners[u] && !clearedWins.has(x.id + ":" + u),
+  );
   return {
     last: Math.max(0, ...wins.map((x) => x.closed_at)),
     today: wins.filter((x) => day(x.closed_at) === day(t)).length,
@@ -110,12 +150,23 @@ function settle() {
       for (const a of [x.codes, x.owners, x.names]) [a[i], a[k]] = [a[k], a[i]];
     }
     let j = 0;
+    x.awarded = [];
     for (const person of Object.keys(x.tickets).sort(
       (a, b) => x.tickets[a] - x.tickets[b],
     )) {
-      if (j < x.key_count && allowed(person, x.closed_at))
-        x.winners[person] = x.codes[j++];
+      if (j < x.key_count && allowed(person, x.closed_at)) {
+        const idx = j++;
+        x.winners[person] = x.codes[idx];
+        x.awarded.push({
+          id: "v" + ++id,
+          slot: idx + 1,
+          donor: x.owners[idx],
+          winner: person,
+          code: x.codes[idx],
+        });
+      }
     }
+    x.unassignedCount = Math.max(0, x.codes.length - j);
     inventory.push(
       ...x.codes
         .slice(j)
@@ -156,9 +207,13 @@ function add(b, codes, direct) {
     status: direct ? "open" : "review",
     opens_at: start,
     draw_at: start + dur,
+    duration_preset: b.kind === "tea" ? "slow" : b.kind || "normal",
     tickets: {},
+    ticketAt: {},
     answers: {},
     winners: {},
+    awarded: [],
+    unassignedCount: 0,
     feedbacks: {},
     seen: {},
     note: b.note,
@@ -237,6 +292,271 @@ export async function simulate(path, b = {}) {
       : { rows: [], garden: garden() };
     return { config, me, data };
   }
+  if (path === "seed_admin") {
+    const t = now();
+    const mkInfo = (url, models, validity, instructions = "离线演示配置") => ({
+      baseUrl: url,
+      models,
+      validity,
+      instructions,
+    });
+    // 1) Settled pool: donor (anon) -> member won & claimed & reported invalid (watch), guest2 won & claimed & ok + comments
+    const p1Id = "r" + ++id;
+    const p1c1 = pack("TEST-DEMO-4C-1001", mkInfo("https://api.alpha.example/v1", "4C 20次", "7天"));
+    const p1c2 = pack("TEST-DEMO-4C-1002", mkInfo("https://api.alpha.example/v1", "4C 20次", "7天"));
+    rounds.unshift({
+      id: p1Id,
+      author: "donor",
+      title: "演示已开奖 · 4C 20次 · 7天",
+      baseTitle: "演示已开奖",
+      modelItems: [{ model: "4C", usage: "20次" }],
+      expireLabel: "7天",
+      shares: 1,
+      rawKeyCount: 2,
+      kind: "flash",
+      duration_preset: "flash",
+      codes: [p1c1, p1c2],
+      owners: ["donor", "donor"],
+      names: ["暖心蛋妈妈", "暖心蛋妈妈"],
+      key_count: 2,
+      full_action: "lock",
+      max_participants: 6,
+      units: "固定人数",
+      status: "settled",
+      opens_at: t - 900000,
+      draw_at: t - 600000,
+      closed_at: t - 600000,
+      tickets: { member: 0.1, guest2: 0.2, guest3: 0.8 },
+      ticketAt: { member: t - 850000, guest2: t - 840000, guest3: t - 830000 },
+      answers: {},
+      winners: { member: p1c1, guest2: p1c2 },
+      awarded: [
+        { id: "v" + ++id, slot: 1, donor: "donor", winner: "member", code: p1c1 },
+        { id: "v" + ++id, slot: 2, donor: "donor", winner: "guest2", code: p1c2 },
+      ],
+      unassignedCount: 0,
+      feedbacks: { member: "invalid", guest2: "ok" },
+      seen: { member: true, guest2: true },
+      note: "本场演示：member 反馈失效、guest2 正常可用",
+      question: "",
+      alias: "暖心蛋妈妈",
+      comments: true,
+      screen: true,
+      named: false,
+      honor: false,
+    });
+    reviews.unshift({
+      uid: "member",
+      pool: p1Id,
+      status: "watch",
+      reason: "反馈失效",
+      at: t - 500000,
+    });
+    messages.push(
+      {
+        id: "m" + ++id,
+        pool: p1Id,
+        by: "guest2",
+        body: "感谢蛋妈妈投喂，4C 丝滑可用！",
+        at: t - 480000,
+        likes: ["donor"],
+        share: true,
+        pinned: true,
+        hidden: false,
+      },
+      {
+        id: "m" + ++id,
+        pool: p1Id,
+        by: "guest3",
+        body: "这是一条已被隐藏的测试留言，可在后台恢复显示。",
+        at: t - 460000,
+        likes: [],
+        share: false,
+        pinned: false,
+        hidden: true,
+      },
+    );
+
+    // 2) Active open pool with Q&A + queued members + same-IP signal cluster (member & guest2)
+    const p2Id = "r" + ++id;
+    const p2c1 = pack("TEST-DEMO-4N-2001", mkInfo("https://api.beta.example/v1", "4N 10次", "长期有效"));
+    const p2c2 = pack("TEST-DEMO-4N-2002", mkInfo("https://api.beta.example/v1", "4N 10次", "长期有效"));
+    rounds.unshift({
+      id: p2Id,
+      author: "both",
+      title: "演示进行中 · 4N 10次 · 长期有效",
+      baseTitle: "演示进行中",
+      modelItems: [{ model: "4N", usage: "10次" }],
+      expireLabel: "长期有效",
+      shares: 1,
+      rawKeyCount: 2,
+      kind: "normal",
+      duration_preset: "normal",
+      codes: [p2c1, p2c2],
+      owners: ["both", "both"],
+      names: ["双组蛋妈", "双组蛋妈"],
+      key_count: 2,
+      full_action: "lock",
+      max_participants: 6,
+      units: "固定人数",
+      status: "open",
+      opens_at: t - 120000,
+      draw_at: t + 1800000,
+      tickets: { member: 0.3, guest2: 0.4, guest3: 0.5 },
+      ticketAt: { member: t - 90000, guest2: t - 80000, guest3: t - 70000 },
+      answers: {
+        member: "最喜欢小鸡头图",
+        guest2: "深色模式不错",
+        guest3: "来试试踢出队列",
+      },
+      winners: {},
+      awarded: [],
+      unassignedCount: 0,
+      feedbacks: {},
+      seen: {},
+      note: "点「详情 / 编辑」可看报名队列、同网标识、踢人、改时间与人数",
+      question: "今天对站点有什么印象？",
+      alias: "双组蛋妈",
+      comments: true,
+      screen: true,
+      named: true,
+      honor: true,
+    });
+    demoSignals.push(
+      { uid: "member", pool: p1Id, net: "demo77aa11", agent: "win-chrome", at: t - 850000 },
+      { uid: "guest2", pool: p1Id, net: "demo77aa11", agent: "win-chrome", at: t - 840000 },
+      { uid: "member", pool: p2Id, net: "demo77aa11", agent: "win-chrome", at: t - 90000 },
+      { uid: "guest2", pool: p2Id, net: "demo77aa11", agent: "win-chrome", at: t - 80000 },
+    );
+
+    // 3) Review pool waiting in 鸡蛋留存处 (test 手动放出 / 排期放出 / 编辑)
+    const p3Id = "r" + ++id;
+    const p3c1 = pack("TEST-DEMO-REV-3001", mkInfo("https://api.gamma.example/v1", "4C 10次", "3天"));
+    rounds.unshift({
+      id: p3Id,
+      author: "donor",
+      title: "留存待放测试 · 4C 10次 · 3天",
+      baseTitle: "留存待放测试",
+      modelItems: [{ model: "4C", usage: "10次" }],
+      expireLabel: "3天",
+      shares: 1,
+      rawKeyCount: 1,
+      kind: "normal",
+      duration_preset: "normal",
+      codes: [p3c1],
+      owners: ["donor"],
+      names: ["热心蛋妈"],
+      key_count: 1,
+      full_action: "lock",
+      max_participants: 5,
+      units: "5 倍",
+      status: "review",
+      opens_at: t,
+      draw_at: t + 180000,
+      tickets: {},
+      ticketAt: {},
+      answers: {},
+      winners: {},
+      awarded: [],
+      unassignedCount: 0,
+      feedbacks: {},
+      seen: {},
+      note: "可点「手动放出」或「排期放出」测试",
+      question: "",
+      alias: "热心蛋妈",
+      comments: true,
+      screen: true,
+      named: true,
+      honor: false,
+    });
+
+    // 4) Multi-donor shared tea pool (test roster breakdown)
+    const p4Id = "r" + ++id;
+    const p4c1 = pack("TEST-DEMO-TEA-4001", mkInfo("https://api.tea.example/v1", "4C 10次", "长期有效"));
+    const p4c2 = pack("TEST-DEMO-TEA-4002", mkInfo("https://api.tea.example/v1", "4C 10次", "长期有效"));
+    const p4c3 = pack("TEST-DEMO-TEA-4003", mkInfo("https://api.tea.example/v1", "4N 20次", "长期有效"));
+    rounds.unshift({
+      id: p4Id,
+      author: "donor",
+      title: "茶叶蛋合投池 · 4C / 4N · 长期有效",
+      baseTitle: "茶叶蛋合投池",
+      modelItems: [
+        { model: "4C", usage: "10次" },
+        { model: "4N", usage: "20次" },
+      ],
+      expireLabel: "长期有效",
+      shares: 1,
+      rawKeyCount: 0,
+      kind: "tea",
+      duration_preset: "slow",
+      codes: [p4c1, p4c2, p4c3],
+      owners: ["donor", "donor", "both"],
+      names: ["暖心蛋妈妈", "暖心蛋妈妈", "双组蛋妈"],
+      key_count: 3,
+      full_action: "draw",
+      max_participants: 100,
+      units: "固定人数",
+      status: "open",
+      opens_at: t - 300000,
+      draw_at: t + 14400000,
+      tickets: { guest3: 0.42 },
+      ticketAt: { guest3: t - 60000 },
+      answers: {},
+      winners: {},
+      awarded: [],
+      unassignedCount: 0,
+      feedbacks: {},
+      seen: {},
+      note: "随机分配不同接口的 Key，点「详情 / 编辑」可看每位蛋妈贡献明细",
+      question: "",
+      alias: "暖心蛋妈妈 ×2 · 双组蛋妈 ×1",
+      comments: false,
+      screen: false,
+      named: false,
+      honor: false,
+    });
+
+    // Donor idle inventory
+    inventory.push(
+      {
+        id: "i" + ++id,
+        donor: "donor",
+        code: pack("TEST-DEMO-INV-5001", mkInfo("https://api.inv.example/v1", "4C 10次", "7天")),
+      },
+      {
+        id: "i" + ++id,
+        donor: "donor",
+        code: pack("TEST-DEMO-INV-5002", mkInfo("https://api.inv.example/v1", "4N 20次", "长期有效")),
+      },
+    );
+
+    // Suggestions
+    suggestions.unshift(
+      {
+        id: "sg" + ++id,
+        uid: "member",
+        authorName: "member",
+        status: "open",
+        cat: "bug",
+        body: "刚才那场 4C 的 Key 提示额度已用完，希望能补回冷却时间。",
+        at: t - 420000,
+      },
+      {
+        id: "sg" + ++id,
+        uid: "guest2",
+        authorName: "guest2",
+        status: "done",
+        cat: "feature",
+        body: "深色模式夜晚看很舒服，赞一个！",
+        at: t - 720000,
+      },
+    );
+
+    who = "admin";
+    logAudit("approve", p2Id, "演示初始化");
+    logAudit("draw_now", p1Id, "演示初始化");
+    return { who };
+  }
   if (path === "quick") {
     if (!["member", "guest2", "guest3", "both"].some((u) => allowed(u, now())))
       fail("体验成员都在冷却，请点重置后再试");
@@ -289,13 +609,22 @@ export async function simulate(path, b = {}) {
   if (act === "list")
     return {
       staff: manager(),
+      banned: !!bans[who],
+      banReason: bans[who]?.reason || "",
       settings,
       now: now(),
       history: history(who, now()),
       cooldown: Number(settings.cooldown),
       rules: getRules(),
       garden: g,
-      reviews: [],
+      reviews: manager()
+        ? reviews.map((rv) => ({
+            ...rv,
+            title: rounds.find((y) => y.id === rv.pool)?.title || rv.pool,
+            userName: rv.uid,
+            feedback: rounds.find((y) => y.id === rv.pool)?.feedbacks?.[rv.uid] || null,
+          }))
+        : [],
       inventory: inventory
         .filter((v) => v.donor === who)
         .map((v) => {
@@ -352,7 +681,7 @@ export async function simulate(path, b = {}) {
               (n, y) => n + Object.keys(y.seen).length,
               0,
             ),
-            warnings: 0,
+            warnings: reviews.filter((r) => r.status !== "released").length,
             pending: 0,
             openSuggestions: suggestions.filter((s) => s.status !== "done").length,
           }
@@ -371,30 +700,75 @@ export async function simulate(path, b = {}) {
             ),
           ),
           own: owns(y),
+          author: manager() ? y.author : undefined,
+          authorName: manager() ? y.author : undefined,
           conflict: clash(y),
           joined: who in y.tickets,
           prize: y.winners[who] ? y.id : null,
           claimed: !!y.seen[who],
           feedback: y.feedbacks[who],
+          review: findReview(y.id, who)?.status || null,
           current_count: Object.keys(y.tickets).length,
         })),
     };
   if (act === "admin_data") {
+    if (who !== "admin") fail("仅管理员可查看后台数据");
     const qStr = String(b.query || "").trim().toLowerCase();
+    const uFlt = b.userFilter || "all";
     const demoUsers = ["member", "guest2", "guest3", "donor", "both", "admin"].map(
       (u) => ({
         uid: u,
         name: u,
         avatar: null,
         online: u === who,
+        banned: !!bans[u],
+        banReason: bans[u]?.reason || "",
         winsTotal: rounds.filter((r) => r.winners[u]).length,
         winsToday: history(u, now()).today,
         donatedKeys:
           inventory.filter((v) => v.donor === u).length +
           rounds.reduce((n, r) => n + r.owners.filter((o) => o === u).length, 0),
+        inventoryCount: inventory.filter((v) => v.donor === u).length,
+        flagged: reviews.some((rv) => rv.uid === u && rv.status !== "released"),
         createdAt: now(),
       }),
     );
+    const invalidKeys = rounds.reduce(
+      (n, r) =>
+        n + Object.values(r.feedbacks).filter((v) => v === "invalid").length,
+      0,
+    );
+    const byNet = new Map();
+    for (const sg of demoSignals) {
+      if (!byNet.has(sg.net)) byNet.set(sg.net, []);
+      byNet.get(sg.net).push(sg);
+    }
+    const clusters = [...byNet.entries()]
+      .map(([net, list]) => {
+        const uids = [...new Set(list.map((s) => s.uid))];
+        if (uids.length < 2) return null;
+        const pids = [...new Set(list.map((s) => s.pool))];
+        const agents = new Set(list.map((s) => s.agent));
+        return {
+          netTag: "#" + net.slice(0, 6),
+          usersCount: uids.length,
+          poolsCount: pids.length,
+          sameDevice: agents.size <= 1,
+          lastAt: Math.max(...list.map((s) => s.at)),
+          members: uids.map((u) => ({
+            uid: u,
+            name: u,
+            avatar: null,
+            winsTotal: rounds.filter((r) => r.winners[u]).length,
+            banned: !!bans[u],
+          })),
+          pools: pids
+            .map((pid) => rounds.find((r) => r.id === pid))
+            .filter(Boolean)
+            .map((r) => ({ id: r.id, title: r.title, status: r.status })),
+        };
+      })
+      .filter(Boolean);
     return {
       overview: {
         onlineSessions: who ? 1 : 0,
@@ -404,17 +778,23 @@ export async function simulate(path, b = {}) {
         ).length,
         unreadNotices: 0,
         openSuggestions: suggestions.filter((s) => s.status !== "done").length,
+        bannedUsers: Object.keys(bans).length,
+        invalidKeys,
+        clustersCount: clusters.length,
       },
-      users: demoUsers.filter(
-        (u) => !qStr || u.uid.includes(qStr) || u.name.includes(qStr),
-      ),
+      users: demoUsers.filter((u) => {
+        if (uFlt === "online" && !u.online) return false;
+        if (uFlt === "banned" && !u.banned) return false;
+        if (uFlt === "flagged" && !u.flagged) return false;
+        if (qStr && !u.uid.includes(qStr) && !u.name.includes(qStr)) return false;
+        return true;
+      }),
       logs: auditLogs.slice(0, 50),
       suggestions: [...suggestions].sort(
         (a, b) => Number(b.status !== "done") - Number(a.status !== "done") || b.at - a.at,
       ),
       recentComments: messages
-        .filter((v) => !v.hidden)
-        .slice(-30)
+        .slice(-50)
         .reverse()
         .map((v) => ({
           id: v.id,
@@ -425,13 +805,576 @@ export async function simulate(path, b = {}) {
           body: v.body,
           share: !!v.share,
           pinned: !!v.pinned,
+          hidden: !!v.hidden,
           at: v.at,
         })),
       notices: [],
+      clusters,
     };
+  }
+  const allLedgerItems = () => {
+    const items = [];
+    for (const r of rounds) {
+      if (r.status === "settled") {
+        for (const a of r.awarded || []) {
+          const rv = findReview(r.id, a.winner);
+          items.push({
+            id: a.id,
+            pool: r.id,
+            poolTitle: r.title,
+            poolStatus: r.status,
+            slot: a.slot,
+            donor: a.donor,
+            donorName: a.donor,
+            donorAvatar: null,
+            winner: a.winner,
+            winnerName: a.winner,
+            winnerAvatar: null,
+            firstView: r.seen[a.winner] ? r.closed_at : null,
+            feedback: r.feedbacks[a.winner] || null,
+            review: rv?.status || null,
+            reviewReason: rv?.reason || "",
+            closedAt: r.closed_at || null,
+            drawAt: r.draw_at || null,
+            winActive: !clearedWins.has(r.id + ":" + a.winner),
+            ...describeCode(a.code),
+          });
+        }
+      } else if (r.status !== "withdrawn") {
+        r.codes.forEach((code, idx) => {
+          items.push({
+            id: r.id + "-s" + (idx + 1),
+            pool: r.id,
+            poolTitle: r.title,
+            poolStatus: r.status,
+            slot: idx + 1,
+            donor: r.owners[idx],
+            donorName: r.owners[idx],
+            donorAvatar: null,
+            winner: null,
+            winnerName: "",
+            winnerAvatar: null,
+            firstView: null,
+            feedback: null,
+            review: null,
+            reviewReason: "",
+            closedAt: null,
+            drawAt: r.draw_at || null,
+            winActive: false,
+            ...describeCode(code),
+          });
+        });
+      }
+    }
+    for (const v of inventory) {
+      items.push({
+        id: v.id,
+        pool: null,
+        poolTitle: null,
+        poolStatus: null,
+        slot: null,
+        donor: v.donor,
+        donorName: v.donor,
+        donorAvatar: null,
+        winner: null,
+        winnerName: "",
+        winnerAvatar: null,
+        firstView: null,
+        feedback: null,
+        review: null,
+        reviewReason: "",
+        closedAt: null,
+        drawAt: null,
+        winActive: false,
+        ...describeCode(v.code),
+      });
+    }
+    return items;
+  };
+  if (act === "admin_ledger") {
+    if (who !== "admin") fail("仅管理员可查看发放台账");
+    const page = Number(b.page || 0);
+    const side = b.side || "all";
+    const st = b.status || "all";
+    const qStr = String(b.query || "").trim().toLowerCase();
+    const targetWho = String(b.who || "").trim();
+    const filtered = allLedgerItems().filter((it) => {
+      if (targetWho) {
+        if (side === "winner" && it.winner !== targetWho) return false;
+        if (side === "donor" && it.donor !== targetWho) return false;
+        if (side === "all" && it.donor !== targetWho && it.winner !== targetWho)
+          return false;
+      }
+      if (qStr) {
+        const hay =
+          side === "winner"
+            ? [it.winner, it.poolTitle, it.pool]
+            : side === "donor"
+              ? [it.donor, it.poolTitle, it.pool]
+              : [it.donor, it.winner, it.poolTitle, it.pool];
+        if (!hay.some((v) => String(v || "").toLowerCase().includes(qStr)))
+          return false;
+      }
+      if (st === "unclaimed" && !(it.winner && !it.firstView)) return false;
+      if (st === "claimed" && !(it.winner && it.firstView)) return false;
+      if (st === "invalid" && it.feedback !== "invalid") return false;
+      if (st === "held" && !["held", "appeal", "watch"].includes(it.review))
+        return false;
+      if (st === "queued" && !(it.pool && !it.winner)) return false;
+      if (st === "returned" && !(it.pool === null && !it.winner)) return false;
+      return true;
+    });
+    const slice = filtered.slice(page * 50, page * 50 + 50);
+    return {
+      total: filtered.length,
+      page,
+      hasMore: filtered.length > (page + 1) * 50,
+      items: slice,
+    };
+  }
+  if (act === "admin_pool") {
+    if (who !== "admin") fail("仅管理员可查看场次详情");
+    if (!x) fail("场次不存在或已删除");
+    const rosterMap = new Map();
+    if (x.kind === "tea") {
+      for (const o of x.owners) rosterMap.set(o, (rosterMap.get(o) || 0) + 1);
+    }
+    const roster =
+      x.kind === "tea"
+        ? [...rosterMap.entries()].map(([u, n]) => ({
+            uid: u,
+            alias: u,
+            realName: u,
+            avatar: null,
+            n,
+          }))
+        : null;
+    const vault = allLedgerItems().filter((it) => it.pool === x.id);
+    const poolSigs = demoSignals.filter((sg) => sg.pool === x.id);
+    const netCount = new Map();
+    for (const sg of poolSigs)
+      netCount.set(sg.net, (netCount.get(sg.net) || 0) + 1);
+    return {
+      pool: {
+        ...Object.fromEntries(
+          Object.entries(x).filter(([k]) => !["codes", "winners"].includes(k)),
+        ),
+        donor: x.author,
+        donorName: x.author,
+        donorAvatar: null,
+        current_count: Object.keys(x.tickets).length,
+        roster,
+        canKick:
+          ["open", "paused"].includes(x.status) && !x.frozen && now() < x.draw_at,
+      },
+      tickets: Object.keys(x.tickets).map((u) => {
+        const rv = findReview(x.id, u);
+        const sg = poolSigs.find((s) => s.uid === u);
+        const sharedNetCount = sg ? netCount.get(sg.net) || 1 : 1;
+        return {
+          uid: u,
+          name: u,
+          avatar: null,
+          joinedAt: x.ticketAt?.[u] || x.opens_at,
+          answer: x.answers[u] || "",
+          review: rv?.status || null,
+          reviewReason: rv?.reason || "",
+          banned: !!bans[u],
+          won: !!x.winners[u],
+          netTag: sharedNetCount >= 2 ? "#" + sg.net.slice(0, 6) : "",
+          sharedNetCount,
+        };
+      }),
+      vault,
+      unassignedCount: x.unassignedCount || 0,
+    };
+  }
+  if (act === "admin_edit_pool") {
+    if (who !== "admin") fail("仅管理员可编辑场次");
+    if (!x) fail("场次不存在或已删除");
+    if (x.status === "withdrawn") fail("已撤回的场次不可编辑");
+    const isTea = x.kind === "tea";
+    const isActive = ["review", "open", "paused"].includes(x.status);
+    if (
+      b.baseTitle !== undefined ||
+      b.expireLabel !== undefined ||
+      b.modelItems !== undefined
+    ) {
+      x.baseTitle = String(b.baseTitle || x.baseTitle).trim().slice(0, 30);
+      x.expireLabel = String(b.expireLabel ?? x.expireLabel).trim().slice(0, 32);
+      if (Array.isArray(b.modelItems)) {
+        x.modelItems = b.modelItems
+          .map((m) => ({
+            model: String(m?.model || "").trim().slice(0, 24),
+            usage: String(m?.usage || "").trim().slice(0, 24),
+          }))
+          .filter((m) => m.model)
+          .slice(0, 6);
+      }
+      const summary = (x.modelItems || [])
+        .map((m) => (m.usage ? m.model + " " + m.usage : m.model))
+        .join(" / ");
+      x.title = [x.baseTitle, summary, x.expireLabel].filter(Boolean).join(" · ");
+    }
+    if (b.note !== undefined) x.note = String(b.note || "").trim().slice(0, 200);
+    if (!isTea) {
+      if (b.alias !== undefined && String(b.alias).trim()) {
+        x.alias = String(b.alias).trim().slice(0, 24);
+        x.named = true;
+      }
+      if (b.comments !== undefined) {
+        x.comments = !!b.comments;
+        if (!x.comments) x.screen = false;
+      }
+      if (b.screen !== undefined) x.screen = !!b.screen && !!x.comments;
+      if (b.honor !== undefined) x.honor = !!b.honor;
+    }
+    if (isActive) {
+      if (!isTea && b.question !== undefined)
+        x.question = String(b.question || "").trim().slice(0, 80);
+      const curCount = Object.keys(x.tickets).length;
+      let nextMax = x.max_participants;
+      if (b.maxParticipants !== undefined && b.maxParticipants !== "") {
+        const floor = Math.max(x.key_count, curCount);
+        const v = Number(b.maxParticipants);
+        if (!Number.isInteger(v) || v < floor || v > 5000)
+          fail(`人数上限需在 ${floor}–5000 之间`);
+        nextMax = v;
+      }
+      let nextFull = x.full_action;
+      if (b.fullAction !== undefined) {
+        nextFull = b.fullAction === "draw" ? "draw" : "lock";
+        if (nextFull === "draw" && curCount >= nextMax && x.status !== "review")
+          fail("当前人数已满，请先调高人数上限或直接点「立即开奖」");
+      }
+      let nextOpens = b.opensAt ? Number(b.opensAt) : x.opens_at;
+      let nextDraw = b.drawAt ? Number(b.drawAt) : x.draw_at;
+      if (nextOpens !== x.opens_at || nextDraw !== x.draw_at) {
+        const dur = nextDraw - nextOpens;
+        if (dur < 60000 || dur > 86400000)
+          fail("开奖时间与开放时间间隔需在 1 分钟到 24 小时之间");
+        if (x.status !== "review" && nextDraw <= now() + 5000)
+          fail("开奖时间需晚于当前时间，如需立即开奖请点「立即开奖」");
+      }
+      x.max_participants = nextMax;
+      x.full_action = nextFull;
+      x.opens_at = nextOpens;
+      x.draw_at = nextDraw;
+    }
+    logAudit("edit_pool", x.id, "offline");
+    return ok("场次配置已保存");
+  }
+  if (act === "kick_ticket") {
+    if (who !== "admin") fail("仅管理员可踢出报名队列");
+    const target = String(b.who || "").trim();
+    if (
+      !x ||
+      !(target in x.tickets) ||
+      !["open", "paused"].includes(x.status) ||
+      x.frozen ||
+      now() >= x.draw_at
+    )
+      fail("无法踢出：场次已封盘、冻结或该成员未报名");
+    delete x.tickets[target];
+    delete x.answers[target];
+    logAudit("kick_ticket", x.id, target);
+    return ok("已将该成员移出本场队列，名额已释放");
+  }
+  if (act === "admin_user") {
+    if (who !== "admin") fail("仅管理员可查看成员画像");
+    const u = String(b.who || b.id || "").trim();
+    if (!u) fail("缺少成员 UID");
+    const rCfg = getRules();
+    const h = history(u, now());
+    const cooldownEnd =
+      h.last && rCfg.cooldown > 0 ? h.last + rCfg.cooldown * 60000 : 0;
+    const ledger = allLedgerItems();
+    return {
+      profile: {
+        uid: u,
+        exists: true,
+        name: u,
+        avatar: null,
+        online: u === who,
+        sessionCount: u === who ? 1 : 0,
+        banned: !!bans[u],
+        banReason: bans[u]?.reason || "",
+        bannedAt: bans[u]?.at || null,
+        createdAt: now(),
+        winsTotal: rounds.filter((r) => r.winners[u]).length,
+        winsToday: h.today,
+        dailyLimit: rCfg.dailyLimit,
+        lastWinAt: h.last,
+        cooldownEnd,
+        inCooldown: cooldownEnd > now(),
+        donatedTotal:
+          inventory.filter((v) => v.donor === u).length +
+          rounds.reduce((n, r) => n + r.owners.filter((o) => o === u).length, 0),
+        inventoryCount: inventory.filter((v) => v.donor === u).length,
+      },
+      participations: rounds
+        .filter((r) => u in r.tickets)
+        .map((r) => ({
+          pool: r.id,
+          title: r.title,
+          status: r.status,
+          kind: r.kind,
+          joinedAt: r.ticketAt?.[u] || r.opens_at,
+          drawAt: r.draw_at,
+          closedAt: r.closed_at || null,
+          donor: r.author,
+          donorName: r.author,
+          answer: r.answers[u] || "",
+          won: !!r.winners[u],
+          claimed: !!r.seen[u],
+          feedback: r.feedbacks[u] || null,
+          canKick:
+            ["open", "paused"].includes(r.status) && !r.frozen && now() < r.draw_at,
+        })),
+      wonKeys: ledger.filter((it) => it.winner === u),
+      donatedFlows: ledger.filter((it) => it.donor === u && it.pool),
+      inventory: inventory
+        .filter((v) => v.donor === u)
+        .map((v) => ({ id: v.id, ...describeCode(v.code) })),
+      relatedAccounts: (() => {
+        const mySigs = demoSignals.filter((sg) => sg.uid === u);
+        const myNets = new Set(mySigs.map((sg) => sg.net));
+        const myPools = new Set(mySigs.map((sg) => sg.pool));
+        const myAgents = new Set(mySigs.map((sg) => sg.agent));
+        const peers = new Map();
+        for (const sg of demoSignals) {
+          if (sg.uid === u || !myNets.has(sg.net)) continue;
+          if (!peers.has(sg.uid)) {
+            peers.set(sg.uid, {
+              pools: new Set(),
+              overlap: new Set(),
+              nets: new Set(),
+              sameDev: new Set(),
+              lastAt: 0,
+            });
+          }
+          const rec = peers.get(sg.uid);
+          rec.pools.add(sg.pool);
+          if (myPools.has(sg.pool)) rec.overlap.add(sg.pool);
+          rec.nets.add(sg.net);
+          if (myAgents.has(sg.agent)) rec.sameDev.add(sg.pool);
+          rec.lastAt = Math.max(rec.lastAt, sg.at);
+        }
+        return [...peers.entries()].map(([peerUid, rec]) => ({
+          uid: peerUid,
+          name: peerUid,
+          avatar: null,
+          banned: !!bans[peerUid],
+          winsTotal: rounds.filter((r) => r.winners[peerUid]).length,
+          sharedPools: rec.pools.size,
+          overlapPools: rec.overlap.size,
+          sharedNets: rec.nets.size,
+          sameDeviceHits: rec.sameDev.size,
+          lastAt: rec.lastAt,
+          pools: [...rec.pools].map((pid) => ({
+            id: pid,
+            title: rounds.find((r) => r.id === pid)?.title || pid,
+          })),
+        }));
+      })(),
+      reviews: reviews
+        .filter((rv) => rv.uid === u)
+        .map((rv) => ({
+          ...rv,
+          poolTitle: rounds.find((r) => r.id === rv.pool)?.title || rv.pool,
+        })),
+    };
+  }
+  if (act === "ban_user") {
+    if (who !== "admin") fail("仅管理员可拉黑成员");
+    const target = String(b.who || "").trim();
+    if (!target || target === "admin") fail("不能拉黑自己或管理员账号");
+    const reason = String(b.reason || "").trim() || "管理员限制参与";
+    bans[target] = { reason, at: now() };
+    if (b.holdUnclaimed) {
+      for (const r of rounds) {
+        if (r.winners[target] && !r.seen[target]) {
+          const ex = findReview(r.id, target);
+          if (ex) {
+            ex.status = "held";
+            ex.reason = "封禁并暂缓：" + reason;
+            ex.at = now();
+          } else {
+            reviews.unshift({
+              uid: target,
+              pool: r.id,
+              status: "held",
+              reason: "封禁并暂缓：" + reason,
+              at: now(),
+            });
+          }
+        }
+      }
+    }
+    logAudit("ban_user", target, reason);
+    return ok(
+      b.holdUnclaimed
+        ? "已拉黑该成员、强制下线并暂缓其全部未领取奖品"
+        : "已拉黑该成员并强制下线",
+    );
+  }
+  if (act === "unban_user") {
+    if (who !== "admin") fail("仅管理员可解除拉黑");
+    const target = String(b.who || "").trim();
+    delete bans[target];
+    logAudit("unban_user", target, "");
+    return ok("已解除该成员的站内拉黑");
+  }
+  if (act === "clear_win") {
+    if (who !== "admin") fail("仅管理员可撤销冷却计数");
+    const scope = b.scope || "one";
+    let cleared = 0;
+    if (scope === "one") {
+      if (x?.winners[b.who] && !clearedWins.has(x.id + ":" + b.who)) {
+        clearedWins.add(x.id + ":" + b.who);
+        cleared = 1;
+      }
+    } else if (scope === "user") {
+      for (const r of rounds) {
+        if (r.winners[b.who] && !clearedWins.has(r.id + ":" + b.who)) {
+          clearedWins.add(r.id + ":" + b.who);
+          cleared++;
+        }
+      }
+    } else if (scope === "pool" && x) {
+      for (const u of Object.keys(x.winners)) {
+        if (!clearedWins.has(x.id + ":" + u)) {
+          clearedWins.add(x.id + ":" + u);
+          cleared++;
+        }
+      }
+    } else if (scope === "pool_invalid" && x) {
+      for (const u of Object.keys(x.winners)) {
+        if (x.feedbacks[u] === "invalid" && !clearedWins.has(x.id + ":" + u)) {
+          clearedWins.add(x.id + ":" + u);
+          cleared++;
+        }
+      }
+    }
+    logAudit("clear_win", b.id || b.who || "", scope + ":" + cleared);
+    return {
+      cleared,
+      msg: cleared
+        ? `已撤销 ${cleared} 条中奖冷却/今日额度记录`
+        : "没有需要撤销的冷却或今日计数记录",
+    };
+  }
+  if (act === "admin_del_inv") {
+    if (who !== "admin") fail("仅管理员可代清库存");
+    const target = String(b.who || "").trim();
+    const idSet = new Set(Array.isArray(b.ids) ? b.ids : b.id ? [b.id] : []);
+    let removed = 0;
+    for (let i = inventory.length - 1; i >= 0; i--) {
+      if (inventory[i].donor === target && idSet.has(inventory[i].id)) {
+        inventory.splice(i, 1);
+        removed++;
+      }
+    }
+    if (!removed) fail("未找到可清理的未发出库存");
+    logAudit("admin_del_inv", target, "count:" + removed);
+    return ok(`已代为清理 ${removed} 枚未发出库存`);
+  }
+  if (act === "admin_logs") {
+    if (who !== "admin") fail("仅管理员可检索审计日志");
+    const page = Number(b.page || 0);
+    const kind = b.kind || "all";
+    const qStr = String(b.query || "").trim().toLowerCase();
+    const list = auditLogs.filter((l) => {
+      if (kind !== "all" && l.kind !== kind) return false;
+      if (
+        qStr &&
+        ![l.actor, l.actorName, l.target, l.detail, l.kind].some((v) =>
+          String(v || "").toLowerCase().includes(qStr),
+        )
+      )
+        return false;
+      return true;
+    });
+    return {
+      page,
+      hasMore: list.length > (page + 1) * 50,
+      items: list.slice(page * 50, page * 50 + 50),
+    };
+  }
+  if (act === "admin_comments") {
+    if (who !== "admin") fail("仅管理员可检索留言");
+    const page = Number(b.page || 0);
+    const flt = b.filter || "all";
+    const qStr = String(b.query || "").trim().toLowerCase();
+    const list = [...messages]
+      .reverse()
+      .map((v) => ({
+        id: v.id,
+        pool: v.pool,
+        poolTitle: rounds.find((r) => r.id === v.pool)?.title || v.pool,
+        uid: v.by,
+        authorName: v.by,
+        body: v.body,
+        share: !!v.share,
+        pinned: !!v.pinned,
+        hidden: !!v.hidden,
+        at: v.at,
+      }))
+      .filter((c) => {
+        if (flt === "visible" && c.hidden) return false;
+        if (flt === "share" && (c.hidden || !c.share)) return false;
+        if (flt === "hidden" && !c.hidden) return false;
+        if (
+          qStr &&
+          ![c.body, c.poolTitle, c.uid, c.authorName].some((v) =>
+            String(v || "").toLowerCase().includes(qStr),
+          )
+        )
+          return false;
+        return true;
+      });
+    return {
+      page,
+      hasMore: list.length > (page + 1) * 50,
+      items: list.slice(page * 50, page * 50 + 50),
+    };
+  }
+  if (act === "hold" || act === "release" || act === "appeal") {
+    const target = act === "appeal" ? who : String(b.who || "").trim();
+    if (act !== "appeal" && who !== "admin") fail("仅管理员可操作");
+    if (!x || !target) fail("缺少场次或成员");
+    const reason = String(b.reason || "").trim() || "申请核对";
+    const nextStatus = { hold: "held", appeal: "appeal", release: "released" }[
+      act
+    ];
+    let rv = findReview(x.id, target);
+    if (act === "hold") {
+      if (!rv && !x.winners[target]) fail("未找到该成员在本场的中奖记录");
+      if (rv) {
+        rv.status = "held";
+        rv.reason = reason;
+        rv.at = now();
+      } else {
+        reviews.unshift({
+          uid: target,
+          pool: x.id,
+          status: "held",
+          reason,
+          at: now(),
+        });
+      }
+    } else {
+      if (!rv) fail("无待处理复核记录");
+      rv.status = nextStatus;
+      rv.reason = reason;
+      rv.at = now();
+    }
+    logAudit(act, x.id, target + " · " + reason);
+    return ok("已更新复核状态");
   }
   if (act === "suggest") {
     if (!who) fail("请先切换身份");
+    if (bans[who]) fail("账号已被管理员限制参与，如有疑问请联系管理员");
     const cat = ["bug", "feature", "rule", "other"].includes(b.cat)
       ? b.cat
       : "other";
@@ -544,6 +1487,7 @@ export async function simulate(path, b = {}) {
   if (act === "donate") {
     if (!rights().donor && who !== "admin")
       fail("需持有投蛋身份组或管理员权限");
+    if (bans[who]) fail("账号已被管理员限制参与，如有疑问请联系管理员");
     const rCfg = getRules();
     const minutes =
       b.kind === "tea"
@@ -667,6 +1611,7 @@ export async function simulate(path, b = {}) {
     );
   }
   if (act === "join") {
+    if (bans[who]) fail("账号已被管理员限制参与，如有疑问请联系管理员");
     if (clash(x)) fail("本轮长短池互斥");
     if (
       !rights().member ||
@@ -681,6 +1626,7 @@ export async function simulate(path, b = {}) {
       fail("当前无法报名");
     if (x.question && !b.answer) fail("请先回答问题");
     x.tickets[who] ??= Math.random();
+    x.ticketAt[who] ??= now();
     x.answers[who] = b.answer;
     if (
       x.full_action === "draw" &&
@@ -704,6 +1650,9 @@ export async function simulate(path, b = {}) {
     return ok("已取消报名，名额已释放");
   }
   if (act === "claim" && x.winners[who]) {
+    const rv = findReview(x.id, who);
+    if (rv && ["held", "appeal"].includes(rv.status))
+      fail("领取暂缓，可申请复核");
     x.seen[who] = true;
     return { ...unpack(x.winners[who]), msg: "演示码仅在当前页面有效" };
   }
@@ -711,6 +1660,7 @@ export async function simulate(path, b = {}) {
     if (!x.seen[who]) fail("请先领取");
     x.feedbacks[who] = b.value;
   } else if (act === "comment") {
+    if (bans[who]) fail("账号已被管理员限制参与，如有疑问请联系管理员");
     if (
       !x.comments ||
       !b.text.trim() ||
@@ -729,9 +1679,19 @@ export async function simulate(path, b = {}) {
     });
     return ok("感谢已送达");
   } else if (act === "pin") m.pinned = !m.pinned;
-  else if (act === "like" && !m.likes.includes(who)) m.likes.push(who);
-  else if (act === "hide") m.hidden = true;
-  else if (act === "unshare") m.share = false;
+  else if (act === "like") {
+    if (bans[who]) fail("账号已被管理员限制参与，如有疑问请联系管理员");
+    if (!m.likes.includes(who)) m.likes.push(who);
+  } else if (act === "hide") {
+    if (b.restore === true && who === "admin") {
+      m.hidden = false;
+      logAudit("restore_comment", m.pool, m.id);
+      return ok("留言已恢复显示");
+    }
+    m.hidden = true;
+    m.share = false;
+    if (who === "admin") logAudit("hide_comment", m.pool, m.id);
+  } else if (act === "unshare") m.share = who === "admin" && b.share === true;
   else if (act === "del_comment") {
     if (!m) fail("留言不存在");
     const pool = rounds.find((r) => r.id === m.pool);

@@ -1,6 +1,21 @@
 import { nonce, tag, wrap, unwrap } from "./crypto.js";
 import { fail, defaultDiscordAvatar } from "./discord.js";
 import { alert, pool as recommend } from "./policy.js";
+import {
+  getBanInfo,
+  adminData,
+  adminLedger,
+  adminPool,
+  adminEditPool,
+  adminKickTicket,
+  adminUser,
+  adminBanUser,
+  adminUnbanUser,
+  adminClearWin,
+  adminDeleteInventory,
+  adminLogs,
+  adminComments,
+} from "./admin.js";
 const clock = "cast(unixepoch('subsec')*1000 as integer)";
 const due = `select id from pools where status in ('open','scheduled','closed','paused') and json_extract(rules_json,'$.frozen') is null and coalesce(closed_at,draw_at)<${clock} order by coalesce(closed_at,draw_at),id limit 1`;
 const cd =
@@ -177,6 +192,7 @@ export async function join(e, s, id, net, agent, local = false, answer = "") {
  and (?6 or ss.checked+300000>${clock}) and not exists(${due}) and ${eligible("u.uid", clock)}
  and (coalesce(json_extract(p.rules_json,'$.question'),'')='' or length(?7)>0)
  and not exists(select 1 from settings where name='stop' and value='1')
+ and not exists(select 1 from events where id='ban:'||u.uid and kind='ban')
  on conflict(pool,uid) do nothing`,
       id,
       uid,
@@ -224,6 +240,8 @@ export async function join(e, s, id, net, agent, local = false, answer = "") {
       await q("select 1 from tickets where pool=? and uid=?", id, uid).first()
     )
       return { msg: "已经排队，原签号不变" };
+    if (await getBanInfo(e, uid))
+      fail(403, "账号已被管理员限制参与，如有疑问请联系管理员");
     if (
       await q(`select 1 from pools p where id=?1 and ${clash}`, id, uid).first()
     )
@@ -691,137 +709,57 @@ export async function business(e, s, p, b, local, r) {
     observe = !!p.admin;
   const cfg = await loadSettings(e);
   const cooldown = cfg.cooldown;
-  if (["list", "join", "leave", "claim"].includes(action))
+  if (["list", "join", "leave", "claim", "admin_pool", "admin_ledger", "admin_user"].includes(action))
     await settleAll(e).catch((err) => {
       if (action === "join") throw err;
     });
   if (action === "admin_data") {
     requireOk(observe, "需要管理或观察权限");
-    const search = txt(b.query, 40).toLowerCase();
-    const nowMs = Date.now();
-    const [overview, usersRes, logsRes, commentsRes, noticesRes, suggestionsRes] =
-      await e.DB.batch([
-        e.DB.prepare(
-          `select
-            (select count(distinct uid) from sessions where until>?1 and idle>?1) onlineSessions,
-            (select count(*) from users) totalUsers,
-            (select count(*) from pools where status in ('open','scheduled','paused') and json_extract(rules_json,'$.frozen') is null) openPools,
-            (select count(*) from notices where sent=0) unreadNotices,
-            (select count(*) from events where kind='suggest' and target='open') openSuggestions`,
-        ).bind(nowMs),
-        e.DB.prepare(
-          `select u.uid, u.active, u.created_at,
-            ev.detail identity,
-            (select count(*) from wins w where w.uid=u.uid) winsTotal,
-            (select count(*) from wins w where w.uid=u.uid and w.at>=((?1+28800000)/86400000)*86400000-28800000) winsToday,
-            (select count(*) from vault v where v.donor=u.uid) donatedKeys,
-            exists(select 1 from sessions ss where ss.uid=u.uid and ss.until>?1 and ss.idle>?1) online
-           from users u
-           left join events ev on ev.id='identity:'||u.uid
-           order by online desc, donatedKeys desc, u.created_at desc
-           limit 120`,
-        ).bind(nowMs),
-        e.DB.prepare(
-          `select e.id, e.actor, e.kind, e.target, e.detail, e.at, ev.detail actorIdentity
-           from events e
-           left join events ev on ev.id='identity:'||e.actor
-           where e.kind not in ('identity','answer','suggest')
-           order by e.at desc limit 50`,
-        ),
-        e.DB.prepare(
-          `select c.id, c.pool, c.uid, c.body, c.share, c.pinned, c.at,
-            p.title poolTitle, ev.detail authorIdentity
-           from comments c
-           join pools p on p.id=c.pool
-           left join events ev on ev.id='identity:'||c.uid
-           where c.hidden=0
-           order by c.at desc limit 30`,
-        ),
-        e.DB.prepare(
-          `select id, kind, retry, sent from notices order by sent asc, retry desc limit 20`,
-        ),
-        e.DB.prepare(
-          `select e.id, e.actor, e.target status, e.detail, e.at, ev.detail actorIdentity
-           from events e
-           left join events ev on ev.id='identity:'||e.actor
-           where e.kind='suggest'
-           order by (e.target='open') desc, e.at desc limit 50`,
-        ),
-      ]);
-    const parseId = (raw) => {
-      try {
-        return raw ? JSON.parse(raw) : {};
-      } catch {
-        return {};
-      }
-    };
-    const users = usersRes.results
-      .map((u) => {
-        const idObj = parseId(u.identity);
-        return {
-          uid: u.uid,
-          name: idObj.name || u.uid,
-          avatar: idObj.avatar || defaultDiscordAvatar(u.uid),
-          online: !!u.online,
-          winsTotal: u.winsTotal || 0,
-          winsToday: u.winsToday || 0,
-          donatedKeys: u.donatedKeys || 0,
-          createdAt: u.created_at,
-        };
-      })
-      .filter(
-        (u) =>
-          !search ||
-          u.uid.toLowerCase().includes(search) ||
-          u.name.toLowerCase().includes(search),
-      );
-    const logs = logsRes.results.map((l) => {
-      const idObj = parseId(l.actorIdentity);
-      return {
-        id: l.id,
-        actor: l.actor,
-        actorName: idObj.name || l.actor,
-        kind: l.kind,
-        target: l.target,
-        detail: l.detail,
-        at: l.at,
-      };
-    });
-    const recentComments = commentsRes.results.map((c) => {
-      const idObj = parseId(c.authorIdentity);
-      return {
-        id: c.id,
-        pool: c.pool,
-        poolTitle: c.poolTitle,
-        uid: c.uid,
-        authorName: idObj.name || c.uid,
-        body: c.body,
-        share: !!c.share,
-        pinned: !!c.pinned,
-        at: c.at,
-      };
-    });
-    const suggestions = suggestionsRes.results.map((item) => {
-      const idObj = parseId(item.actorIdentity);
-      const payload = parseId(item.detail);
-      return {
-        id: item.id,
-        uid: item.actor,
-        authorName: idObj.name || item.actor,
-        status: item.status === "done" ? "done" : "open",
-        cat: payload.cat || "other",
-        body: payload.body || "",
-        at: item.at,
-      };
-    });
-    return {
-      overview: overview.results[0] || {},
-      users,
-      logs,
-      recentComments,
-      suggestions,
-      notices: noticesRes.results,
-    };
+    return adminData(e, b);
+  }
+  if (action === "admin_ledger") {
+    requireOk(p.admin, "仅管理员可查看发放台账");
+    return adminLedger(e, b);
+  }
+  if (action === "admin_pool") {
+    requireOk(p.admin, "仅管理员可查看场次详情");
+    return adminPool(e, id);
+  }
+  if (action === "admin_edit_pool") {
+    requireOk(p.admin, "仅管理员可编辑场次");
+    return adminEditPool(e, uid, b);
+  }
+  if (action === "kick_ticket") {
+    requireOk(p.admin, "仅管理员可踢出报名队列");
+    return adminKickTicket(e, uid, b);
+  }
+  if (action === "admin_user") {
+    requireOk(p.admin, "仅管理员可查看成员画像");
+    return adminUser(e, cfg, b);
+  }
+  if (action === "ban_user") {
+    requireOk(p.admin, "仅管理员可拉黑成员");
+    return adminBanUser(e, uid, b);
+  }
+  if (action === "unban_user") {
+    requireOk(p.admin, "仅管理员可解除拉黑");
+    return adminUnbanUser(e, uid, b);
+  }
+  if (action === "clear_win") {
+    requireOk(p.admin, "仅管理员可撤销冷却计数");
+    return adminClearWin(e, uid, cfg, b);
+  }
+  if (action === "admin_del_inv") {
+    requireOk(p.admin, "仅管理员可代清库存");
+    return adminDeleteInventory(e, uid, b);
+  }
+  if (action === "admin_logs") {
+    requireOk(p.admin, "仅管理员可检索审计日志");
+    return adminLogs(e, b);
+  }
+  if (action === "admin_comments") {
+    requireOk(p.admin, "仅管理员可检索留言");
+    return adminComments(e, b);
   }
   if (action === "settle_now") {
     requireOk(staff, "需要管理权限");
@@ -877,6 +815,7 @@ export async function business(e, s, p, b, local, r) {
       `select id,title,status,opens_at,draw_at,closed_at,key_count,max_participants,current_count,full_action,rules_json,(donor=?1 or exists(select 1 from json_each(p.rules_json,'$.roster') where value->>'$.uid'=?1)) own,
  ${clash.replaceAll("?2", "?1")} conflict,
  case when ?2 then donor end author,
+ case when ?2 then (select detail from events where id='identity:'||p.donor) end authorIdentity,
  exists(select 1 from tickets where pool=p.id and uid=?1) joined,
  (select id from vault where pool=p.id and winner=?1) prize,
  (select first_view is not null from vault where pool=p.id and winner=?1) claimed,
@@ -946,13 +885,26 @@ export async function business(e, s, p, b, local, r) {
       `select max(at) last,sum(at>=( (${clock}+28800000)/86400000)*86400000-28800000) today from wins where uid=?`,
       uid,
     ).first();
+    const banInfo = await getBanInfo(e, uid);
     return {
-      rows: results.map(({ rules_json, ...x }) => ({
-        ...x,
-        ...JSON.parse(rules_json),
-        roster: undefined,
-      })),
+      rows: results.map(({ rules_json, authorIdentity, ...x }) => {
+        const parsed = JSON.parse(rules_json);
+        let authorName = x.author || undefined;
+        if (staff && authorIdentity) {
+          try {
+            authorName = JSON.parse(authorIdentity).name || x.author;
+          } catch {}
+        }
+        return {
+          ...x,
+          ...(staff ? { authorName } : {}),
+          ...parsed,
+          roster: staff ? parsed.roster : undefined,
+        };
+      }),
       staff: !!staff,
+      banned: !!banInfo,
+      banReason: banInfo?.reason || "",
       stats,
       reviews,
       inventory: p.claimOnly ? [] : inventory,
@@ -975,6 +927,8 @@ export async function business(e, s, p, b, local, r) {
   }
   if (action === "suggest") {
     requireOk(p.member || p.donor || p.admin, "请先取得社区身份");
+    if (await getBanInfo(e, uid))
+      fail(403, "账号已被管理员限制参与，如有疑问请联系管理员");
     const cat = ["bug", "feature", "rule", "other"].includes(b.cat)
       ? b.cat
       : "other";
@@ -1032,7 +986,8 @@ export async function business(e, s, p, b, local, r) {
   }
   if (action === "answers") {
     requireOk(
-      await q("select 1 from pools where id=? and donor=?", id, uid).first(),
+      p.admin ||
+        (await q("select 1 from pools where id=? and donor=?", id, uid).first()),
     );
     const replies = (
       await q(
@@ -1147,6 +1102,8 @@ export async function business(e, s, p, b, local, r) {
     )
       fail(400, "验收只接受 TEST- 开头的测试码");
     requireOk(p.donor || p.admin, "需持有投蛋身份组或管理员权限");
+    if (await getBanInfo(e, uid))
+      fail(403, "账号已被管理员限制参与，如有疑问请联系管理员");
     if (
       b.reuse &&
       (!Array.isArray(b.reuse) || b.reuse.some((x) => typeof x !== "string"))
@@ -1234,21 +1191,42 @@ export async function business(e, s, p, b, local, r) {
       action
     ];
     const reason = txt(b.reason) || "申请核对";
-    await commit(
-      e,
-      [
-        q(
-          `update reviews set status=?,reason=?,at=${clock} where pool=? and uid=? and ${action === "appeal" ? "status='held'" : action === "hold" ? "status='watch'" : "status in ('held','appeal','watch')"}`,
-          status,
-          reason,
-          id,
-          who,
-        ),
-        q(guard("changes()=1")),
-        audit(q, uid, action, id, reason),
-      ],
-      "复核状态已变化，请刷新核对",
-    );
+    if (action === "hold") {
+      await commit(
+        e,
+        [
+          q(
+            `insert into reviews(uid,pool,status,reason,at)
+             select ?2,?1,'held',?3,${clock}
+             where exists(select 1 from reviews where pool=?1 and uid=?2 and status='watch')
+                or exists(select 1 from vault where pool=?1 and winner=?2)
+             on conflict(uid,pool) do update set status='held',reason=excluded.reason,at=excluded.at`,
+            id,
+            who,
+            reason,
+          ),
+          q(guard("changes()=1")),
+          audit(q, uid, action, id, who + " · " + reason),
+        ],
+        "未找到该成员在本场的中奖或待核实记录",
+      );
+    } else {
+      await commit(
+        e,
+        [
+          q(
+            `update reviews set status=?,reason=?,at=${clock} where pool=? and uid=? and ${action === "appeal" ? "status='held'" : "status in ('held','appeal','watch')"}`,
+            status,
+            reason,
+            id,
+            who,
+          ),
+          q(guard("changes()=1")),
+          audit(q, uid, action, id, reason),
+        ],
+        "复核状态已变化，请刷新核对",
+      );
+    }
   } else {
     const a = await q("select * from pools where id=?", id).first();
     requireOk(a);

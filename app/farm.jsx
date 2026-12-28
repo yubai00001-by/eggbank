@@ -466,6 +466,15 @@ nav,.list-head,details,input,textarea,select{scroll-margin-top:68px}
 .inline-bar input{flex:1;min-width:180px;margin:0}
 .inline-bar button{margin:0;flex-shrink:0}
 .rule-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:4px 14px;margin-top:8px}
+.admin-modal{width:min(100%,780px);max-height:90dvh}
+.modal-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-bottom:10px;margin-bottom:10px;border-bottom:1.5px dashed #bfc4a8}
+.tag-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.tag-row code{display:inline-block;padding:2px 7px;margin:0;font-size:13px}
+.link-btn{display:inline-flex;align-items:center;gap:5px;margin:0;min-height:26px;padding:2px 8px;font-size:13px;font-weight:700;background:#e8f3df;color:#174738;border:1.4px solid #2b6654;border-radius:7px;box-shadow:none;line-height:1.3}
+.link-btn:hover{background:#d7ebd0;filter:none}
+.inline-panel{margin-top:10px;padding:10px 12px;border-radius:9px;background:#f5edd0;border:1.5px dashed #a33627}
+.stat-box.clickable{cursor:pointer}
+.stat-box.clickable:hover{filter:brightness(.97)}
 .thanks-card{background:#fff1bf;text-align:center;border:3px solid #264f40;padding:10px 14px;box-shadow:3px 4px #264f40;margin:12px 0;overflow-wrap:anywhere}
 .thanks-title{margin:0;font-size:18px;font-weight:800;color:#1b3a33;cursor:pointer}
 .thanks-names{font-size:16px;font-weight:800;color:#864220;margin-top:8px;line-height:1.7}
@@ -536,6 +545,11 @@ html[data-theme="dark"] .stat-box span{color:#9ab3a6}
 html[data-theme="dark"] .stat-box.warn{background:#3d1e1b;border-color:#b84435}
 html[data-theme="dark"] .stat-box.warn b{color:#ff9c90}
 html[data-theme="dark"] .admin-item{background:#222e2a;border-color:#3b524a}
+html[data-theme="dark"] .modal-head{border-bottom-color:#3b524a}
+html[data-theme="dark"] .link-btn{background:#1b352c;color:#93e5c5;border-color:#3d7a65;box-shadow:none}
+html[data-theme="dark"] .link-btn:hover{background:#23463a;filter:none}
+html[data-theme="dark"] .inline-panel{background:#2c1d1b;border-color:#b84435}
+html[data-theme="dark"] .stat-box.clickable:hover{filter:brightness(1.08)}
 html[data-theme="dark"] .modal-backdrop,html[data-theme="dark"] .cf-overlay{background:#060c0ab8}
 html[data-theme="dark"] .modal-box,html[data-theme="dark"] .cf-card{background:#1c2724;border-color:#446258;box-shadow:4px 5px #070b0a}
 html[data-theme="dark"] .floating-toast{border-color:#446258;box-shadow:3px 4px #070b0a;background:#1e3830;color:#fff}

@@ -160,6 +160,29 @@ test("OAuth denial, no records, one-use state, split roles, production mock off"
   );
   const adminSess = await q("SELECT idle, until FROM sessions WHERE uid='admin' ORDER BY until DESC LIMIT 1").first();
   assert.ok(adminSess.idle < adminSess.until);
+  // HTTP-layer routing check for new super-admin actions (15-char name, privileged check, non-admin 403)
+  const adminC = cookie(await login("admin", ["active"]));
+  const memC = cookie(await login("member", ["active"]));
+  assert.equal(
+    (await api(req("round", adminC, { action: "admin_ledger" }), e)).status,
+    200,
+  );
+  assert.equal(
+    (await api(req("round", adminC, { action: "admin_logs" }), e)).status,
+    200,
+  );
+  assert.equal(
+    (await api(req("round", adminC, { action: "admin_edit_pool", id: "missing" }), e)).status,
+    404,
+  );
+  assert.equal(
+    (await api(req("round", memC, { action: "admin_ledger" }), e)).status,
+    403,
+  );
+  assert.equal(
+    (await api(req("round", memC, { action: "ban_user", who: "donor" }), e)).status,
+    403,
+  );
 });
 test("role expiry and logout", async () => {
   const c = cookie(await login("lost", ["active"]));

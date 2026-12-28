@@ -125,7 +125,17 @@ export async function interact(e, s, p, b) {
   const { action, id } = b,
     uid = s.uid,
     mid = b.mid || "";
-  if (p.claimOnly || !(p.member || p.donor)) fail(403, "请先取得社区身份");
+  if (p.claimOnly || !(p.member || p.donor || p.admin))
+    fail(403, "请先取得社区身份");
+  if (["comment", "like"].includes(action)) {
+    if (
+      await q(
+        "select 1 from events where id='ban:'||? and kind='ban'",
+        uid,
+      ).first()
+    )
+      fail(403, "账号已被管理员限制参与，如有疑问请联系管理员");
+  }
   let result;
   if (action === "comment") {
     const text = String(b.text || "")
@@ -151,18 +161,23 @@ export async function interact(e, s, p, b) {
       uid,
     ).run();
   } else if (action === "unshare") {
+    const nextShare = p.admin && b.share === true ? 1 : 0;
     result = await q(
-      "update comments set share=0 where id=? and uid=?",
+      "update comments set share=? where id=? and hidden=0 and (uid=? or ?=1)",
+      nextShare,
       mid,
       uid,
+      +!!p.admin,
     ).run();
   } else if (action === "privacy") {
     result = await q(
-      "update pools set rules_json=json_set(rules_json,'$.comments',?,'$.screen',?,'$.honor',case when json_extract(rules_json,'$.named')=1 then ? else 0 end) where donor=? and id=? and duration_preset<>'slow'",
+      "update pools set rules_json=json_set(rules_json,'$.comments',?,'$.screen',?,'$.honor',case when json_extract(rules_json,'$.named')=1 or ?=1 then ? else 0 end) where (donor=? or ?=1) and id=? and duration_preset<>'slow'",
       +!!b.comments,
       +(!!b.comments && !!b.screen),
+      +!!p.admin,
       +!!b.honor,
       uid,
+      +!!p.admin,
       id,
     ).run();
   } else if (action === "del_comment") {
@@ -174,18 +189,66 @@ export async function interact(e, s, p, b) {
       +!!p.admin,
     ).first();
     if (!canDel) fail(403, "没有删除这条留言的权限");
-    await e.DB.batch([
+    const ops = [
       q("delete from likes where comment=?", mid),
       q("delete from comments where id=?", mid),
-    ]);
+    ];
+    if (p.admin) {
+      ops.push(
+        q(
+          "insert into events values(?,?,'del_comment',?,?,?)",
+          nonce(),
+          uid,
+          id || "",
+          mid,
+          Date.now(),
+        ),
+      );
+    }
+    await e.DB.batch(ops);
     return { msg: "留言已删除" };
-  } else if (["pin", "hide"].includes(action)) {
+  } else if (action === "pin") {
     result = await q(
-      `update comments set ${action === "pin" ? "pinned=1-pinned" : "hidden=1,share=0"} where id=? and hidden=0 and pool in(select id from pools where donor=? or ?=1)`,
+      "update comments set pinned=1-pinned where id=? and hidden=0 and pool in(select id from pools where donor=? or ?=1)",
       mid,
       uid,
-      +(p.admin && action === "hide"),
+      +!!p.admin,
     ).run();
+  } else if (action === "hide") {
+    if (b.restore === true) {
+      if (!p.admin) fail(403, "仅管理员可恢复已隐藏留言");
+      result = await q(
+        "update comments set hidden=0 where id=? and hidden=1",
+        mid,
+      ).run();
+      if (result.meta.changes) {
+        await q(
+          "insert into events values(?,?,'restore_comment',?,?,?)",
+          nonce(),
+          uid,
+          id || "",
+          mid,
+          Date.now(),
+        ).run();
+      }
+    } else {
+      result = await q(
+        "update comments set hidden=1,share=0 where id=? and hidden=0 and pool in(select id from pools where donor=? or ?=1)",
+        mid,
+        uid,
+        +!!p.admin,
+      ).run();
+      if (result.meta.changes && p.admin) {
+        await q(
+          "insert into events values(?,?,'hide_comment',?,?,?)",
+          nonce(),
+          uid,
+          id || "",
+          mid,
+          Date.now(),
+        ).run();
+      }
+    }
   } else if (action === "brand" && p.admin) {
     await e.DB.batch(
       [
@@ -209,5 +272,12 @@ export async function interact(e, s, p, b) {
         ? "每人每场最多留 3 条感谢，请检查留言区是否开放。"
         : "操作未生效，请刷新核对权限",
     );
-  return { msg: action === "comment" ? "感谢已送达" : "已更新" };
+  return {
+    msg:
+      action === "comment"
+        ? "感谢已送达"
+        : action === "hide" && b.restore === true
+          ? "留言已恢复显示"
+          : "已更新",
+  };
 }

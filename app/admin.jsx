@@ -1,20 +1,28 @@
 "use client";
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 
 const EVENT_LABELS = {
   approve: "手动放出",
   withdraw: "撤回场次",
   delete: "删除场次",
   delete_inventory: "清理库存",
+  admin_del_inv: "代清库存",
   del_comment: "删除留言",
+  hide_comment: "隐藏留言",
+  restore_comment: "恢复留言",
   freeze: "异常冻结",
   restore: "解除冻结",
   void: "作废回池",
   pause: "暂停报名",
   resume: "恢复报名",
   note: "修改说明",
+  edit_pool: "编辑场次",
+  kick_ticket: "踢出队列",
   draw_now: "提前开奖",
   kick: "强制下线",
+  ban_user: "站内拉黑",
+  unban_user: "解除拉黑",
+  clear_win: "撤销冷却",
   setting: "站点设置",
   rules: "玩法规则",
   hold: "暂缓领取",
@@ -38,13 +46,73 @@ const NOTICE_LABELS = {
   day: "冻结已满 24 小时",
 };
 
+const REVIEW_LABELS = {
+  watch: "待核实",
+  held: "已暂缓",
+  appeal: "复核中",
+  released: "已放行",
+};
+
 function fmtShort(t) {
+  if (!t) return "-";
   return new Date(t).toLocaleString("zh-CN", {
     month: "numeric",
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+function downloadCsv(filename, headers, rows) {
+  const esc = (v) => {
+    const s = String(v ?? "");
+    const safe = /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
+    return `"${safe.replace(/"/g, '""')}"`;
+  };
+  const content =
+    "\uFEFF" +
+    [headers, ...rows].map((row) => row.map(esc).join(",")).join("\r\n");
+  const blob = new Blob([content], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function AvatarImg({ src, uid, size = 24 }) {
+  if (!src) return null;
+  return (
+    <img
+      src={src}
+      width={size}
+      height={size}
+      alt=""
+      referrerPolicy="no-referrer"
+      style={{ borderRadius: "50%", flexShrink: 0 }}
+      onError={(ev) => {
+        const img = ev.currentTarget;
+        if (img.dataset.fb) {
+          img.style.display = "none";
+          return;
+        }
+        img.dataset.fb = "1";
+        if (uid && /^\d+$/.test(String(uid))) {
+          try {
+            img.src =
+              "https://cdn.discordapp.com/embed/avatars/" +
+              Number((BigInt(uid) >> 22n) % 6n) +
+              ".png";
+            return;
+          } catch {}
+        }
+        img.style.display = "none";
+      }}
+    />
+  );
 }
 
 export function AdminOverview({
@@ -55,6 +123,8 @@ export function AdminOverview({
   onRefresh,
   run,
   askConfirm,
+  onJumpLedger,
+  onJumpMembers,
 }) {
   const ov = adminData?.overview || {};
   const notices = adminData?.notices || [];
@@ -98,6 +168,30 @@ export function AdminOverview({
         <div className="stat-box">
           <b>{ov.openPools ?? "-"}</b>
           <span>进行中场次</span>
+        </div>
+        <div
+          className={
+            "stat-box clickable" + (ov.invalidKeys ? " warn" : "")
+          }
+          title="点击跳转发放台账查看反馈失效的 Key"
+          onClick={() => onJumpLedger?.("invalid")}
+        >
+          <b>{ov.invalidKeys ?? 0}</b>
+          <span>失效反馈 →</span>
+        </div>
+        <div
+          className={
+            "stat-box clickable" + (ov.bannedUsers ? " warn" : "")
+          }
+          title="点击查看已拉黑成员"
+          onClick={() => onJumpMembers?.("banned")}
+        >
+          <b>{ov.bannedUsers ?? 0}</b>
+          <span>已拉黑 →</span>
+        </div>
+        <div className={"stat-box" + (ov.clustersCount ? " warn" : "")}>
+          <b>{ov.clustersCount ?? 0}</b>
+          <span>同网多号组</span>
         </div>
         <div className={"stat-box" + (ov.unreadNotices ? " warn" : "")}>
           <b>{ov.unreadNotices ?? 0}</b>
@@ -156,12 +250,457 @@ export function AdminOverview({
   );
 }
 
+export function AdminClusters({ clusters = [], onOpenUser, onOpenPool }) {
+  return (
+    <article>
+      <h2>同网多号聚类（近 7 天报名信号）· {clusters.length} 组</h2>
+      <p className="muted">
+        自动聚合同一天同一 IP 哈希下出现 ≥2 个账号的报名记录；不存储原始 IP，点击人名或场次可直接穿透核查。
+      </p>
+      {!clusters.length ? (
+        <p className="muted">近 7 天暂无多账号同网报名记录。</p>
+      ) : (
+        <div className="admin-list">
+          {clusters.map((c, idx) => (
+            <div key={c.netTag + "-" + idx} className="admin-item">
+              <div className="row">
+                <div className="tag-row">
+                  <span className="chip badge-wait">网段 {c.netTag}</span>
+                  <span
+                    className={
+                      "chip " + (c.sameDevice ? "badge-err" : "badge-done")
+                    }
+                  >
+                    {c.sameDevice ? "同设备特征" : "同网不同设备"}
+                  </span>
+                  <small>
+                    {c.usersCount} 账号 · 涉及 {c.poolsCount} 场
+                  </small>
+                </div>
+                <small>最近：{fmtShort(c.lastAt)}</small>
+              </div>
+              <div className="tag-row" style={{ marginTop: 6 }}>
+                <small>账号：</small>
+                {c.members.map((m) => (
+                  <button
+                    key={m.uid}
+                    type="button"
+                    className="link-btn"
+                    onClick={() => onOpenUser?.(m.uid)}
+                  >
+                    <AvatarImg src={m.avatar} uid={m.uid} size={16} />
+                    {m.name}
+                    {m.winsTotal > 0 ? ` (中${m.winsTotal})` : ""}
+                    {m.banned ? " [封]" : ""}
+                  </button>
+                ))}
+              </div>
+              {c.pools?.length > 0 && (
+                <div className="tag-row" style={{ marginTop: 6 }}>
+                  <small>涉及场次：</small>
+                  {c.pools.map((pl) => (
+                    <button
+                      key={pl.id}
+                      type="button"
+                      className="link-btn"
+                      onClick={() => onOpenPool?.(pl.id)}
+                    >
+                      {pl.title}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </article>
+  );
+}
+
+export function AdminLedger({
+  initialStatus = "all",
+  refreshTick = 0,
+  fetchRound,
+  run,
+  pendingKey,
+  askInput,
+  onOpenUser,
+  onOpenPool,
+  onMutated,
+}) {
+  const [query, setQuery] = useState("");
+  const [appliedQuery, setAppliedQuery] = useState("");
+  const [side, setSide] = useState("all");
+  const [status, setStatus] = useState(initialStatus);
+  const [page, setPage] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
+  const [res, setRes] = useState({ total: 0, page: 0, hasMore: false, items: [] });
+
+  useEffect(() => {
+    setStatus(initialStatus || "all");
+    setPage(0);
+  }, [initialStatus]);
+
+  const load = useCallback(
+    async (p = page, q = appliedQuery, sd = side, st = status) => {
+      setLoading(true);
+      setErr("");
+      try {
+        const data = await fetchRound("admin_ledger", {
+          page: p,
+          query: q,
+          side: sd,
+          status: st,
+        });
+        setRes(data || { total: 0, page: p, hasMore: false, items: [] });
+      } catch (e) {
+        setErr(e?.message || "加载发放台账失败");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [fetchRound, page, appliedQuery, side, status],
+  );
+
+  useEffect(() => {
+    load(page, appliedQuery, side, status);
+  }, [load, page, appliedQuery, side, status, refreshTick]);
+
+  const exportCsv = () => {
+    const rows = (res.items || []).map((x) => [
+      x.pool || "个人库存",
+      x.poolTitle || "未分配库存",
+      x.slot ?? "",
+      x.masked,
+      x.models,
+      x.baseUrl,
+      x.donorName,
+      x.donor,
+      x.winnerName || "",
+      x.winner || "",
+      x.firstView ? fmtShort(x.firstView) : x.winner ? "未领取" : x.pool ? "待抽" : "退回库存",
+      x.feedback === "ok" ? "可用" : x.feedback === "invalid" ? "失效" : "",
+      x.review ? REVIEW_LABELS[x.review] || x.review : "",
+    ]);
+    downloadCsv(
+      `全站发放台账_第${page + 1}页.csv`,
+      [
+        "场次ID",
+        "场次标题",
+        "槽位",
+        "脱敏Key",
+        "模型",
+        "接口地址",
+        "投蛋人",
+        "投蛋UID",
+        "中奖人",
+        "中奖UID",
+        "状态",
+        "反馈",
+        "风控",
+      ],
+      rows,
+    );
+  };
+
+  return (
+    <article>
+      <div className="row">
+        <h2>全站发放与流向台账 · 共 {res.total} 条</h2>
+        <div className="tag-row">
+          <button
+            type="button"
+            className="lite"
+            disabled={loading}
+            onClick={() => load(page, appliedQuery, side, status)}
+          >
+            {loading ? "加载中…" : "刷新"}
+          </button>
+          <button
+            type="button"
+            className="lite"
+            disabled={!res.items?.length}
+            onClick={exportCsv}
+          >
+            导出本页 CSV
+          </button>
+        </div>
+      </div>
+      <p className="muted">
+        一屏追查「谁投的蛋 → 进了哪场 → 被谁领走 → 好不好用」，点击任意人名或场次直接穿透详情（仅显示脱敏摘要）。
+      </p>
+
+      <form
+        className="inline-bar"
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          setPage(0);
+          setAppliedQuery(query.trim());
+        }}
+      >
+        <input
+          placeholder="搜昵称 / UID / 场次标题 / 场次 ID…"
+          value={query}
+          onChange={(ev) => setQuery(ev.target.value)}
+        />
+        <select
+          style={{ width: "auto", margin: 0, minHeight: 40 }}
+          value={side}
+          onChange={(ev) => {
+            setSide(ev.target.value);
+            setPage(0);
+          }}
+        >
+          <option value="all">全部视角（投蛋+中奖）</option>
+          <option value="winner">仅看中奖人（拿了谁的）</option>
+          <option value="donor">仅看投蛋人（发给了谁）</option>
+        </select>
+        <button type="submit" className="on" disabled={loading}>
+          查询
+        </button>
+        {(appliedQuery || status !== "all" || side !== "all") && (
+          <button
+            type="button"
+            className="lite"
+            onClick={() => {
+              setQuery("");
+              setAppliedQuery("");
+              setSide("all");
+              setStatus("all");
+              setPage(0);
+            }}
+          >
+            重置
+          </button>
+        )}
+      </form>
+
+      <div className="filters">
+        {[
+          ["all", "全部"],
+          ["unclaimed", "已中未领"],
+          ["claimed", "已领取"],
+          ["invalid", "反馈失效"],
+          ["held", "风控暂缓/核查"],
+          ["queued", "池中待抽"],
+          ["returned", "退回库存"],
+        ].map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            className={status === k ? "on" : "lite"}
+            onClick={() => {
+              setStatus(k);
+              setPage(0);
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {err && <p className="err-text">{err}</p>}
+      {!res.items?.length ? (
+        <p className="muted" style={{ marginTop: 10 }}>
+          {loading ? "正在加载台账…" : "当前筛选条件下没有记录。"}
+        </p>
+      ) : (
+        <div className="admin-list">
+          {res.items.map((x) => (
+            <div key={x.id} className="admin-item">
+              <div className="row">
+                <div className="tag-row">
+                  {x.pool ? (
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => onOpenPool?.(x.pool)}
+                    >
+                      🎯 {x.poolTitle || x.pool}
+                      {x.slot ? ` #${x.slot}` : ""}
+                    </button>
+                  ) : (
+                    <span className="chip badge-done">个人未发库存</span>
+                  )}
+                  <code>{x.masked}</code>
+                  {x.models && <span className="chip badge-done">{x.models}</span>}
+                </div>
+                <div className="tag-row">
+                  {x.winner ? (
+                    <span
+                      className={
+                        "chip " + (x.firstView ? "badge-open" : "badge-wait")
+                      }
+                    >
+                      {x.firstView ? "已领取" : "已中未领"}
+                    </span>
+                  ) : x.pool ? (
+                    <span className="chip badge-done">池中待抽</span>
+                  ) : (
+                    <span className="chip badge-done">退回库存</span>
+                  )}
+                  {x.feedback && (
+                    <span
+                      className={
+                        "chip " +
+                        (x.feedback === "ok" ? "badge-open" : "badge-err")
+                      }
+                    >
+                      {x.feedback === "ok" ? "可用" : "失效"}
+                    </span>
+                  )}
+                  {x.review && (
+                    <span className="chip badge-err">
+                      {REVIEW_LABELS[x.review] || x.review}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="tag-row" style={{ marginTop: 6 }}>
+                <small>出蛋：</small>
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => onOpenUser?.(x.donor)}
+                >
+                  <AvatarImg src={x.donorAvatar} uid={x.donor} size={16} />
+                  {x.donorName}
+                </button>
+                {x.winner && (
+                  <>
+                    <small>→ 拿到：</small>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => onOpenUser?.(x.winner)}
+                    >
+                      <AvatarImg src={x.winnerAvatar} uid={x.winner} size={16} />
+                      {x.winnerName} ({x.winner})
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <small style={{ display: "block", marginTop: 4 }}>
+                {x.baseUrl ? `接口：${x.baseUrl} · ` : ""}
+                {x.closedAt ? `开奖：${fmtShort(x.closedAt)}` : ""}
+                {x.firstView ? ` · 领取：${fmtShort(x.firstView)}` : ""}
+              </small>
+
+              {x.winner && x.pool && (
+                <div className="filters" style={{ marginTop: 6, marginBottom: 0 }}>
+                  {x.review !== "held" && (
+                    <button
+                      type="button"
+                      className="danger"
+                      style={{ minHeight: 28, padding: "2px 8px", fontSize: 12 }}
+                      disabled={pendingKey === "hold:" + x.pool + x.winner}
+                      onClick={() =>
+                        askInput({
+                          title: `暂缓 ${x.winnerName} 领取此 Key？`,
+                          placeholder: "请输入暂缓理由",
+                          required: true,
+                          confirmLabel: "确认暂缓",
+                          danger: true,
+                          onConfirm: async (reason) => {
+                            const ok = await run(
+                              "hold",
+                              { id: x.pool, who: x.winner, reason },
+                              "hold:" + x.pool + x.winner,
+                            );
+                            if (ok) {
+                              load(page, appliedQuery, side, status);
+                              onMutated?.();
+                            }
+                          },
+                        })
+                      }
+                    >
+                      暂缓领取
+                    </button>
+                  )}
+                  {["held", "appeal", "watch"].includes(x.review) && (
+                    <button
+                      type="button"
+                      className="on"
+                      style={{ minHeight: 28, padding: "2px 8px", fontSize: 12 }}
+                      disabled={pendingKey === "rel:" + x.pool + x.winner}
+                      onClick={async () => {
+                        const ok = await run(
+                          "release",
+                          { id: x.pool, who: x.winner, reason: "台账放行" },
+                          "rel:" + x.pool + x.winner,
+                        );
+                        if (ok) {
+                          load(page, appliedQuery, side, status);
+                          onMutated?.();
+                        }
+                      }}
+                    >
+                      放行
+                    </button>
+                  )}
+                  {x.winActive && (
+                    <button
+                      type="button"
+                      className="lite"
+                      style={{ minHeight: 28, padding: "2px 8px", fontSize: 12 }}
+                      disabled={pendingKey === "cw:" + x.pool + x.winner}
+                      onClick={async () => {
+                        const ok = await run(
+                          "clear_win",
+                          { scope: "one", id: x.pool, who: x.winner, reason: "台账撤销冷却" },
+                          "cw:" + x.pool + x.winner,
+                        );
+                        if (ok) {
+                          load(page, appliedQuery, side, status);
+                          onMutated?.();
+                        }
+                      }}
+                    >
+                      撤销冷却
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="row" style={{ marginTop: 12 }}>
+        <button
+          type="button"
+          className="lite"
+          disabled={loading || page === 0}
+          onClick={() => setPage((p) => Math.max(0, p - 1))}
+        >
+          上一页
+        </button>
+        <small>第 {page + 1} 页（每页最多 50 条）</small>
+        <button
+          type="button"
+          className="lite"
+          disabled={loading || !res.hasMore}
+          onClick={() => setPage((p) => p + 1)}
+        >
+          下一页
+        </button>
+      </div>
+    </article>
+  );
+}
+
 export function AdminSuggestions({
   suggestions = [],
   pendingKey,
   run,
   askConfirm,
   onChanged,
+  onOpenUser,
 }) {
   const [filter, setFilter] = useState("open");
   const openCount = suggestions.filter((s) => s.status !== "done").length;
@@ -205,9 +744,16 @@ export function AdminSuggestions({
             return (
               <div key={s.id} className="admin-item">
                 <div className="row">
-                  <small>
-                    <b>{s.authorName}</b>（UID: {s.uid}）· {fmtShort(s.at)}
-                  </small>
+                  <div className="tag-row">
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => onOpenUser?.(s.uid)}
+                    >
+                      {s.authorName} ({s.uid})
+                    </button>
+                    <small>· {fmtShort(s.at)}</small>
+                  </div>
                   <div>
                     <span className="chip badge-wait">
                       {SUGGEST_CAT_LABELS[s.cat] || "其他"}
@@ -284,57 +830,269 @@ export function AdminSuggestions({
 }
 
 export function AdminComments({
-  comments = [],
+  comments: initialComments = [],
+  refreshTick = 0,
+  fetchRound,
   pendingKey,
   run,
   askConfirm,
   onChanged,
+  onOpenUser,
+  onOpenPool,
 }) {
+  const [filter, setFilter] = useState("all");
+  const [query, setQuery] = useState("");
+  const [appliedQuery, setAppliedQuery] = useState("");
+  const [page, setPage] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [res, setRes] = useState({
+    items: initialComments,
+    hasMore: false,
+  });
+
+  const load = useCallback(
+    async (f = filter, q = appliedQuery, p = page) => {
+      if (!fetchRound) return;
+      setLoading(true);
+      try {
+        const data = await fetchRound("admin_comments", {
+          filter: f,
+          query: q,
+          page: p,
+        });
+        setRes(data || { items: [], hasMore: false });
+      } catch {
+      } finally {
+        setLoading(false);
+      }
+    },
+    [fetchRound, filter, appliedQuery, page],
+  );
+
+  useEffect(() => {
+    load(filter, appliedQuery, page);
+  }, [load, filter, appliedQuery, page, refreshTick]);
+
+  const list = res.items || [];
+
   return (
     <article>
-      <h2>全站最新留言速审 · {comments.length}</h2>
-      {!comments.length ? (
-        <p className="muted">当前没有公开或可见的留言。</p>
+      <div className="row">
+        <h2>全站留言与飘屏管理 · {list.length}</h2>
+        <button
+          type="button"
+          className="lite"
+          disabled={loading}
+          onClick={() => load(filter, appliedQuery, page)}
+        >
+          {loading ? "加载中…" : "刷新"}
+        </button>
+      </div>
+      <form
+        className="inline-bar"
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          setPage(0);
+          setAppliedQuery(query.trim());
+        }}
+      >
+        <input
+          placeholder="搜留言内容 / 场次 / 成员昵称或 UID…"
+          value={query}
+          onChange={(ev) => setQuery(ev.target.value)}
+        />
+        <button type="submit" className="lite" disabled={loading}>
+          搜索
+        </button>
+      </form>
+      <div className="filters">
+        {[
+          ["all", "全部"],
+          ["visible", "前台可见"],
+          ["share", "飘屏中"],
+          ["hidden", "已隐藏"],
+        ].map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            className={filter === k ? "on" : "lite"}
+            onClick={() => {
+              setFilter(k);
+              setPage(0);
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {!list.length ? (
+        <p className="muted">当前筛选下没有留言。</p>
       ) : (
         <div className="admin-list">
-          {comments.map((c) => (
+          {list.map((c) => (
             <div key={c.id} className="admin-item">
               <div className="row">
-                <small>
-                  <b>{c.authorName}</b> · {c.poolTitle} · {fmtShort(c.at)}
-                </small>
-                <div>
-                  {c.share && <span className="chip badge-open">飘屏</span>}{" "}
-                  {c.pinned && <span className="chip badge-wait">已翻牌</span>}
+                <div className="tag-row">
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => onOpenUser?.(c.uid)}
+                  >
+                    {c.authorName}
+                  </button>
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => onOpenPool?.(c.pool)}
+                  >
+                    {c.poolTitle}
+                  </button>
+                  <small>{fmtShort(c.at)}</small>
+                </div>
+                <div className="tag-row">
+                  {c.hidden && <span className="chip badge-err">已隐藏</span>}
+                  {c.share && !c.hidden && (
+                    <span className="chip badge-open">飘屏</span>
+                  )}
+                  {c.pinned && !c.hidden && (
+                    <span className="chip badge-wait">已翻牌</span>
+                  )}
                 </div>
               </div>
               <p style={{ margin: "6px 0" }}>{c.body}</p>
-              <button
-                type="button"
-                className="danger"
-                style={{ minHeight: 32, padding: "4px 10px", fontSize: 13 }}
-                disabled={pendingKey === "hide:" + c.id}
-                onClick={() =>
-                  askConfirm({
-                    title: "隐藏这条留言？",
-                    message: "隐藏后将同时移出飘屏与前台展示。",
-                    confirmLabel: "确认隐藏",
-                    danger: true,
-                    onConfirm: async () => {
+              <div className="filters" style={{ margin: 0 }}>
+                {!c.hidden ? (
+                  <>
+                    <button
+                      type="button"
+                      className="lite"
+                      style={{ minHeight: 30, padding: "2px 8px", fontSize: 12 }}
+                      disabled={pendingKey === "pin:" + c.id}
+                      onClick={async () => {
+                        const ok = await run(
+                          "pin",
+                          { id: c.pool, mid: c.id },
+                          "pin:" + c.id,
+                        );
+                        if (ok) {
+                          load(filter, appliedQuery, page);
+                          onChanged?.();
+                        }
+                      }}
+                    >
+                      {c.pinned ? "取消翻牌" : "翻牌置顶"}
+                    </button>
+                    <button
+                      type="button"
+                      className="lite"
+                      style={{ minHeight: 30, padding: "2px 8px", fontSize: 12 }}
+                      disabled={pendingKey === "unshare:" + c.id}
+                      onClick={async () => {
+                        const ok = await run(
+                          "unshare",
+                          { id: c.pool, mid: c.id, share: !c.share },
+                          "unshare:" + c.id,
+                        );
+                        if (ok) {
+                          load(filter, appliedQuery, page);
+                          onChanged?.();
+                        }
+                      }}
+                    >
+                      {c.share ? "移出飘屏" : "恢复飘屏"}
+                    </button>
+                    <button
+                      type="button"
+                      className="lite"
+                      style={{ minHeight: 30, padding: "2px 8px", fontSize: 12 }}
+                      disabled={pendingKey === "hide:" + c.id}
+                      onClick={async () => {
+                        const ok = await run(
+                          "hide",
+                          { id: c.pool, mid: c.id },
+                          "hide:" + c.id,
+                        );
+                        if (ok) {
+                          load(filter, appliedQuery, page);
+                          onChanged?.();
+                        }
+                      }}
+                    >
+                      隐藏
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="on"
+                    style={{ minHeight: 30, padding: "2px 8px", fontSize: 12 }}
+                    disabled={pendingKey === "restore_cm:" + c.id}
+                    onClick={async () => {
                       const ok = await run(
                         "hide",
-                        { id: c.pool, mid: c.id },
-                        "hide:" + c.id,
+                        { id: c.pool, mid: c.id, restore: true },
+                        "restore_cm:" + c.id,
                       );
-                      if (ok) onChanged?.();
-                    },
-                  })
-                }
-              >
-                隐藏留言
-              </button>
+                      if (ok) {
+                        load(filter, appliedQuery, page);
+                        onChanged?.();
+                      }
+                    }}
+                  >
+                    恢复显示
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="danger"
+                  style={{ minHeight: 30, padding: "2px 8px", fontSize: 12 }}
+                  disabled={pendingKey === "del_cm:" + c.id}
+                  onClick={() =>
+                    askConfirm({
+                      title: "彻底删除这条留言？",
+                      message: "删除后不可恢复。",
+                      confirmLabel: "确认删除",
+                      danger: true,
+                      onConfirm: async () => {
+                        const ok = await run(
+                          "del_comment",
+                          { id: c.pool, mid: c.id },
+                          "del_cm:" + c.id,
+                        );
+                        if (ok) {
+                          load(filter, appliedQuery, page);
+                          onChanged?.();
+                        }
+                      },
+                    })
+                  }
+                >
+                  彻底删除
+                </button>
+              </div>
             </div>
           ))}
+        </div>
+      )}
+      {(page > 0 || res.hasMore) && (
+        <div className="row" style={{ marginTop: 10 }}>
+          <button
+            type="button"
+            className="lite"
+            disabled={loading || page === 0}
+            onClick={() => setPage((p) => Math.max(0, p - 1))}
+          >
+            上一页
+          </button>
+          <small>第 {page + 1} 页</small>
+          <button
+            type="button"
+            className="lite"
+            disabled={loading || !res.hasMore}
+            onClick={() => setPage((p) => p + 1)}
+          >
+            下一页
+          </button>
         </div>
       )}
     </article>
@@ -343,17 +1101,59 @@ export function AdminComments({
 
 export function AdminMembersAndLogs({
   adminData,
+  initialFilter = "all",
+  refreshTick = 0,
   loading,
   admin,
   pendingKey,
   onSearch,
+  fetchRound,
   run,
   askConfirm,
   onMutated,
+  onOpenUser,
 }) {
   const [query, setQuery] = useState("");
+  const [userFilter, setUserFilter] = useState(initialFilter);
+  const [logKind, setLogKind] = useState("all");
+  const [logQuery, setLogQuery] = useState("");
+  const [appliedLogQuery, setAppliedLogQuery] = useState("");
+  const [logPage, setLogPage] = useState(0);
+  const [logLoading, setLogLoading] = useState(false);
+  const [logRes, setLogRes] = useState({
+    items: adminData?.logs || [],
+    hasMore: false,
+  });
+
+  useEffect(() => {
+    setUserFilter(initialFilter || "all");
+  }, [initialFilter]);
+
+  const loadLogs = useCallback(
+    async (k = logKind, q = appliedLogQuery, p = logPage) => {
+      if (!fetchRound) return;
+      setLogLoading(true);
+      try {
+        const data = await fetchRound("admin_logs", {
+          kind: k,
+          query: q,
+          page: p,
+        });
+        setLogRes(data || { items: [], hasMore: false });
+      } catch {
+      } finally {
+        setLogLoading(false);
+      }
+    },
+    [fetchRound, logKind, appliedLogQuery, logPage],
+  );
+
+  useEffect(() => {
+    loadLogs(logKind, appliedLogQuery, logPage);
+  }, [loadLogs, logKind, appliedLogQuery, logPage, refreshTick]);
+
   const users = adminData?.users || [];
-  const logs = adminData?.logs || [];
+  const logs = logRes.items || [];
 
   return (
     <>
@@ -364,7 +1164,7 @@ export function AdminMembersAndLogs({
             type="button"
             className="lite"
             disabled={loading}
-            onClick={() => onSearch(query)}
+            onClick={() => onSearch(query, userFilter)}
           >
             {loading ? "加载中…" : "刷新"}
           </button>
@@ -374,7 +1174,7 @@ export function AdminMembersAndLogs({
           className="inline-bar"
           onSubmit={(ev) => {
             ev.preventDefault();
-            onSearch(query);
+            onSearch(query, userFilter);
           }}
         >
           <input
@@ -387,6 +1187,27 @@ export function AdminMembersAndLogs({
           </button>
         </form>
 
+        <div className="filters">
+          {[
+            ["all", "全部"],
+            ["online", "在线"],
+            ["banned", "已拉黑"],
+            ["flagged", "有风控"],
+          ].map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              className={userFilter === k ? "on" : "lite"}
+              onClick={() => {
+                setUserFilter(k);
+                onSearch(query, k);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
         {!users.length ? (
           <p className="muted" style={{ marginTop: 10 }}>
             {loading ? "正在加载成员列表…" : "没有匹配的已建档成员。"}
@@ -397,81 +1218,82 @@ export function AdminMembersAndLogs({
               <div key={u.uid} className="admin-item">
                 <div className="row">
                   <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    {u.avatar && (
-                      <img
-                        src={u.avatar}
-                        width="28"
-                        height="28"
-                        alt=""
-                        referrerPolicy="no-referrer"
-                        style={{ borderRadius: "50%" }}
-                        onError={(ev) => {
-                          const img = ev.currentTarget;
-                          if (img.dataset.fb) {
-                            img.style.display = "none";
-                            return;
-                          }
-                          img.dataset.fb = "1";
-                          if (/^\d+$/.test(String(u.uid))) {
-                            try {
-                              img.src =
-                                "https://cdn.discordapp.com/embed/avatars/" +
-                                Number((BigInt(u.uid) >> 22n) % 6n) +
-                                ".png";
-                              return;
-                            } catch {}
-                          }
-                          img.style.display = "none";
-                        }}
-                      />
-                    )}
+                    <AvatarImg src={u.avatar} uid={u.uid} size={28} />
                     <div>
-                      <b>{u.name}</b>{" "}
-                      {u.online && (
-                        <span className="chip badge-open">在线</span>
-                      )}
+                      <div className="tag-row">
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => onOpenUser?.(u.uid)}
+                        >
+                          {u.name}
+                        </button>
+                        {u.online && (
+                          <span className="chip badge-open">在线</span>
+                        )}
+                        {u.banned && (
+                          <span className="chip badge-err">已拉黑</span>
+                        )}
+                        {u.flagged && (
+                          <span className="chip badge-wait">风控</span>
+                        )}
+                      </div>
                       <div>
-                        <small>UID: {u.uid}</small>
+                        <small>
+                          UID: {u.uid}
+                          {u.banReason ? ` · 拉黑：${u.banReason}` : ""}
+                        </small>
                       </div>
                     </div>
                   </div>
                   <small>
-                    中奖 {u.winsTotal}（今日 {u.winsToday}）· 投蛋{" "}
-                    {u.donatedKeys} 枚
+                    拿 Key {u.winsTotal}（今日计 {u.winsToday}）· 投蛋{" "}
+                    {u.donatedKeys}
+                    {u.inventoryCount > 0 ? `（库存 ${u.inventoryCount}）` : ""}
                   </small>
                 </div>
 
-                {admin && u.online && (
-                  <div style={{ marginTop: 8 }}>
+                {admin && (
+                  <div className="filters" style={{ marginTop: 8, marginBottom: 0 }}>
                     <button
                       type="button"
-                      className="danger"
-                      style={{
-                        minHeight: 32,
-                        padding: "4px 10px",
-                        fontSize: 13,
-                      }}
-                      disabled={pendingKey === "kick:" + u.uid}
-                      onClick={() =>
-                        askConfirm({
-                          title: `强制下线 ${u.name}？`,
-                          message:
-                            "将立即清空该成员全部登录会话，对方需重新经 Discord 与安全验证登录。",
-                          confirmLabel: "强制下线",
-                          danger: true,
-                          onConfirm: async () => {
-                            const ok = await run(
-                              "kick",
-                              { who: u.uid },
-                              "kick:" + u.uid,
-                            );
-                            if (ok) onMutated?.();
-                          },
-                        })
-                      }
+                      className="on"
+                      style={{ minHeight: 30, padding: "2px 10px", fontSize: 13 }}
+                      onClick={() => onOpenUser?.(u.uid)}
                     >
-                      强制下线
+                      查看全链路画像
                     </button>
+                    {u.online && (
+                      <button
+                        type="button"
+                        className="danger"
+                        style={{
+                          minHeight: 30,
+                          padding: "2px 10px",
+                          fontSize: 13,
+                        }}
+                        disabled={pendingKey === "kick:" + u.uid}
+                        onClick={() =>
+                          askConfirm({
+                            title: `强制下线 ${u.name}？`,
+                            message:
+                              "将立即清空该成员全部登录会话，对方需重新经 Discord 与安全验证登录。",
+                            confirmLabel: "强制下线",
+                            danger: true,
+                            onConfirm: async () => {
+                              const ok = await run(
+                                "kick",
+                                { who: u.uid },
+                                "kick:" + u.uid,
+                              );
+                              if (ok) onMutated?.();
+                            },
+                          })
+                        }
+                      >
+                        强制下线
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -481,20 +1303,70 @@ export function AdminMembersAndLogs({
       </article>
 
       <article>
-        <h2>操作审计日志 · 最近 {logs.length} 条</h2>
+        <div className="row">
+          <h2>操作审计日志 · 本页 {logs.length} 条</h2>
+          <button
+            type="button"
+            className="lite"
+            disabled={logLoading}
+            onClick={() => loadLogs(logKind, appliedLogQuery, logPage)}
+          >
+            {logLoading ? "加载中…" : "刷新"}
+          </button>
+        </div>
+
+        <form
+          className="inline-bar"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            setLogPage(0);
+            setAppliedLogQuery(logQuery.trim());
+          }}
+        >
+          <select
+            style={{ width: "auto", margin: 0, minHeight: 40 }}
+            value={logKind}
+            onChange={(ev) => {
+              setLogKind(ev.target.value);
+              setLogPage(0);
+            }}
+          >
+            <option value="all">全部操作类型</option>
+            {Object.entries(EVENT_LABELS).map(([k, label]) => (
+              <option key={k} value={k}>
+                {label} ({k})
+              </option>
+            ))}
+          </select>
+          <input
+            placeholder="搜操作人 / 目标 ID / 详情…"
+            value={logQuery}
+            onChange={(ev) => setLogQuery(ev.target.value)}
+          />
+          <button type="submit" className="lite" disabled={logLoading}>
+            筛选
+          </button>
+        </form>
+
         {!logs.length ? (
-          <p className="muted">暂无管理操作日志。</p>
+          <p className="muted">暂无匹配的管理操作日志。</p>
         ) : (
           <div className="admin-list">
             {logs.map((l) => (
               <div key={l.id} className="admin-item">
                 <div className="row">
-                  <span>
+                  <div className="tag-row">
                     <span className="chip badge-done">
                       {EVENT_LABELS[l.kind] || l.kind}
-                    </span>{" "}
-                    <b>{l.actorName}</b>
-                  </span>
+                    </span>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => onOpenUser?.(l.actor)}
+                    >
+                      {l.actorName}
+                    </button>
+                  </div>
                   <small>{fmtShort(l.at)}</small>
                 </div>
                 {(l.target || l.detail) && (
@@ -505,6 +1377,28 @@ export function AdminMembersAndLogs({
                 )}
               </div>
             ))}
+          </div>
+        )}
+
+        {(logPage > 0 || logRes.hasMore) && (
+          <div className="row" style={{ marginTop: 10 }}>
+            <button
+              type="button"
+              className="lite"
+              disabled={logLoading || logPage === 0}
+              onClick={() => setLogPage((p) => Math.max(0, p - 1))}
+            >
+              上一页
+            </button>
+            <small>第 {logPage + 1} 页</small>
+            <button
+              type="button"
+              className="lite"
+              disabled={logLoading || !logRes.hasMore}
+              onClick={() => setLogPage((p) => p + 1)}
+            >
+              下一页
+            </button>
           </div>
         )}
       </article>

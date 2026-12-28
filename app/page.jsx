@@ -9,11 +9,14 @@ import { Countdown, ToastBanner, ActionModal, SuggestModal } from "./modals.jsx"
 import { EggRain } from "./egg-rain.jsx";
 import {
   AdminOverview,
+  AdminClusters,
+  AdminLedger,
   AdminSuggestions,
   AdminComments,
   AdminMembersAndLogs,
   AdminRulesForm,
 } from "./admin.jsx";
+import { AdminInspectorModal } from "./admin-detail.jsx";
 
 const ROLE_NAMES = {
   member: "成员 A",
@@ -1069,6 +1072,10 @@ export default function Page() {
   const [prizeModal, setPrizeModal] = useState(null);
   const [modal, setModal] = useState(null);
   const [suggestOpen, setSuggestOpen] = useState(false);
+  const [drawerStack, setDrawerStack] = useState([]);
+  const [ledgerInitStatus, setLedgerInitStatus] = useState("all");
+  const [memberInitFilter, setMemberInitFilter] = useState("all");
+  const [adminRefreshTick, setAdminRefreshTick] = useState(0);
   const [pick, setPick] = useState([]);
   const [donateDraft, setDonateDraft] = useState(INITIAL_DRAFT);
   const [clockTick, setClockTick] = useState(0);
@@ -1080,6 +1087,7 @@ export default function Page() {
   const adminVersion = useRef(0);
   const offsetRef = useRef(0);
   const loadedMineRef = useRef(false);
+  const memberSearchRef = useRef({ query: "", filter: "all" });
   const triggeredRef = useRef(new Set());
   const refreshTimersRef = useRef(new Set());
   const viewStateRef = useRef({ me: null, page: 0, mine: false });
@@ -1098,6 +1106,31 @@ export default function Page() {
 
   const closeModal = useCallback(() => setModal(null), []);
   const closePrize = useCallback(() => setPrizeModal(null), []);
+  const openPoolDetail = useCallback((id) => {
+    if (!id) return;
+    setDrawerStack((prev) => {
+      const top = prev[prev.length - 1];
+      if (top?.kind === "pool" && top.id === id) return prev;
+      return [...prev.slice(-14), { kind: "pool", id }];
+    });
+  }, []);
+  const openUserDetail = useCallback((who) => {
+    if (!who) return;
+    setDrawerStack((prev) => {
+      const top = prev[prev.length - 1];
+      if (top?.kind === "user" && top.who === who) return prev;
+      return [...prev.slice(-14), { kind: "user", who }];
+    });
+  }, []);
+  const popDrawer = useCallback(
+    () => setDrawerStack((prev) => prev.slice(0, -1)),
+    [],
+  );
+  const closeDrawer = useCallback(() => setDrawerStack([]), []);
+  const fetchRound = useCallback(
+    (action, args = {}) => call("round", { action, ...args }),
+    [],
+  );
 
   const clearScheduledRefreshes = useCallback(() => {
     for (const id of refreshTimersRef.current) clearTimeout(id);
@@ -1106,7 +1139,7 @@ export default function Page() {
 
   // Lock body scroll whenever any modal / prize dialog / visible Turnstile overlay is open
   const overlayOpen = Boolean(
-    modal || prizeModal || suggestOpen || turnstileVisible,
+    modal || prizeModal || suggestOpen || drawerStack.length || turnstileVisible,
   );
   useEffect(() => {
     if (!overlayOpen) return;
@@ -1293,14 +1326,19 @@ export default function Page() {
   }, [showToast, load]);
 
   const loadAdminData = useCallback(
-    async (query = "") => {
+    async (query = "", userFilter = "all") => {
       const version = ++adminVersion.current;
       setAdminLoading(true);
       try {
-        const res = await call("round", { action: "admin_data", query });
+        const res = await call("round", {
+          action: "admin_data",
+          query,
+          userFilter,
+        });
         if (version === adminVersion.current) setAdminData(res);
       } catch (e) {
-        if (version === adminVersion.current) showToast(e?.message || "加载后台数据失败", "err");
+        if (version === adminVersion.current)
+          showToast(e?.message || "加载后台数据失败", "err");
       } finally {
         if (version === adminVersion.current) setAdminLoading(false);
       }
@@ -1321,7 +1359,11 @@ export default function Page() {
       (adminSub === "stats" || adminSub === "members") &&
       me?.admin
     ) {
-      loadAdminData();
+      const cur =
+        adminSub === "members"
+          ? memberSearchRef.current
+          : { query: "", filter: "all" };
+      loadAdminData(cur.query, cur.filter);
     }
   }, [tab, adminSub, me, loadAdminData]);
 
@@ -1461,7 +1503,7 @@ export default function Page() {
       const needsLoginVerify = action === "login" && !local && !!cfg.site;
       const needsRoundVerify =
         action !== "login" &&
-        !["quick", "reset", "role"].includes(action) &&
+        !["quick", "seed_admin", "reset", "role"].includes(action) &&
         !local &&
         !!cfg.site &&
         (cfg.roundVerify || []).includes(action);
@@ -1470,6 +1512,28 @@ export default function Page() {
         challenge = await requestToken("login");
       } else if (needsRoundVerify) {
         challenge = await requestToken("bank");
+      }
+
+      if (action === "seed_admin") {
+        clearScheduledRefreshes();
+        triggeredRef.current.clear();
+        const starter = await call("seed_admin", {});
+        const u = await call("me");
+        setMe(u);
+        setRole(starter.who);
+        setPage(0);
+        setTab("后台");
+        setAdminSub("pools");
+        setDrawerStack([]);
+        try {
+          sessionStorage.setItem("bank-tab", "后台");
+        } catch {}
+        setFilter("all");
+        setPrizeModal(null);
+        await load(u, 0, false, false);
+        loadAdminData();
+        showToast("已生成全套演示数据并进入「后台」，可体验台账/详情/编辑/拉黑/聚类", "ok");
+        return true;
       }
 
       if (action === "quick") {
@@ -1505,6 +1569,12 @@ export default function Page() {
         clearScheduledRefreshes();
         triggeredRef.current.clear();
         setPrizeModal(null);
+        setDrawerStack([]);
+        setAdminData(null);
+        setAdminSub("pools");
+        setLedgerInitStatus("all");
+        setMemberInitFilter("all");
+        memberSearchRef.current = { query: "", filter: "all" };
         setMe(null);
         setPick([]);
         setDonateDraft(INITIAL_DRAFT);
@@ -1585,14 +1655,28 @@ export default function Page() {
           "settle_now",
           "clear_notices",
           "kick",
+          "ban_user",
+          "unban_user",
+          "clear_win",
+          "kick_ticket",
+          "admin_edit_pool",
+          "admin_del_inv",
+          "hold",
+          "release",
           "rules",
           "suggest_done",
           "suggest_del",
         ].includes(action) &&
-        tab === "后台" &&
-        (adminSub === "stats" || adminSub === "members")
+        tab === "后台"
       ) {
-        loadAdminData();
+        setAdminRefreshTick((n) => n + 1);
+        if (adminSub === "stats" || adminSub === "members") {
+          const cur =
+            adminSub === "members"
+              ? memberSearchRef.current
+              : { query: "", filter: "all" };
+          loadAdminData(cur.query, cur.filter);
+        }
       }
       if (action === "donate") {
         clearScheduledRefreshes();
@@ -1760,6 +1844,29 @@ export default function Page() {
       <ToastBanner toast={toast} onClose={() => setToast(null)} />
       <EggRain burstKey={eggBurst} />
       {turnstileModal}
+      <AdminInspectorModal
+        stack={drawerStack}
+        paused={!!modal}
+        onBack={popDrawer}
+        onClose={closeDrawer}
+        onOpenPool={openPoolDetail}
+        onOpenUser={openUserDetail}
+        fetchRound={fetchRound}
+        run={run}
+        pendingKey={pendingKey}
+        askConfirm={askConfirm}
+        askInput={askInput}
+        onMutated={() => {
+          setAdminRefreshTick((n) => n + 1);
+          if (tab === "后台" && (adminSub === "stats" || adminSub === "members")) {
+            const cur =
+              adminSub === "members"
+                ? memberSearchRef.current
+                : { query: "", filter: "all" };
+            loadAdminData(cur.query, cur.filter);
+          }
+        }}
+      />
       <ActionModal modal={modal} onClose={closeModal} />
       <SuggestModal
         open={suggestOpen}
@@ -1797,21 +1904,33 @@ export default function Page() {
             <>
               <div className="row">
                 <b>离线演示 · 未联网</b>
-                <button
-                  type="button"
-                  className="lite"
-                  onClick={() =>
-                    askConfirm({
-                      title: "重置离线演示？",
-                      message: "将清空当前页面的所有演示数据并刷新。",
-                      confirmLabel: "确认重置",
-                      danger: true,
-                      onConfirm: () => location.reload(),
-                    })
-                  }
-                >
-                  重置
-                </button>
+                <div className="tag-row">
+                  <button
+                    type="button"
+                    className="on"
+                    disabled={!!pendingKey}
+                    onClick={() => run("seed_admin")}
+                  >
+                    {pendingKey === "seed_admin"
+                      ? "生成中…"
+                      : "一键体验后台（生成全套数据）"}
+                  </button>
+                  <button
+                    type="button"
+                    className="lite"
+                    onClick={() =>
+                      askConfirm({
+                        title: "重置离线演示？",
+                        message: "将清空当前页面的所有演示数据并刷新。",
+                        confirmLabel: "确认重置",
+                        danger: true,
+                        onConfirm: () => location.reload(),
+                      })
+                    }
+                  >
+                    重置
+                  </button>
+                </div>
               </div>
               {!me && (
                 <>
@@ -1823,10 +1942,10 @@ export default function Page() {
                   >
                     {pendingKey === "quick"
                       ? "正在创建…"
-                      : "一键体验 · 创建单人测试池"}
+                      : "一键体验 · 创建单人测试池（成员视角）"}
                   </button>
                   <small>
-                    这是单人演示，不能多人共享。关闭即清空，正式站请以线上部署为准。
+                    单人离线演示，关闭即清空；点上方「一键体验后台」可直接生成已开奖/进行中/留存/茶叶蛋/同网聚类/反馈数据并进入管理员后台。
                   </small>
                 </>
               )}
@@ -2049,6 +2168,14 @@ export default function Page() {
             </div>
           )}
 
+          {data.banned && (
+            <p className="notice">
+              你的账号当前已被管理员限制参与新报名、投蛋与互动
+              {data.banReason ? `（原因：${data.banReason}）` : ""}
+              。之前已中奖且未冻结的 Key 仍可在「我的」查看领取。
+            </p>
+          )}
+
           {data.settings?.stop === "1" && (
             <p className="notice">全站暂停新报名，已入队的签仍然有效。</p>
           )}
@@ -2077,9 +2204,10 @@ export default function Page() {
             <div className="subnav">
               {[
                 ["pools", "场次管理"],
+                ["ledger", "发放台账"],
                 [
                   "stats",
-                  `总览与风控${(data.reviews?.length || 0) + (data.stats?.openSuggestions || 0) ? ` (${(data.reviews?.length || 0) + (data.stats?.openSuggestions || 0)})` : ""}`,
+                  `总览与风控${(data.stats?.warnings || 0) + (data.stats?.openSuggestions || 0) ? ` (${(data.stats?.warnings || 0) + (data.stats?.openSuggestions || 0)})` : ""}`,
                 ],
                 ["members", "成员与日志"],
                 ["settings", "规则与站点"],
@@ -2096,6 +2224,23 @@ export default function Page() {
             </div>
           )}
 
+          {!claimOnly && admin && tab === "后台" && adminSub === "ledger" && (
+            <AdminLedger
+              initialStatus={ledgerInitStatus}
+              refreshTick={adminRefreshTick}
+              fetchRound={fetchRound}
+              run={run}
+              pendingKey={pendingKey}
+              askInput={askInput}
+              onOpenUser={openUserDetail}
+              onOpenPool={openPoolDetail}
+              onMutated={() => {
+                setAdminRefreshTick((n) => n + 1);
+                loadAdminData();
+              }}
+            />
+          )}
+
           {!claimOnly && admin && tab === "后台" && adminSub === "stats" && (
             <>
               <AdminOverview
@@ -2106,15 +2251,43 @@ export default function Page() {
                 onRefresh={() => loadAdminData()}
                 run={run}
                 askConfirm={askConfirm}
+                onJumpLedger={(st) => {
+                  setLedgerInitStatus(st || "all");
+                  setAdminSub("ledger");
+                }}
+                onJumpMembers={(flt) => {
+                  const nextFilter = flt || "all";
+                  memberSearchRef.current = { query: "", filter: nextFilter };
+                  setMemberInitFilter(nextFilter);
+                  setAdminSub("members");
+                }}
               />
               <Report data={data} offline={cfg.offline} />
+              <AdminClusters
+                clusters={adminData?.clusters || []}
+                onOpenUser={openUserDetail}
+                onOpenPool={openPoolDetail}
+              />
               {data.reviews?.length > 0 ? (
                 data.reviews.map((v) => (
                   <article key={v.uid + v.pool}>
                     <div className="row">
-                      <b>
-                        {v.title} · {v.userName || v.uid}
-                      </b>
+                      <div className="tag-row">
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => openPoolDetail(v.pool)}
+                        >
+                          {v.title}
+                        </button>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => openUserDetail(v.uid)}
+                        >
+                          {v.userName || v.uid} ({v.uid})
+                        </button>
+                      </div>
                       <span className="chip badge-wait">
                         {
                           {
@@ -2135,51 +2308,58 @@ export default function Page() {
                     </p>
                     {admin && (
                       <div>
-                        <button
-                          type="button"
-                          disabled={pendingKey === "hold:" + v.pool + v.uid}
-                          onClick={() =>
-                            askInput({
-                              title: "暂缓本次领取",
-                              message: "记录暂缓原因后，中奖者可提交复核说明。",
-                              placeholder: "请输入处置理由",
-                              required: true,
-                              confirmLabel: "确认暂缓",
-                              danger: true,
-                              onConfirm: (reason) =>
-                                run(
-                                  "hold",
-                                  { id: v.pool, who: v.uid, reason },
-                                  "hold:" + v.pool + v.uid,
-                                ),
-                            })
-                          }
-                        >
-                          暂缓本次领取
-                        </button>
-                        <button
-                          type="button"
-                          className="on"
-                          disabled={pendingKey === "release:" + v.pool + v.uid}
-                          onClick={() =>
-                            askInput({
-                              title: "放行本次领取",
-                              message: "填写核验通过说明。",
-                              placeholder: "例如：核实正常",
-                              defaultValue: "核实放行",
-                              required: true,
-                              confirmLabel: "确认放行",
-                              onConfirm: (reason) =>
-                                run(
-                                  "release",
-                                  { id: v.pool, who: v.uid, reason },
-                                  "release:" + v.pool + v.uid,
-                                ),
-                            })
-                          }
-                        >
-                          本次放行
-                        </button>
+                        {v.status !== "held" && (
+                          <button
+                            type="button"
+                            disabled={pendingKey === "hold:" + v.pool + v.uid}
+                            onClick={() =>
+                              askInput({
+                                title: "暂缓本次领取",
+                                message:
+                                  "记录暂缓原因后，中奖者可提交复核说明。",
+                                placeholder: "请输入处置理由",
+                                required: true,
+                                confirmLabel: "确认暂缓",
+                                danger: true,
+                                onConfirm: (reason) =>
+                                  run(
+                                    "hold",
+                                    { id: v.pool, who: v.uid, reason },
+                                    "hold:" + v.pool + v.uid,
+                                  ),
+                              })
+                            }
+                          >
+                            暂缓本次领取
+                          </button>
+                        )}
+                        {v.status !== "released" && (
+                          <button
+                            type="button"
+                            className="on"
+                            disabled={
+                              pendingKey === "release:" + v.pool + v.uid
+                            }
+                            onClick={() =>
+                              askInput({
+                                title: "放行本次领取",
+                                message: "填写核验通过说明。",
+                                placeholder: "例如：核实正常",
+                                defaultValue: "核实放行",
+                                required: true,
+                                confirmLabel: "确认放行",
+                                onConfirm: (reason) =>
+                                  run(
+                                    "release",
+                                    { id: v.pool, who: v.uid, reason },
+                                    "release:" + v.pool + v.uid,
+                                  ),
+                              })
+                            }
+                          >
+                            本次放行
+                          </button>
+                        )}
                       </div>
                     )}
                   </article>
@@ -2195,13 +2375,18 @@ export default function Page() {
                 run={run}
                 askConfirm={askConfirm}
                 onChanged={() => loadAdminData()}
+                onOpenUser={openUserDetail}
               />
               <AdminComments
                 comments={adminData?.recentComments || []}
+                refreshTick={adminRefreshTick}
+                fetchRound={fetchRound}
                 pendingKey={pendingKey}
                 run={run}
                 askConfirm={askConfirm}
                 onChanged={() => loadAdminData()}
+                onOpenUser={openUserDetail}
+                onOpenPool={openPoolDetail}
               />
             </>
           )}
@@ -2209,13 +2394,26 @@ export default function Page() {
           {!claimOnly && admin && tab === "后台" && adminSub === "members" && (
             <AdminMembersAndLogs
               adminData={adminData}
+              initialFilter={memberInitFilter}
+              refreshTick={adminRefreshTick}
               loading={adminLoading}
               admin={admin}
               pendingKey={pendingKey}
-              onSearch={(q) => loadAdminData(q)}
+              onSearch={(q, flt) => {
+                const next = { query: q || "", filter: flt || "all" };
+                memberSearchRef.current = next;
+                setMemberInitFilter(next.filter);
+                loadAdminData(next.query, next.filter);
+              }}
+              fetchRound={fetchRound}
               run={run}
               askConfirm={askConfirm}
-              onMutated={() => loadAdminData()}
+              onMutated={() => {
+                setAdminRefreshTick((n) => n + 1);
+                const cur = memberSearchRef.current;
+                loadAdminData(cur.query, cur.filter);
+              }}
+              onOpenUser={openUserDetail}
             />
           )}
 
@@ -2486,6 +2684,18 @@ export default function Page() {
                         🥚 {x.alias}
                       </small>
                     </div>
+                    {admin && tab === "后台" && x.author && (
+                      <div className="tag-row" style={{ marginTop: 4 }}>
+                        <small>真实蛋妈：</small>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => openUserDetail(x.author)}
+                        >
+                          {x.authorName || x.author} ({x.author})
+                        </button>
+                      </div>
+                    )}
 
                     <h2>
                       <PoolTitleBadge
@@ -2633,6 +2843,7 @@ export default function Page() {
                           className="on"
                           disabled={
                             pendingKey === "join:" + id ||
+                            data.banned ||
                             data.settings?.stop === "1" ||
                             !me.member ||
                             inCooldown ||
@@ -2657,13 +2868,15 @@ export default function Page() {
                         >
                           {pendingKey === "join:" + id
                             ? "报名中…"
-                            : !me.member
-                              ? "需能工智人身份组"
-                              : inCooldown
-                                ? "冷却中"
-                                : (history.today || 0) >= rules.dailyLimit
-                                  ? "今日已满额"
-                                  : "报名排队"}
+                            : data.banned
+                              ? "已被限制参与"
+                              : !me.member
+                                ? "需能工智人身份组"
+                                : inCooldown
+                                  ? "冷却中"
+                                  : (history.today || 0) >= rules.dailyLimit
+                                    ? "今日已满额"
+                                    : "报名排队"}
                         </button>
                         </div>
                       )}
@@ -2735,15 +2948,53 @@ export default function Page() {
                       ))}
 
                     {(staff || Boolean(x.own)) && pending && (
+                      <>
+                        <button
+                          type="button"
+                          className="on"
+                          disabled={pendingKey === "approve:" + id}
+                          onClick={() => change("approve", {}, "approve:" + id)}
+                        >
+                          {pendingKey === "approve:" + id
+                            ? "放出中…"
+                            : "手动放出"}
+                        </button>
+                        {admin && x.kind !== "tea" && (
+                          <button
+                            type="button"
+                            className="lite"
+                            disabled={pendingKey === "approve:" + id}
+                            onClick={() =>
+                              askInput({
+                                title: "排期放出场次",
+                                message:
+                                  "选择未来开放时间（30天内），留空则立刻开放。",
+                                inputType: "datetime-local",
+                                confirmLabel: "确认排期放出",
+                                onConfirm: (val) => {
+                                  const ts = val ? new Date(val).getTime() : 0;
+                                  change(
+                                    "approve",
+                                    ts > Date.now() ? { when: ts } : {},
+                                    "approve:" + id,
+                                  );
+                                },
+                              })
+                            }
+                          >
+                            排期放出
+                          </button>
+                        )}
+                      </>
+                    )}
+
+                    {admin && tab === "后台" && (
                       <button
                         type="button"
-                        className="on"
-                        disabled={pendingKey === "approve:" + id}
-                        onClick={() => change("approve", {}, "approve:" + id)}
+                        className="lite"
+                        onClick={() => openPoolDetail(id)}
                       >
-                        {pendingKey === "approve:" + id
-                          ? "放出中…"
-                          : "手动放出"}
+                        详情 / 编辑
                       </button>
                     )}
 

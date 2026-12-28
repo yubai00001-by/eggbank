@@ -161,6 +161,48 @@ test("offline simulator supports shares, del_comment, delete_inventory and admin
   await act("freeze", { id: oTea.id, reason: "test" });
   await role("guest3");
   await assert.rejects(act("leave", { id: oTea.id }));
+
+  // Offline super-admin relational ledger, pool edit, kick_ticket, ban/unban, clear_win, comment restore
+  await role("admin");
+  await act("restore", { id: oTea.id });
+  await act("kick_ticket", { id: oTea.id, who: "guest3" });
+  assert.equal((await act("admin_pool", { id: oTea.id })).tickets.length, 0);
+  await act("admin_edit_pool", {
+    id: oFlash.id,
+    baseTitle: "edited-flash",
+    maxParticipants: 3,
+  });
+  assert.match(
+    (await act("admin_pool", { id: oFlash.id })).pool.title,
+    /^edited-flash/,
+  );
+  await act("ban_user", { who: "guest3", reason: "offline test" });
+  await role("guest3");
+  assert.equal((await act("list", { page: 0 })).banned, true);
+  await assert.rejects(act("join", { id: oFlash.id }));
+  await role("admin");
+  await act("unban_user", { who: "guest3" });
+  await role("guest3");
+  await act("join", { id: oFlash.id });
+  await role("admin");
+  await act("draw_now", { id: oFlash.id });
+  const offLedger = await act("admin_ledger", { who: "guest3", side: "winner" });
+  assert.equal(offLedger.total, 1);
+  assert.equal(offLedger.items[0].donor, "donor");
+  assert.ok(!JSON.stringify(offLedger).includes("TEST-OFLASH"));
+  const offUser = await act("admin_user", { who: "guest3" });
+  assert.equal(offUser.wonKeys.length, 1);
+  await act("clear_win", { scope: "user", who: "guest3" });
+  assert.equal((await act("admin_user", { who: "guest3" })).profile.winsToday, 0);
+
+  // One-click admin demo seeder populates full showcase (clusters, ledger, suggestions, inventory)
+  const seeded = await simulate("seed_admin", {});
+  assert.equal(seeded.who, "admin");
+  const adSeed = await act("admin_data", {});
+  assert.ok(adSeed.clusters.length >= 1);
+  assert.ok(adSeed.suggestions.length >= 2);
+  const memberRel = await act("admin_user", { who: "member" });
+  assert.ok(memberRel.relatedAccounts.some((r) => r.uid === "guest2"));
 });
 test("legacy keys and invalid endpoints", () => {
   assert.deepEqual(unpack("TEST-X"), { plain: "TEST-X", info: {} });
