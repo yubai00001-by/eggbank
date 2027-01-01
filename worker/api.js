@@ -83,6 +83,11 @@ const PRIVILEGED_ACTIONS = new Set([
   "brand",
   "suggest_done",
   "suggest_del",
+  "relay_pause",
+  "relay_revoke",
+  "relay_admin",
+  "relay_resolve",
+  "relay_billing",
 ]);
 
 const ADMIN_READ_ACTIONS = new Set([
@@ -130,6 +135,19 @@ export async function runCronJob(e, { now = Date.now(), mode = "auto" } = {}) {
           ? false
           : new Date(now).getUTCMinutes() % 10 === 0;
     if (runCleanup) {
+      if (e.RELAY_CHANNELS) {
+        await e.DB.batch([
+          e.DB.prepare(
+            "update relay_calls set state='unknown' where state='active' and started<?",
+          ).bind(now - 130000),
+          e.DB.prepare(
+            "delete from relay_calls where id in (select id from relay_calls where started<? and state in ('ok','refund','charged_error') limit 1000)",
+          ).bind(now - 30 * 86400000),
+          e.DB.prepare(
+            "delete from relay_daily where day<? and day not in (select ((started+28800000)/86400000)*86400000-28800000 from relay_calls where state='unknown')",
+          ).bind(now - 32 * 86400000),
+        ]);
+      }
       await e.DB.batch(
         ["sessions", "oauth_states", "rates", "captcha_state"].map((table) =>
           e.DB.prepare(
@@ -666,7 +684,7 @@ export async function api(r, e, local = false, send = fetch) {
         fail(400, "请求错误");
       // Passive list polls do NOT extend idle TTL, stopping infinite AFK loops
       const s = await session(e, r, local, action !== "list");
-      const exempt = ["claim", "feedback", "appeal"].includes(action);
+      const exempt = ["claim", "relay_rotate", "feedback", "appeal"].includes(action);
       const p = exempt
         ? {}
         : await check(e, s, local, PRIVILEGED_ACTIONS.has(action), send);
@@ -694,7 +712,9 @@ export async function api(r, e, local = false, send = fetch) {
         fail(429, "操作频繁，请稍后重试", 60);
 
       if (!local) {
-        const forced = roundVerifyActions(e).includes(action);
+        const forced = roundVerifyActions(e).includes(
+          action === "relay_rotate" ? "claim" : action,
+        );
         const smartJoin =
           action === "join" && !forced && (await needsSmartJoinVerify(e, s, r));
         if (forced || smartJoin) {

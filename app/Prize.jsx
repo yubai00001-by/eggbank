@@ -1,13 +1,14 @@
 "use client";
 import React, { useState, useEffect } from "react";
 
-export default function Prize({ value, close }) {
+export default function Prize({ value, close, pending, rotate }) {
   const [copied, setCopied] = useState("");
   const [manual, setManual] = useState(false);
   const { plain, info = {} } = value;
   const rows = [
     ["接口地址", info.baseUrl],
     ["API Key", plain],
+    ["密钥标识", !plain && value.mask],
     ["可用模型", info.models],
     ["有效期", info.validity],
     ["使用说明", info.instructions],
@@ -55,7 +56,13 @@ export default function Prize({ value, close }) {
             关闭
           </button>
         </div>
-        <p className="muted">请私下保存。复制完整配置会包含密钥。</p>
+        <p className="muted">
+          {value.relay
+            ? plain
+              ? "完整密钥仅显示这一次，请立即复制并私下保存。"
+              : "已隐藏完整密钥。如未保存，可重置后重新配置客户端。"
+            : "请私下保存。复制完整配置会包含密钥。"}
+        </p>
         {rows.map(([k, v]) => (
           <div key={k} className="prize-row">
             <div className="row">
@@ -74,13 +81,30 @@ export default function Prize({ value, close }) {
           </div>
         ))}
         <div className="modal-actions">
-          <button
-            type="button"
-            className={copied === "完整配置" ? "on" : ""}
-            onClick={() => copy(all, "完整配置")}
-          >
-            {copied === "完整配置" ? "完整配置已复制 ✓" : "复制完整配置"}
-          </button>
+          {value.canRotate && !plain && (
+            <button
+              disabled={pending}
+              onClick={() => {
+                if (
+                  window.confirm(
+                    "旧 Key 将立即失效，已用次数和到期时间保持不变。确认重置？",
+                  )
+                )
+                  rotate();
+              }}
+            >
+              重置 Key
+            </button>
+          )}
+          {plain && (
+            <button
+              type="button"
+              className={copied === "完整配置" ? "on" : ""}
+              onClick={() => copy(all, "完整配置")}
+            >
+              {copied === "完整配置" ? "完整配置已复制 ✓" : "复制完整配置"}
+            </button>
+          )}
           <button type="button" className="lite" onClick={close}>
             关闭
           </button>

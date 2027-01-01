@@ -1,6 +1,7 @@
 "use client";
 import React, { useEffect, useState, useRef, useCallback, useMemo } from "react";
 import Prize from "./Prize.jsx";
+import Relay from "./Relay.jsx";
 import Report from "./report.jsx";
 import { Farm, style } from "./farm.jsx";
 import { Wall, Feed, Thread, Brand, PrivacyForm } from "./community.jsx";
@@ -1846,7 +1847,7 @@ export default function Page() {
         return true;
       }
 
-      if (res.plain) {
+      if (res.plain || res.relay) {
         setPrizeModal(res);
         setData((prev) => ({
           ...prev,
@@ -2556,21 +2557,31 @@ export default function Page() {
           {!claimOnly && tab === "感谢墙" && <Wall g={g} />}
 
           {!claimOnly && (me.donor || admin) && tab === "投蛋" && (
-            <DonateForm
-              draft={donateDraft}
-              setDraft={setDonateDraft}
-              pick={pick}
-              setPick={setPick}
-              inventory={data.inventory || []}
-              rules={rules}
-              local={local}
-              submitting={pendingKey === "donate"}
-              onSubmit={(payload) => run("donate", payload, "donate")}
-              onDeleteInventory={(ids) =>
-                run("delete_inventory", { ids }, "delete_inventory")
-              }
-              askConfirm={askConfirm}
-            />
+            <Relay
+              key={me.uid || role}
+              call={call}
+              run={run}
+              pending={!!pendingKey}
+              offline={cfg.offline}
+            >
+              <DonateForm
+                draft={donateDraft}
+                setDraft={setDonateDraft}
+                pick={pick}
+                setPick={setPick}
+                inventory={(data.inventory || []).filter(
+                  (x) => !String(x.id ?? x).startsWith("relay."),
+                )}
+                rules={rules}
+                local={local}
+                submitting={pendingKey === "donate"}
+                onSubmit={(payload) => run("donate", payload, "donate")}
+                onDeleteInventory={(ids) =>
+                  run("delete_inventory", { ids }, "delete_inventory")
+                }
+                askConfirm={askConfirm}
+              />
+            </Relay>
           )}
 
           {!claimOnly && admin && tab === "后台" && (
@@ -4005,7 +4016,20 @@ export default function Page() {
         </>
       )}
 
-      {prizeModal && <Prize value={prizeModal} close={closePrize} />}
+      {prizeModal && (
+        <Prize
+          key={prizeModal.revision}
+          value={prizeModal}
+          close={closePrize}
+          pending={!!pendingKey}
+          rotate={() =>
+            run("relay_rotate", {
+              id: prizeModal.id,
+              revision: prizeModal.revision,
+            })
+          }
+        />
+      )}
     </main>
   );
 }

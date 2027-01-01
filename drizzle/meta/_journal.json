@@ -71,6 +71,27 @@
       "when": 1798584000000,
       "tag": "0009_comment_anon",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1798670400000,
+      "tag": "0010_relay",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1798670500000,
+      "tag": "0011_relay_usage",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1798670600000,
+      "tag": "0012_relay_billing",
+      "breakpoints": true
     }
   ]
 }

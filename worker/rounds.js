@@ -1,5 +1,6 @@
 import { nonce, tag, wrap, unwrap } from "./crypto.js";
 import { fail, defaultDiscordAvatar, Stop } from "./discord.js";
+import { plan, dashboard, manage, claimGrant } from "./grants.js";
 import { alert, pool as recommend } from "./policy.js";
 import { invalidateGardenCache } from "./garden.js";
 import {
@@ -643,6 +644,53 @@ async function verifyKeys(e, baseUrl, codes) {
 async function donate(e, s, b, cfg, local = false) {
   const q = sql(e),
     uid = s.uid;
+  const returned = Array.isArray(b.reuse)
+    ? b.reuse.filter((x) => x.startsWith("relay."))
+    : [];
+  let grant = b.relay ? plan(e, uid, b) : null;
+  if (returned.length) {
+    requireOk(
+      returned.length === b.reuse.length &&
+        !b.codes &&
+        !b.relay &&
+        returned.length <= 100,
+      "中转库存请单独投放",
+    );
+    const rows = (
+      await q(
+        "select channel,model,daily,days from relay_grants g join vault v on g.asset=v.id where v.donor=? and v.pool is null and v.winner is null and g.digest is null and g.revoked=0 and g.asset in (select value from json_each(?))",
+        uid,
+        JSON.stringify(returned),
+      ).all()
+    ).results;
+    requireOk(
+      rows.length === returned.length &&
+        rows.every((x) => Object.keys(x).every((k) => x[k] === rows[0][k])),
+      "中转库存已变更或配置不同，请分批投放",
+    );
+    grant = plan(e, uid, { kind: b.kind, relay: { ...rows[0], count: rows.length } });
+  }
+  if (grant) {
+    if (
+      await q("select paused from relay_pauses where channel=?", grant.channel).first(
+        "paused",
+      )
+    )
+      fail(409, "渠道已暂停");
+    b = {
+      kind: b.kind,
+      releaseMode: b.releaseMode,
+      when: b.when,
+      hideUntilOpen: b.hideUntilOpen,
+      reuse: returned,
+      title: "中转蛋 · 共享额度",
+      modelItems: [{ model: grant.model, usage: grant.daily + "次/日" }],
+      expireLabel: "首次领取起" + grant.days + "天",
+      note: "每天北京时间零点重置，渠道总额度用完即停。",
+      privacy: "anon",
+      comments: true,
+    };
+  }
   const rawItems = Array.isArray(b.modelItems)
     ? b.modelItems
         .map((x) => ({
@@ -676,7 +724,7 @@ async function donate(e, s, b, cfg, local = false) {
       .map((x) => x.trim())
       .filter(Boolean);
   const shares = bounded(Number(b.shares) || 1, 1, 100);
-  const k = reuse.length + codes.length * shares;
+  const k = grant?.count ?? reuse.length + codes.length * shares;
   if (
     !title ||
     !k ||
@@ -790,6 +838,18 @@ async function donate(e, s, b, cfg, local = false) {
   if (direct && kind === "tea") await settleAll(e).catch(() => {});
   const verify = codes.length && !local ? await verifyKeys(e, info.baseUrl, codes) : null;
   const expanded = [];
+  if (grant && !returned.length) {
+    for (let i = 0; i < k; i++) {
+      expanded.push({
+        packed: pack("relay:" + nonce(), {
+          models: grant.model,
+          validity: grant.days + "天",
+          instructions: grant.daily + "次/日",
+        }),
+        salt: "",
+      });
+    }
+  }
   for (const c of codes) {
     const packed = pack(c, info);
     for (let si = 0; si < shares; si++) {
@@ -800,7 +860,9 @@ async function donate(e, s, b, cfg, local = false) {
     }
   }
   const all = await Promise.all(
-    expanded.map((x) => wrap(e, nonce(), uid, x.packed, x.salt)),
+    expanded.map((x) =>
+      wrap(e, (grant ? "relay." : "") + nonce(), uid, x.packed, x.salt),
+    ),
   );
   const parts = bounded(b.parts || 1, 1, Math.min(10, k));
   const ops = [];
@@ -857,6 +919,26 @@ async function donate(e, s, b, cfg, local = false) {
         );
     }
     ops.push(q(guard("(select count(*) from vault where pool=?)=?"), id, size));
+    if (grant)
+      ops.push(
+        q(
+          guard(
+            "not exists(select 1 from relay_pauses where channel=? and paused!=0)",
+          ),
+          grant.channel,
+        ),
+      );
+    if (grant && !returned.length)
+      ops.push(
+        q(
+          "insert into relay_grants(asset,channel,model,daily,days) select id,?,?,?,? from vault where pool=?",
+          grant.channel,
+          grant.model,
+          grant.daily,
+          grant.days,
+          id,
+        ),
+      );
     if (direct && kind === "tea")
       await publishTea(e, ops, id, uid, size, meta, cfg.teaMin);
   }
@@ -921,6 +1003,8 @@ async function reheat(e, s, b, cfg) {
     uid,
   ).first();
   requireOk(v1, "未找到可回锅的中奖记录");
+  if (String(v1.id).startsWith("relay."))
+    fail(400, "中转蛋暂不支持回锅");
   if (v1.feedback === "invalid")
     fail(400, "已标记失效的 Key 不能回锅");
   if (
@@ -1099,6 +1183,7 @@ async function reheat(e, s, b, cfg) {
 }
 const READ_ONLY_BUSINESS = new Set([
   "list",
+  "relay_admin",
   "answers",
   "admin_data",
   "admin_ledger",
@@ -1120,6 +1205,20 @@ async function businessInner(e, s, p, b, local, r) {
     uid = s.uid,
     id = txt(b.id, 100),
     action = b.action;
+  if (
+    [
+      "relay_admin",
+      "relay_revoke",
+      "relay_pause",
+      "relay_resolve",
+      "relay_billing",
+    ].includes(action)
+  ) {
+    requireOk(!p.claimOnly && (p.donor || p.admin), "需持有投蛋身份组或管理员权限");
+    return action === "relay_admin"
+      ? dashboard(e, q, uid, p.admin, b)
+      : manage(e, q, uid, p.admin, b, audit);
+  }
   if (p.claimOnly && action !== "list") fail(403, "仅限领取与反馈");
   const staff = !!p.admin,
     observe = !!p.admin;
@@ -1276,7 +1375,9 @@ async function businessInner(e, s, p, b, local, r) {
             const { plain, info } = unpack(await unwrap(e, row));
             return {
               id: row.id,
-              masked: maskInv(plain),
+              masked: row.id.startsWith("relay.")
+                ? "中转蛋 · " + (info?.models || "")
+                : maskInv(plain),
               baseUrl: info?.baseUrl || "",
               models: info?.models || "",
               validity: info?.validity || "",
@@ -1725,13 +1826,22 @@ async function businessInner(e, s, p, b, local, r) {
       "无法取消报名：场次已封盘、冻结或你未报名",
     );
     return { msg: "已取消报名，名额已释放" };
-  } else if (action === "claim") {
+  } else if (action === "claim" || action === "relay_rotate") {
     const a = await q(
       `select * from vault v where v.id=? and winner=? and exists(select 1 from pools p where p.id=v.pool and status='settled')`,
       id,
       uid,
     ).first();
     requireOk(a, "无领取权限");
+    if (id.startsWith("relay.")) {
+      const grant = await q(
+        "select channel,model from relay_grants where asset=?",
+        id,
+      ).first();
+      requireOk(grant, "中转名额不存在");
+      return claimGrant(e, q, s, { ...a, ...grant }, b);
+    }
+    requireOk(action === "claim");
     if (await q("select 1 from events where id=?", "reheat:" + a.id).first())
       fail(403, "这枚蛋已回锅放回奖池，无法再次查看");
     const plain = await unwrap(e, a);
